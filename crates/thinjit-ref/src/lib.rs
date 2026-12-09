@@ -421,9 +421,9 @@ impl Reference {
                     InstData::TryCall {
                         func: f,
                         args,
-                        normal,
-                        ..
+                        dests,
                     } => {
+                        let normal = func.try_dests(dests).normal;
                         let c = b.ins().call(frefs[f.index()], &list(&vals, args));
                         let mut a: Vec<BlockArg> = b
                             .inst_results(c)
@@ -438,9 +438,9 @@ impl Reference {
                         sig,
                         callee,
                         args,
-                        normal,
-                        ..
+                        dests,
                     } => {
+                        let normal = func.try_dests(dests).normal;
                         let c = b.ins().call_indirect(
                             srefs[sig.index()],
                             v(&vals, callee),
@@ -536,8 +536,9 @@ fn successors(func: &Function, blk: thinjit::Block) -> Vec<thinjit::Block> {
                 .chain(t.targets.iter().map(|c| c.block))
                 .collect()
         }
-        InstData::TryCall { normal, pad, .. } | InstData::TryCallIndirect { normal, pad, .. } => {
-            vec![normal.block, pad.block]
+        InstData::TryCall { dests, .. } | InstData::TryCallIndirect { dests, .. } => {
+            let d = func.try_dests(dests);
+            vec![d.normal.block, d.pad.block]
         }
         _ => Vec::new(),
     }

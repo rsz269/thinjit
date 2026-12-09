@@ -129,6 +129,15 @@ impl Verifier<'_> {
         }
     }
 
+    /// A `try_call`'s destinations, if they exist.
+    fn dests(&mut self, inst: Inst, d: TryDests) -> Option<TryDestsData> {
+        if d.index() >= self.func.num_try_dests() {
+            self.error(Some(inst), format_args!("{d} does not exist"));
+            return None;
+        }
+        Some(self.func.try_dests(d))
+    }
+
     fn check_block_call(&mut self, inst: Inst, call: BlockCall) {
         self.check_block_call_after(inst, call, &[]);
     }
@@ -323,12 +332,10 @@ impl Verifier<'_> {
                     }
                 }
             }
-            InstData::TryCall {
-                func,
-                args,
-                normal,
-                pad,
-            } => {
+            InstData::TryCall { func, args, dests } => {
+                let Some(TryDestsData { normal, pad }) = self.dests(inst, dests) else {
+                    return;
+                };
                 if func.index() >= f.func_refs.len() {
                     self.error(Some(inst), format_args!("{func} was not imported"));
                 } else {
@@ -342,9 +349,11 @@ impl Verifier<'_> {
                 sig,
                 callee,
                 args,
-                normal,
-                pad,
+                dests,
             } => {
+                let Some(TryDestsData { normal, pad }) = self.dests(inst, dests) else {
+                    return;
+                };
                 self.expect(inst, callee, Type::I64);
                 if sig.index() >= f.sigs.len() {
                     self.error(Some(inst), format_args!("{sig} was not imported"));
@@ -538,9 +547,8 @@ pub fn operands(f: &Function, inst: Inst, out: &mut Vec<Value>) {
             expected,
             replacement,
         } => out.extend_from_slice(&[addr, expected, replacement]),
-        InstData::TryCall {
-            args, normal, pad, ..
-        } => {
+        InstData::TryCall { args, dests, .. } => {
+            let TryDestsData { normal, pad } = f.try_dests(dests);
             out.extend_from_slice(f.list(args));
             out.extend_from_slice(f.list(normal.args));
             out.extend_from_slice(f.list(pad.args));
@@ -548,10 +556,10 @@ pub fn operands(f: &Function, inst: Inst, out: &mut Vec<Value>) {
         InstData::TryCallIndirect {
             callee,
             args,
-            normal,
-            pad,
+            dests,
             ..
         } => {
+            let TryDestsData { normal, pad } = f.try_dests(dests);
             out.push(callee);
             out.extend_from_slice(f.list(args));
             out.extend_from_slice(f.list(normal.args));
@@ -624,9 +632,8 @@ pub fn for_each_operand(f: &Function, inst: Inst, mut visit: impl FnMut(Value)) 
             visit(expected);
             visit(replacement)
         }
-        InstData::TryCall {
-            args, normal, pad, ..
-        } => {
+        InstData::TryCall { args, dests, .. } => {
+            let TryDestsData { normal, pad } = f.try_dests(dests);
             f.list(args).iter().for_each(|&v| visit(v));
             f.list(normal.args).iter().for_each(|&v| visit(v));
             f.list(pad.args).iter().for_each(|&v| visit(v));
@@ -634,10 +641,10 @@ pub fn for_each_operand(f: &Function, inst: Inst, mut visit: impl FnMut(Value)) 
         InstData::TryCallIndirect {
             callee,
             args,
-            normal,
-            pad,
+            dests,
             ..
         } => {
+            let TryDestsData { normal, pad } = f.try_dests(dests);
             visit(callee);
             f.list(args).iter().for_each(|&v| visit(v));
             f.list(normal.args).iter().for_each(|&v| visit(v));
@@ -682,5 +689,31 @@ pub fn for_each_operand(f: &Function, inst: Inst, mut visit: impl FnMut(Value)) 
                 f.list(c.args).iter().for_each(|&v| visit(v));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FunctionBuilder;
+
+    #[test]
+    fn a_try_call_whose_destinations_are_missing() {
+        let mut func = Function::new("f", Signature::new(&[], &[]));
+        let mut b = FunctionBuilder::new(&mut func);
+        let entry = b.create_block();
+        let ok = b.create_block();
+        let pad = b.create_block();
+        b.switch_to_block(entry);
+        let callee = b.import_function(FuncId::new(0), Signature::new(&[], &[]));
+        b.ins().try_call(callee, &[], ok, &[], pad, &[]);
+        b.switch_to_block(ok);
+        b.ins().return_(&[]);
+        b.switch_to_block(pad);
+        b.ins().return_(&[]);
+        assert_eq!(verify(&func), Ok(()));
+        func.try_dests.clear();
+        let err = verify(&func).unwrap_err();
+        assert!(err.contains("td0 does not exist"), "{err}");
     }
 }

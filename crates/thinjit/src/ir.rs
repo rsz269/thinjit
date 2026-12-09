@@ -92,6 +92,12 @@ entity!(
     "jt"
 );
 entity!(
+    /// The two destinations of a `try_call`, kept apart so that every
+    /// instruction stays small (`Function::try_dests`).
+    TryDests,
+    "td"
+);
+entity!(
     /// A function declared in a `Module`.
     FuncId,
     "func"
@@ -592,18 +598,18 @@ pub enum InstData {
     /// raises and a runtime's unwinder finds this call site in
     /// `Module::landing_pad`, execution goes on at `pad` instead, with
     /// `pad.args` (values from before the call).
+    ///
+    /// `normal` and `pad` are kept apart, in `Function::try_dests`.
     TryCall {
         func: FuncRef,
         args: ValueList,
-        normal: BlockCall,
-        pad: BlockCall,
+        dests: TryDests,
     },
     TryCallIndirect {
         sig: SigRef,
         callee: Value,
         args: ValueList,
-        normal: BlockCall,
-        pad: BlockCall,
+        dests: TryDests,
     },
     /// To `then_dest` if `cond` is non-zero, else to `else_dest`.
     Brif {
@@ -683,6 +689,14 @@ pub struct Function {
     pub(crate) func_refs: Vec<ExtFunc>,
     pub(crate) sigs: Vec<Signature>,
     pub(crate) jump_tables: Vec<JumpTableData>,
+    pub(crate) try_dests: Vec<TryDestsData>,
+}
+
+/// Where a `try_call` goes: on a normal return, and when what it calls raises.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TryDestsData {
+    pub normal: BlockCall,
+    pub pad: BlockCall,
 }
 
 /// A jump table's targets, and where an index out of range goes.
@@ -718,6 +732,7 @@ impl Function {
         self.func_refs.clear();
         self.sigs.clear();
         self.jump_tables.clear();
+        self.try_dests.clear();
     }
 
     /// Makes a function of a module callable from this one.
@@ -915,6 +930,20 @@ impl Function {
         self.jump_tables.len()
     }
 
+    /// Records a `try_call`'s two destinations, for the instruction to name.
+    pub fn create_try_dests(&mut self, normal: BlockCall, pad: BlockCall) -> TryDests {
+        self.try_dests.push(TryDestsData { normal, pad });
+        TryDests::new(self.try_dests.len() - 1)
+    }
+
+    pub fn try_dests(&self, d: TryDests) -> TryDestsData {
+        self.try_dests[d.index()]
+    }
+
+    pub fn num_try_dests(&self) -> usize {
+        self.try_dests.len()
+    }
+
     /// Where a terminator can go, appended to `out`.
     pub fn branch_destinations(&self, inst: Inst, out: &mut Vec<BlockCall>) {
         match *self.inst(inst) {
@@ -929,8 +958,10 @@ impl Function {
                 out.push(t.default);
                 out.extend_from_slice(&t.targets);
             }
-            InstData::TryCall { normal, pad, .. }
-            | InstData::TryCallIndirect { normal, pad, .. } => out.extend([normal, pad]),
+            InstData::TryCall { dests, .. } | InstData::TryCallIndirect { dests, .. } => {
+                let d = self.try_dests(dests);
+                out.extend([d.normal, d.pad])
+            }
             _ => {}
         }
     }
@@ -1118,33 +1149,31 @@ impl Function {
                     targets.join(", ")
                 )
             }
-            InstData::TryCall {
-                func,
-                args,
-                normal,
-                pad,
-            } => {
+            InstData::TryCall { func, args, dests } => {
+                let d = self.try_dests(dests);
                 write!(
                     f,
                     "try_call {func}({}), {}, pad {}",
                     list(args),
-                    call(normal),
-                    call(pad)
+                    call(d.normal),
+                    call(d.pad)
                 )
             }
             InstData::TryCallIndirect {
                 sig,
                 callee,
                 args,
-                normal,
-                pad,
-            } => write!(
-                f,
-                "try_call_indirect {sig}, {callee}({}), {}, pad {}",
-                list(args),
-                call(normal),
-                call(pad)
-            ),
+                dests,
+            } => {
+                let d = self.try_dests(dests);
+                write!(
+                    f,
+                    "try_call_indirect {sig}, {callee}({}), {}, pad {}",
+                    list(args),
+                    call(d.normal),
+                    call(d.pad)
+                )
+            }
         }
     }
 }

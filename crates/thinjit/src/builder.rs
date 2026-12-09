@@ -461,15 +461,8 @@ impl InstBuilder<'_, '_> {
         let args = self.b.func.make_list(args);
         let normal = self.b.block_call(normal, normal_args);
         let pad = self.b.block_call(pad, pad_args);
-        self.b.append(
-            InstData::TryCall {
-                func,
-                args,
-                normal,
-                pad,
-            },
-            &[],
-        )
+        let dests = self.b.func.create_try_dests(normal, pad);
+        self.b.append(InstData::TryCall { func, args, dests }, &[])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -486,13 +479,13 @@ impl InstBuilder<'_, '_> {
         let args = self.b.func.make_list(args);
         let normal = self.b.block_call(normal, normal_args);
         let pad = self.b.block_call(pad, pad_args);
+        let dests = self.b.func.create_try_dests(normal, pad);
         self.b.append(
             InstData::TryCallIndirect {
                 sig,
                 callee,
                 args,
-                normal,
-                pad,
+                dests,
             },
             &[],
         )

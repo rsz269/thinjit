@@ -338,11 +338,12 @@ impl Codegen {
         // Landing stubs: an unwinder resumes here with this frame's `rbp`.
         for n in 0..self.pad_stubs.len() {
             let (label, inst) = self.pad_stubs[n];
-            let (InstData::TryCall { pad, .. } | InstData::TryCallIndirect { pad, .. }) =
+            let (InstData::TryCall { dests, .. } | InstData::TryCallIndirect { dests, .. }) =
                 *func.inst(inst)
             else {
                 unreachable!("only try_call has a landing stub")
             };
+            let pad = func.try_dests(dests).pad;
             self.starts.push((self.asm.pos() as u32, func.srcloc(inst)));
             self.avail = None;
             self.asm.bind(label);
@@ -496,9 +497,9 @@ impl Codegen {
                     } => slot_use(slot, Some(f.value_type(value)), offset == 0),
                     InstData::StackAddr { slot, .. } => slot_use(slot, None, false),
                     InstData::Call { .. } | InstData::CallIndirect { .. } => calls.push(ord),
-                    InstData::TryCall { normal, pad, .. }
-                    | InstData::TryCallIndirect { normal, pad, .. } => {
+                    InstData::TryCall { dests, .. } | InstData::TryCallIndirect { dests, .. } => {
                         try_calls.push(ord);
+                        let TryDestsData { normal, pad } = f.try_dests(dests);
                         // Read after the call or at the landing pad, where no
                         // register is left.
                         for &v in f.list(normal.args).iter().chain(f.list(pad.args)) {
@@ -1444,24 +1445,23 @@ impl Codegen {
                 self.call(f, Target::Value(target), s, f.list(args), out)?;
                 self.call_result(f, inst);
             }
-            InstData::TryCall {
-                func, args, normal, ..
-            } => {
+            InstData::TryCall { func, args, dests } => {
                 self.sync_vars(f, true);
                 let ext = f.func_ref(func);
                 self.call(f, Target::Func(ext.id), &ext.sig, f.list(args), out)?;
+                let normal = f.try_dests(dests).normal;
                 self.after_try_call(f, inst, &ext.sig, normal, next);
             }
             InstData::TryCallIndirect {
                 sig,
                 callee: target,
                 args,
-                normal,
-                ..
+                dests,
             } => {
                 self.sync_vars(f, true);
                 let s = f.sig_ref(sig);
                 self.call(f, Target::Value(target), s, f.list(args), out)?;
+                let normal = f.try_dests(dests).normal;
                 self.after_try_call(f, inst, s, normal, next);
             }
             InstData::BrTable { index, table } => self.br_table(f, index, table, out)?,
@@ -2334,7 +2334,8 @@ fn for_each_target(f: &Function, inst: Inst, mut g: impl FnMut(BlockCall)) {
             g(t.default);
             t.targets.iter().for_each(|&c| g(c));
         }
-        InstData::TryCall { normal, pad, .. } | InstData::TryCallIndirect { normal, pad, .. } => {
+        InstData::TryCall { dests, .. } | InstData::TryCallIndirect { dests, .. } => {
+            let TryDestsData { normal, pad } = f.try_dests(dests);
             g(normal);
             g(pad);
         }
