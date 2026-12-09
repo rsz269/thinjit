@@ -1,0 +1,686 @@
+//! Checks a function before compilation: types, block structure, and that every
+//! use of a value is dominated by its definition.
+//!
+//! Code generation assumes a verified function. A front end that produces
+//! correct IR can skip verification (`Module::set_verify(false)`) to compile
+//! faster; tests and debug builds should not.
+
+use crate::ir::*;
+use std::fmt::Write;
+
+/// Every problem found in `func`, or `Ok`.
+pub fn verify(func: &Function) -> Result<(), String> {
+    let mut v = Verifier {
+        func,
+        errors: String::new(),
+        pos: vec![(u32::MAX, 0); func.num_insts()],
+    };
+    v.run();
+    if v.errors.is_empty() {
+        Ok(())
+    } else {
+        Err(v.errors)
+    }
+}
+
+struct Verifier<'a> {
+    func: &'a Function,
+    errors: String,
+    /// For each instruction: the index of its block in the layout and its place
+    /// in that block.
+    pos: Vec<(u32, u32)>,
+}
+
+impl Verifier<'_> {
+    fn error(&mut self, inst: Option<Inst>, msg: std::fmt::Arguments) {
+        let f = self.func;
+        match inst {
+            Some(i) => {
+                let _ = writeln!(self.errors, "%{}: {i}: {msg}", f.name);
+            }
+            None => {
+                let _ = writeln!(self.errors, "%{}: {msg}", f.name);
+            }
+        }
+    }
+
+    fn run(&mut self) {
+        let f = self.func;
+        let Some(&entry) = f.layout().first() else {
+            self.error(None, format_args!("the function has no blocks"));
+            return;
+        };
+        let params: Vec<Type> = f
+            .block_params(entry)
+            .iter()
+            .map(|&v| f.value_type(v))
+            .collect();
+        if params != f.signature.params {
+            self.error(
+                None,
+                format_args!(
+                    "the entry block's parameters {params:?} differ from the signature's {:?}",
+                    f.signature.params
+                ),
+            );
+        }
+        for (bi, &block) in f.layout().iter().enumerate() {
+            let insts = f.block_insts(block);
+            match insts.last() {
+                None => self.error(
+                    None,
+                    format_args!("{block} is empty: a block ends with a terminator"),
+                ),
+                Some(&last) if !f.inst(last).is_terminator() => self.error(
+                    Some(last),
+                    format_args!("{block} does not end with a terminator"),
+                ),
+                _ => {}
+            }
+            for (n, &inst) in insts.iter().enumerate() {
+                self.pos[inst.index()] = (bi as u32, n as u32);
+                if n + 1 < insts.len() && f.inst(inst).is_terminator() {
+                    self.error(
+                        Some(inst),
+                        format_args!("a terminator in the middle of {block}"),
+                    );
+                }
+            }
+        }
+        for &block in f.layout() {
+            for &inst in f.block_insts(block) {
+                self.check_types(inst);
+            }
+        }
+        if self.errors.is_empty() {
+            self.check_dominance();
+        }
+    }
+
+    fn ty(&self, v: Value) -> Type {
+        self.func.value_type(v)
+    }
+
+    fn expect(&mut self, inst: Inst, v: Value, ty: Type) {
+        if self.ty(v) != ty {
+            self.error(
+                Some(inst),
+                format_args!("{v} is {}, expected {ty}", self.ty(v)),
+            );
+        }
+    }
+
+    fn expect_int(&mut self, inst: Inst, v: Value) {
+        if !self.ty(v).is_int() {
+            self.error(
+                Some(inst),
+                format_args!("{v} is {}, expected an integer", self.ty(v)),
+            );
+        }
+    }
+
+    fn expect_args(&mut self, inst: Inst, what: &str, args: &[Value], types: &[Type]) {
+        let got: Vec<Type> = args.iter().map(|&v| self.ty(v)).collect();
+        if got != types {
+            self.error(
+                Some(inst),
+                format_args!("{what} takes {types:?}, given {got:?}"),
+            );
+        }
+    }
+
+    fn check_block_call(&mut self, inst: Inst, call: BlockCall) {
+        self.check_block_call_after(inst, call, &[]);
+    }
+
+    /// Checks a branch whose destination's first parameters take `results` (a
+    /// `try_call`'s return values) and the rest the branch's arguments.
+    fn check_block_call_after(&mut self, inst: Inst, call: BlockCall, results: &[Type]) {
+        let f = self.func;
+        if call.block.index() >= f.num_blocks() || !f.blocks[call.block.index()].in_layout {
+            self.error(
+                Some(inst),
+                format_args!("branch to {}, which has no code", call.block),
+            );
+            return;
+        }
+        if f.layout()[0] == call.block {
+            self.error(Some(inst), format_args!("branch to the entry block"));
+        }
+        let types: Vec<Type> = f
+            .block_params(call.block)
+            .iter()
+            .map(|&v| f.value_type(v))
+            .collect();
+        if !types.starts_with(results) {
+            self.error(
+                Some(inst),
+                format_args!(
+                    "{} must take the call's results {results:?} first, but takes {types:?}",
+                    call.block
+                ),
+            );
+            return;
+        }
+        let what = call.block.to_string();
+        self.expect_args(inst, &what, f.list(call.args), &types[results.len()..]);
+    }
+
+    fn check_slot_access(&mut self, inst: Inst, slot: StackSlot, offset: i32, ty: Type) {
+        let f = self.func;
+        if slot.index() >= f.num_stack_slots() {
+            self.error(Some(inst), format_args!("{slot} does not exist"));
+        } else if offset < 0 || offset as u64 + ty.bytes() as u64 > f.stack_slot_size(slot) as u64 {
+            self.error(
+                Some(inst),
+                format_args!("{} bytes at offset {offset} are outside {slot}", ty.bytes()),
+            );
+        }
+    }
+
+    fn check_atomic_type(&mut self, inst: Inst, ty: Type) {
+        if !ty.is_int() {
+            self.error(
+                Some(inst),
+                format_args!("atomic accesses are on integers, not {ty}"),
+            );
+        }
+    }
+
+    fn check_types(&mut self, inst: Inst) {
+        let f = self.func;
+        match *f.inst(inst) {
+            InstData::Iconst { ty, .. } => {
+                if !ty.is_int() {
+                    self.error(Some(inst), format_args!("iconst of {ty}: use f64const"));
+                }
+            }
+            InstData::F64const { .. } | InstData::Trap => {}
+            InstData::Unary { op, arg } => {
+                if op.is_float() {
+                    self.expect(inst, arg, Type::F64);
+                } else {
+                    self.expect_int(inst, arg);
+                }
+            }
+            InstData::Binary { op, args: [a, b] } => {
+                if op.is_float() {
+                    self.expect(inst, a, Type::F64);
+                } else {
+                    self.expect_int(inst, a);
+                }
+                self.expect(inst, b, self.ty(a));
+            }
+            InstData::Overflow { args: [a, b], .. } => {
+                if !matches!(self.ty(a), Type::I32 | Type::I64) {
+                    self.error(
+                        Some(inst),
+                        format_args!("overflow arithmetic is on i32 or i64, given {}", self.ty(a)),
+                    );
+                }
+                self.expect(inst, b, self.ty(a));
+            }
+            InstData::Convert { op, ty, arg } => {
+                let from = self.ty(arg);
+                let ok = match op {
+                    ConvertOp::Uextend | ConvertOp::Sextend => {
+                        from.is_int() && ty.is_int() && ty.bits() > from.bits()
+                    }
+                    ConvertOp::Ireduce => from.is_int() && ty.is_int() && ty.bits() < from.bits(),
+                    ConvertOp::FcvtFromSint => from.is_int() && ty == Type::F64,
+                    ConvertOp::FcvtToSint => from == Type::F64 && ty.is_int(),
+                    ConvertOp::Bitcast => {
+                        matches!((from, ty), (Type::I64, Type::F64) | (Type::F64, Type::I64))
+                    }
+                };
+                if !ok {
+                    self.error(
+                        Some(inst),
+                        format_args!("cannot convert {from} to {ty} this way"),
+                    );
+                }
+            }
+            InstData::Icmp { args: [a, b], .. } => {
+                self.expect_int(inst, a);
+                self.expect(inst, b, self.ty(a));
+            }
+            InstData::Fcmp { args: [a, b], .. } => {
+                self.expect(inst, a, Type::F64);
+                self.expect(inst, b, Type::F64);
+            }
+            InstData::Select { cond, args: [a, b] } => {
+                self.expect_int(inst, cond);
+                self.expect(inst, b, self.ty(a));
+            }
+            InstData::Load {
+                ty, access, addr, ..
+            } => {
+                self.expect(inst, addr, Type::I64);
+                let ok =
+                    access == ty || (ty.is_int() && access.is_int() && access.bits() < ty.bits());
+                if !ok {
+                    self.error(Some(inst), format_args!("cannot load {access} as {ty}"));
+                }
+            }
+            InstData::Store {
+                access,
+                value,
+                addr,
+                ..
+            } => {
+                self.expect(inst, addr, Type::I64);
+                let ty = self.ty(value);
+                let ok =
+                    access == ty || (ty.is_int() && access.is_int() && access.bits() < ty.bits());
+                if !ok {
+                    self.error(Some(inst), format_args!("cannot store {ty} as {access}"));
+                }
+            }
+            InstData::StackAddr { slot, offset } => {
+                if slot.index() >= f.num_stack_slots() {
+                    self.error(Some(inst), format_args!("{slot} does not exist"));
+                } else if offset < 0 || offset as u32 > f.stack_slot_size(slot) {
+                    self.error(
+                        Some(inst),
+                        format_args!("offset {offset} is outside {slot}"),
+                    );
+                }
+            }
+            InstData::StackLoad { ty, slot, offset } => {
+                self.check_slot_access(inst, slot, offset, ty)
+            }
+            InstData::StackStore {
+                value,
+                slot,
+                offset,
+            } => self.check_slot_access(inst, slot, offset, self.ty(value)),
+            InstData::Call { func, args } => {
+                if func.index() >= f.func_refs.len() {
+                    self.error(Some(inst), format_args!("{func} was not imported"));
+                } else {
+                    let params = &f.func_ref(func).sig.params;
+                    self.expect_args(inst, &func.to_string(), f.list(args), params);
+                }
+            }
+            InstData::CallIndirect { sig, callee, args } => {
+                self.expect(inst, callee, Type::I64);
+                if sig.index() >= f.sigs.len() {
+                    self.error(Some(inst), format_args!("{sig} was not imported"));
+                } else {
+                    self.expect_args(inst, &sig.to_string(), f.list(args), &f.sig_ref(sig).params);
+                }
+            }
+            InstData::Jump { dest } => self.check_block_call(inst, dest),
+            InstData::BrTable { index, table } => {
+                self.expect_int(inst, index);
+                if table.index() >= f.num_jump_tables() {
+                    self.error(Some(inst), format_args!("{table} does not exist"));
+                } else {
+                    let t = f.jump_table(table);
+                    self.check_block_call(inst, t.default);
+                    for &c in &t.targets {
+                        self.check_block_call(inst, c);
+                    }
+                }
+            }
+            InstData::TryCall {
+                func,
+                args,
+                normal,
+                pad,
+            } => {
+                if func.index() >= f.func_refs.len() {
+                    self.error(Some(inst), format_args!("{func} was not imported"));
+                } else {
+                    let sig = &f.func_ref(func).sig;
+                    self.expect_args(inst, &func.to_string(), f.list(args), &sig.params);
+                    self.check_block_call_after(inst, normal, &sig.returns);
+                }
+                self.check_block_call(inst, pad);
+            }
+            InstData::TryCallIndirect {
+                sig,
+                callee,
+                args,
+                normal,
+                pad,
+            } => {
+                self.expect(inst, callee, Type::I64);
+                if sig.index() >= f.sigs.len() {
+                    self.error(Some(inst), format_args!("{sig} was not imported"));
+                } else {
+                    let s = f.sig_ref(sig);
+                    self.expect_args(inst, &sig.to_string(), f.list(args), &s.params);
+                    self.check_block_call_after(inst, normal, &s.returns);
+                }
+                self.check_block_call(inst, pad);
+            }
+            InstData::GetFramePointer | InstData::GetStackPointer | InstData::Fence => {}
+            InstData::AtomicLoad { ty, addr } => {
+                self.expect(inst, addr, Type::I64);
+                self.check_atomic_type(inst, ty);
+            }
+            InstData::AtomicStore { value, addr } | InstData::AtomicRmw { value, addr, .. } => {
+                self.expect(inst, addr, Type::I64);
+                self.check_atomic_type(inst, self.ty(value));
+            }
+            InstData::AtomicCas {
+                addr,
+                expected,
+                replacement,
+            } => {
+                self.expect(inst, addr, Type::I64);
+                self.check_atomic_type(inst, self.ty(expected));
+                self.expect(inst, replacement, self.ty(expected));
+            }
+            InstData::Brif {
+                cond,
+                then_dest,
+                else_dest,
+            } => {
+                self.expect_int(inst, cond);
+                self.check_block_call(inst, then_dest);
+                self.check_block_call(inst, else_dest);
+            }
+            InstData::Return { args } => {
+                self.expect_args(inst, "return", f.list(args), &f.signature.returns);
+            }
+        }
+    }
+
+    /// Checks that each value is defined before its uses, in reachable code, with
+    /// dominators computed as Cooper, Harvey and Kennedy do ("A simple, fast
+    /// dominance algorithm", 2001).
+    fn check_dominance(&mut self) {
+        let f = self.func;
+        let nb = f.layout().len();
+        let mut layout_index = vec![usize::MAX; f.num_blocks()];
+        for (i, &b) in f.layout().iter().enumerate() {
+            layout_index[b.index()] = i;
+        }
+        let succs = |bi: usize| -> Vec<usize> {
+            let last = *f.block_insts(f.layout()[bi]).last().unwrap();
+            let mut dests = Vec::new();
+            f.branch_destinations(last, &mut dests);
+            dests
+                .iter()
+                .map(|c| layout_index[c.block.index()])
+                .collect()
+        };
+        // Reverse postorder from the entry, iteratively.
+        let mut rpo_num = vec![usize::MAX; nb];
+        let mut postorder = Vec::with_capacity(nb);
+        let mut visited = vec![false; nb];
+        let mut stack = vec![(0usize, succs(0), 0usize)];
+        visited[0] = true;
+        while let Some((b, ss, i)) = stack.last_mut() {
+            if *i < ss.len() {
+                let s = ss[*i];
+                *i += 1;
+                if !visited[s] {
+                    visited[s] = true;
+                    let s_succs = succs(s);
+                    stack.push((s, s_succs, 0));
+                }
+            } else {
+                postorder.push(*b);
+                stack.pop();
+            }
+        }
+        let rpo: Vec<usize> = postorder.iter().rev().copied().collect();
+        for (n, &b) in rpo.iter().enumerate() {
+            rpo_num[b] = n;
+        }
+        let mut preds = vec![Vec::new(); nb];
+        for &b in &rpo {
+            for s in succs(b) {
+                preds[s].push(b);
+            }
+        }
+        let mut idom = vec![usize::MAX; nb];
+        idom[0] = 0;
+        let intersect = |idom: &[usize], mut a: usize, mut b: usize| {
+            while a != b {
+                while rpo_num[a] > rpo_num[b] {
+                    a = idom[a];
+                }
+                while rpo_num[b] > rpo_num[a] {
+                    b = idom[b];
+                }
+            }
+            a
+        };
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in rpo.iter().skip(1) {
+                let mut new = usize::MAX;
+                for &p in &preds[b] {
+                    if idom[p] != usize::MAX {
+                        new = if new == usize::MAX {
+                            p
+                        } else {
+                            intersect(&idom, p, new)
+                        };
+                    }
+                }
+                if idom[b] != new {
+                    idom[b] = new;
+                    changed = true;
+                }
+            }
+        }
+        let dominates = |a: usize, mut b: usize| loop {
+            if a == b {
+                return true;
+            }
+            if b == 0 || idom[b] == usize::MAX {
+                return false;
+            }
+            b = idom[b];
+        };
+        let mut uses = Vec::new();
+        for (bi, &block) in f.layout().iter().enumerate() {
+            if !visited[bi] {
+                continue; // unreachable code is not checked
+            }
+            for (n, &inst) in f.block_insts(block).iter().enumerate() {
+                uses.clear();
+                operands(f, inst, &mut uses);
+                for &v in &uses {
+                    let ok = match f.value_def(v) {
+                        ValueDef::Param(b, _) => {
+                            let db = layout_index[b.index()];
+                            db != usize::MAX && visited[db] && dominates(db, bi)
+                        }
+                        ValueDef::Result(i, _) => {
+                            let (db, dn) = self.pos[i.index()];
+                            let db = db as usize;
+                            db != u32::MAX as usize
+                                && visited[db]
+                                && if db == bi {
+                                    (dn as usize) < n
+                                } else {
+                                    dominates(db, bi)
+                                }
+                        }
+                    };
+                    if !ok {
+                        self.error(
+                            Some(inst),
+                            format_args!("{v} is used where its definition does not dominate"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The values an instruction reads, appended to `out`.
+pub fn operands(f: &Function, inst: Inst, out: &mut Vec<Value>) {
+    match *f.inst(inst) {
+        InstData::Iconst { .. }
+        | InstData::F64const { .. }
+        | InstData::StackAddr { .. }
+        | InstData::StackLoad { .. }
+        | InstData::GetFramePointer
+        | InstData::GetStackPointer
+        | InstData::Fence
+        | InstData::Trap => {}
+        InstData::AtomicLoad { addr, .. } => out.push(addr),
+        InstData::StackStore { value, .. } => out.push(value),
+        InstData::AtomicStore { value, addr } | InstData::AtomicRmw { value, addr, .. } => {
+            out.extend_from_slice(&[addr, value])
+        }
+        InstData::AtomicCas {
+            addr,
+            expected,
+            replacement,
+        } => out.extend_from_slice(&[addr, expected, replacement]),
+        InstData::TryCall {
+            args, normal, pad, ..
+        } => {
+            out.extend_from_slice(f.list(args));
+            out.extend_from_slice(f.list(normal.args));
+            out.extend_from_slice(f.list(pad.args));
+        }
+        InstData::TryCallIndirect {
+            callee,
+            args,
+            normal,
+            pad,
+            ..
+        } => {
+            out.push(callee);
+            out.extend_from_slice(f.list(args));
+            out.extend_from_slice(f.list(normal.args));
+            out.extend_from_slice(f.list(pad.args));
+        }
+        InstData::Unary { arg, .. } | InstData::Convert { arg, .. } => out.push(arg),
+        InstData::Binary { args, .. }
+        | InstData::Overflow { args, .. }
+        | InstData::Icmp { args, .. }
+        | InstData::Fcmp { args, .. } => out.extend_from_slice(&args),
+        InstData::Select { cond, args } => {
+            out.push(cond);
+            out.extend_from_slice(&args);
+        }
+        InstData::Load { addr, .. } => out.push(addr),
+        InstData::Store { value, addr, .. } => out.extend_from_slice(&[value, addr]),
+        InstData::Call { args, .. } | InstData::Return { args } => {
+            out.extend_from_slice(f.list(args))
+        }
+        InstData::CallIndirect { callee, args, .. } => {
+            out.push(callee);
+            out.extend_from_slice(f.list(args));
+        }
+        InstData::Jump { dest } => out.extend_from_slice(f.list(dest.args)),
+        InstData::Brif {
+            cond,
+            then_dest,
+            else_dest,
+        } => {
+            out.push(cond);
+            out.extend_from_slice(f.list(then_dest.args));
+            out.extend_from_slice(f.list(else_dest.args));
+        }
+        InstData::BrTable { index, table } => {
+            out.push(index);
+            let t = f.jump_table(table);
+            out.extend_from_slice(f.list(t.default.args));
+            for c in &t.targets {
+                out.extend_from_slice(f.list(c.args));
+            }
+        }
+    }
+}
+
+/// Calls `visit` with each value `inst` reads, branch arguments included, in
+/// the order `operands` gives them.
+#[inline]
+pub fn for_each_operand(f: &Function, inst: Inst, mut visit: impl FnMut(Value)) {
+    match *f.inst(inst) {
+        InstData::Iconst { .. }
+        | InstData::F64const { .. }
+        | InstData::StackAddr { .. }
+        | InstData::StackLoad { .. }
+        | InstData::GetFramePointer
+        | InstData::GetStackPointer
+        | InstData::Fence
+        | InstData::Trap => {}
+        InstData::AtomicLoad { addr, .. } => visit(addr),
+        InstData::StackStore { value, .. } => visit(value),
+        InstData::AtomicStore { value, addr } | InstData::AtomicRmw { value, addr, .. } => {
+            visit(addr);
+            visit(value)
+        }
+        InstData::AtomicCas {
+            addr,
+            expected,
+            replacement,
+        } => {
+            visit(addr);
+            visit(expected);
+            visit(replacement)
+        }
+        InstData::TryCall {
+            args, normal, pad, ..
+        } => {
+            f.list(args).iter().for_each(|&v| visit(v));
+            f.list(normal.args).iter().for_each(|&v| visit(v));
+            f.list(pad.args).iter().for_each(|&v| visit(v));
+        }
+        InstData::TryCallIndirect {
+            callee,
+            args,
+            normal,
+            pad,
+            ..
+        } => {
+            visit(callee);
+            f.list(args).iter().for_each(|&v| visit(v));
+            f.list(normal.args).iter().for_each(|&v| visit(v));
+            f.list(pad.args).iter().for_each(|&v| visit(v));
+        }
+        InstData::Unary { arg, .. } | InstData::Convert { arg, .. } => visit(arg),
+        InstData::Binary { args, .. }
+        | InstData::Overflow { args, .. }
+        | InstData::Icmp { args, .. }
+        | InstData::Fcmp { args, .. } => args.iter().for_each(|&v| visit(v)),
+        InstData::Select { cond, args } => {
+            visit(cond);
+            args.iter().for_each(|&v| visit(v));
+        }
+        InstData::Load { addr, .. } => visit(addr),
+        InstData::Store { value, addr, .. } => {
+            visit(value);
+            visit(addr)
+        }
+        InstData::Call { args, .. } | InstData::Return { args } => {
+            f.list(args).iter().for_each(|&v| visit(v))
+        }
+        InstData::CallIndirect { callee, args, .. } => {
+            visit(callee);
+            f.list(args).iter().for_each(|&v| visit(v));
+        }
+        InstData::Jump { dest } => f.list(dest.args).iter().for_each(|&v| visit(v)),
+        InstData::Brif {
+            cond,
+            then_dest,
+            else_dest,
+        } => {
+            visit(cond);
+            f.list(then_dest.args).iter().for_each(|&v| visit(v));
+            f.list(else_dest.args).iter().for_each(|&v| visit(v));
+        }
+        InstData::BrTable { index, table } => {
+            visit(index);
+            let t = f.jump_table(table);
+            f.list(t.default.args).iter().for_each(|&v| visit(v));
+            for c in &t.targets {
+                f.list(c.args).iter().for_each(|&v| visit(v));
+            }
+        }
+    }
+}

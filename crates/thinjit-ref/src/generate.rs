@@ -1,0 +1,757 @@
+//! Random valid functions `(i64, i64) -> i64`, for differential tests and
+//! benchmarks.
+//!
+//! Blocks branch to later blocks, and some back to an earlier one, making a
+//! loop; each such branch is taken at most twice per call (a counter of its own
+//! says), so every function terminates. A block uses its own values, its
+//! parameters, and the entry block's values (the entry dominates every block);
+//! other values reach it as block arguments.
+//!
+//! The functions avoid what the two compilers may legitimately do differently:
+//! division traps (divisors are made non-zero and positive), out-of-range
+//! float-to-int conversions (only halves of `i32`s are converted back), and NaN
+//! bit patterns (NaNs are replaced by one constant before their bits are read).
+//! Everything else must give identical results.
+
+use thinjit::ir::BinaryOp;
+use thinjit::{
+    FloatCC, FuncId, Function, FunctionBuilder, IntCC, Signature, StackSlot, Type, Value, Variable,
+};
+
+/// A small, fast, deterministic random number generator (xorshift64*).
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    /// A number in `0..n`.
+    pub fn below(&mut self, n: usize) -> usize {
+        (self.next_u64() % n as u64) as usize
+    }
+
+    pub fn pick<T: Copy>(&mut self, xs: &[T]) -> T {
+        xs[self.below(xs.len())]
+    }
+
+    /// An interesting 64-bit integer: small, a power of two near a boundary, or
+    /// anything.
+    pub fn int(&mut self) -> i64 {
+        match self.below(4) {
+            0 => self.below(17) as i64 - 8,
+            1 => (1i64 << self.below(64)).wrapping_add(self.below(3) as i64 - 1),
+            _ => self.next_u64() as i64,
+        }
+    }
+}
+
+/// The shape of the functions to make.
+#[derive(Clone, Copy, Debug)]
+pub struct Shape {
+    pub blocks: usize,
+    pub insts_per_block: usize,
+}
+
+/// The signature of every generated function.
+pub fn signature() -> Signature {
+    Signature::new(&[Type::I64, Type::I64], &[Type::I64])
+}
+
+/// The signature of the helper generated functions may call.
+pub fn helper_signature() -> Signature {
+    Signature::new(&[Type::I64, Type::I64], &[Type::I64])
+}
+
+/// The helper: something a compiler cannot see through.
+/// `helper`'s address, for indirect calls.
+fn helper_address() -> i64 {
+    helper as *const u8 as i64
+}
+
+pub extern "C" fn helper(a: i64, b: i64) -> i64 {
+    a.wrapping_mul(31) ^ b.rotate_left(7)
+}
+
+const INTS: [Type; 4] = [Type::I8, Type::I16, Type::I32, Type::I64];
+const BLOCK_PARAM_TYPES: [Type; 4] = [Type::I8, Type::I32, Type::I64, Type::F64];
+
+/// Builds a random function of roughly `shape` into `func`. `helper` is the
+/// helper's id in the module, if calls to it are wanted.
+pub fn generate(
+    rng: &mut Rng,
+    name: &str,
+    shape: Shape,
+    helper: Option<FuncId>,
+    func: &mut Function,
+) {
+    func.clear(name, signature());
+    let mut b = FunctionBuilder::new(func);
+    let n = shape.blocks.max(1);
+    let blocks: Vec<_> = (0..n).map(|_| b.create_block()).collect();
+    b.append_block_params_for_function_params(blocks[0]);
+    for &blk in &blocks[1..] {
+        for _ in 0..rng.below(4) {
+            b.append_block_param(blk, rng.pick(&BLOCK_PARAM_TYPES));
+        }
+    }
+    let helper = helper.map(|id| b.import_function(id, helper_signature()));
+    let slot = b.create_stack_slot(64);
+    let vars = VAR_TYPES.map(|t| (b.declare_var(t), t));
+    let mut g = Gen {
+        rng,
+        slot,
+        helper,
+        vars,
+        pool: Vec::new(),
+    };
+    let mut entry_values = Vec::new();
+    for (i, &blk) in blocks.iter().enumerate() {
+        // Sometimes a detour: a block only this one jumps to, which goes on
+        // as this one would, laid out before it. It reads this block's values,
+        // defined after it in the layout, so it does not put dominators first.
+        let detour = (i > 0 && i < n - 1 && g.rng.below(6) == 0).then(|| {
+            let x = b.create_block();
+            b.switch_to_block(x);
+            x
+        });
+        b.switch_to_block(blk);
+        g.pool.clear();
+        g.pool.extend_from_slice(&entry_values);
+        g.pool.extend_from_slice(b.block_params(blk));
+        if i == 0 {
+            // Zero the stack slot, so every load reads something defined.
+            let base = b.ins().stack_addr(slot, 0);
+            let zero = b.ins().iconst(Type::I64, 0);
+            for k in 0..8 {
+                b.ins().store(zero, base, 8 * k);
+            }
+        }
+        for _ in 0..shape.insts_per_block {
+            g.inst(&mut b);
+        }
+        if i == 0 {
+            entry_values = g.pool.clone();
+        }
+        if i == n - 1 {
+            // Return every value the block can see, mixed so that each counts:
+            // acc * 31 ^ v is one-to-one in acc, so no value's effect is lost.
+            // Narrower integers are widened; floats count by their bits, with
+            // NaNs made one. A quarter of the entry block's values are left
+            // out, counting only through their other uses: so some values
+            // made before a loop are last used inside it, and must live
+            // around it.
+            let seen = g.pool.clone();
+            let mut acc = g.value(&mut b, Type::I64);
+            for v in seen {
+                if entry_values.contains(&v) && g.rng.below(4) == 0 {
+                    continue;
+                }
+                let w = match b.value_type(v) {
+                    Type::I64 => v,
+                    Type::F64 => {
+                        let nan = b.ins().fcmp(FloatCC::Unordered, v, v);
+                        let canonical = b.ins().f64const(f64::NAN);
+                        let x = b.ins().select(nan, canonical, v);
+                        b.ins().bitcast(Type::I64, x)
+                    }
+                    _ => b.ins().uextend(Type::I64, v),
+                };
+                let r = b.ins().imul_imm(acc, 31);
+                acc = b.ins().bxor(r, w);
+            }
+            b.ins().return_(&[acc]);
+        } else {
+            if let Some(x) = detour {
+                b.ins().jump(x, &[]);
+                b.switch_to_block(x);
+                for _ in 0..1 + g.rng.below(4) {
+                    g.inst(&mut b);
+                }
+            }
+            let next = blocks[i + 1];
+            let other = blocks[i + 1 + g.rng.below(n - i - 1)];
+            let next_types: Vec<Type> = b
+                .block_params(next)
+                .iter()
+                .map(|&p| b.value_type(p))
+                .collect();
+            if i > 0 && g.rng.below(6) == 0 {
+                // A loop: back to an earlier block, not the entry (which nothing
+                // branches to), with values of this one.
+                let head = blocks[1 + g.rng.below(i)];
+                let counter = b.declare_var(Type::I64);
+                let c = b.use_var(counter);
+                let c = b.ins().iadd_imm(c, 1);
+                b.def_var(counter, c);
+                let back_args = g.args(&mut b, head);
+                let next_args = g.args(&mut b, next);
+                let limit = 1 + g.rng.below(3) as i64;
+                let more = b.ins().icmp_imm(IntCC::Ult, c, limit);
+                b.ins().brif(more, head, &back_args, next, &next_args);
+                continue;
+            }
+            let choice = g.rng.below(8);
+            if choice == 0 {
+                // A jump table over up to five later blocks.
+                let t = g.rng.pick(&[Type::I8, Type::I16, Type::I32]);
+                let index = g.value(&mut b, t);
+                let mut targets = Vec::new();
+                for _ in 0..g.rng.below(6) {
+                    let blk = blocks[i + 1 + g.rng.below(n - i - 1)];
+                    let args = g.args(&mut b, blk);
+                    targets.push((blk, args));
+                }
+                let default_args = g.args(&mut b, other);
+                let refs: Vec<(thinjit::Block, &[Value])> =
+                    targets.iter().map(|(blk, a)| (*blk, &a[..])).collect();
+                let jt = b.create_jump_table((other, &default_args), &refs);
+                b.ins().br_table(index, jt);
+                continue;
+            }
+            if choice == 1
+                && let Some(h) = g.helper
+                && next_types.first() == Some(&Type::I64)
+            {
+                // A try_call of the helper; its result goes to next's first
+                // parameter. Nothing raises, so the pad is never reached.
+                let (x, y) = (g.value(&mut b, Type::I64), g.value(&mut b, Type::I64));
+                let mut rest: Vec<Value> = next_types[1..]
+                    .iter()
+                    .map(|&t| g.value(&mut b, t))
+                    .collect();
+                let pad_args = g.args(&mut b, other);
+                let indirect = g.rng.below(2) == 0;
+                let callee = indirect.then(|| {
+                    let sig = b.import_signature(helper_signature());
+                    (sig, b.ins().iconst(Type::I64, helper_address()))
+                });
+                // Sometimes an argument for `next` made right before the call,
+                // which must not take it from `rax`.
+                if g.rng.below(2) == 0
+                    && let Some(last) = rest.last_mut()
+                {
+                    *last = g.fresh(&mut b, *last);
+                }
+                match callee {
+                    None => b.ins().try_call(h, &[x, y], next, &rest, other, &pad_args),
+                    Some((sig, callee)) => b.ins().try_call_indirect(
+                        sig,
+                        callee,
+                        &[x, y],
+                        next,
+                        &rest,
+                        other,
+                        &pad_args,
+                    ),
+                };
+                continue;
+            }
+            let next_args = g.args(&mut b, next);
+            if other == next || g.rng.below(4) == 0 {
+                b.ins().jump(next, &next_args);
+            } else {
+                let other_args = g.args(&mut b, other);
+                let cond = g.condition(&mut b);
+                if g.rng.below(2) == 0 {
+                    b.ins().brif(cond, next, &next_args, other, &other_args);
+                } else {
+                    b.ins().brif(cond, other, &other_args, next, &next_args);
+                }
+            }
+        }
+    }
+}
+
+const VAR_TYPES: [Type; 4] = [Type::I8, Type::I32, Type::I64, Type::F64];
+
+struct Gen<'r> {
+    rng: &'r mut Rng,
+    slot: StackSlot,
+    helper: Option<thinjit::FuncRef>,
+    /// Variables, set and read in any block: they start at zero, so every read
+    /// is defined.
+    vars: [(Variable, Type); 4],
+    /// The values the current block may use.
+    pool: Vec<Value>,
+}
+
+impl Gen<'_> {
+    /// A value of type `ty` from the pool, or a new constant.
+    fn value(&mut self, b: &mut FunctionBuilder, ty: Type) -> Value {
+        let candidates: Vec<Value> = self
+            .pool
+            .iter()
+            .copied()
+            .filter(|&v| b.value_type(v) == ty)
+            .collect();
+        if !candidates.is_empty() && self.rng.below(8) != 0 {
+            return self.rng.pick(&candidates);
+        }
+        let v = if ty == Type::F64 {
+            let x = self.rng.int() as f64 / (1 + self.rng.below(1000)) as f64;
+            b.ins().f64const(x)
+        } else {
+            b.ins().iconst(ty, self.rng.int())
+        };
+        self.pool.push(v);
+        v
+    }
+
+    fn args(&mut self, b: &mut FunctionBuilder, block: thinjit::Block) -> Vec<Value> {
+        let types: Vec<Type> = b
+            .block_params(block)
+            .iter()
+            .map(|&p| b.value_type(p))
+            .collect();
+        types.into_iter().map(|t| self.value(b, t)).collect()
+    }
+
+    /// A condition for a `brif` or `select` built right after: a value from
+    /// the pool, or a comparison made for it and used nowhere else, which the
+    /// code generator may fuse with its user.
+    /// Sometimes it is the overflow flag of arithmetic, or a fresh bool
+    /// compared with 0, as front ends test their checks.
+    fn condition(&mut self, b: &mut FunctionBuilder) -> Value {
+        if self.rng.below(2) == 0 {
+            let t = self.rng.pick(&INTS);
+            return self.value(b, t);
+        }
+        let c = self.comparison(b);
+        if self.rng.below(3) == 0 {
+            let cc = self.rng.pick(&[IntCC::Eq, IntCC::Ne]);
+            b.ins().icmp_imm(cc, c, 0)
+        } else {
+            c
+        }
+    }
+
+    /// A comparison, or an overflow flag, for `condition`.
+    fn comparison(&mut self, b: &mut FunctionBuilder) -> Value {
+        if self.rng.below(4) == 0 {
+            let t = self.rng.pick(&[Type::I32, Type::I64]);
+            let (x, y) = (self.value(b, t), self.value(b, t));
+            let (r, o) = match self.rng.below(3) {
+                0 => b.ins().sadd_overflow(x, y),
+                1 => b.ins().ssub_overflow(x, y),
+                _ => b.ins().smul_overflow(x, y),
+            };
+            self.push(r);
+            return o;
+        }
+        if self.rng.below(3) == 0 {
+            let (x, y) = (self.value(b, Type::F64), self.value(b, Type::F64));
+            let cc = self.rng.pick(&[
+                FloatCC::Eq,
+                FloatCC::Ne,
+                FloatCC::Lt,
+                FloatCC::Le,
+                FloatCC::Gt,
+                FloatCC::Ge,
+                FloatCC::Ordered,
+                FloatCC::Unordered,
+            ]);
+            b.ins().fcmp(cc, x, y)
+        } else {
+            let t = self.rng.pick(&INTS);
+            let (x, y) = (self.value(b, t), self.value(b, t));
+            let cc = self.rng.pick(&[
+                IntCC::Eq,
+                IntCC::Ne,
+                IntCC::Slt,
+                IntCC::Sge,
+                IntCC::Sgt,
+                IntCC::Sle,
+                IntCC::Ult,
+                IntCC::Uge,
+                IntCC::Ugt,
+                IntCC::Ule,
+            ]);
+            b.ins().icmp(cc, x, y)
+        }
+    }
+
+    /// A value made from `v` by one instruction that leaves it in `rax`.
+    fn fresh(&mut self, b: &mut FunctionBuilder, v: Value) -> Value {
+        match b.value_type(v) {
+            Type::F64 => {
+                let bits = b.ins().bitcast(Type::I64, v);
+                let bits = b.ins().bxor_imm(bits, 1);
+                b.ins().bitcast(Type::F64, bits)
+            }
+            _ => b.ins().bnot(v),
+        }
+    }
+
+    fn push(&mut self, v: Value) {
+        self.pool.push(v);
+    }
+
+    /// One random instruction, or a few that belong together.
+    fn inst(&mut self, b: &mut FunctionBuilder) {
+        let ty = self.rng.pick(&INTS);
+        match self.rng.below(18) {
+            16 => {
+                let (var, t) = self.rng.pick(&self.vars);
+                if self.rng.below(2) == 0 {
+                    let x = self.value(b, t);
+                    b.def_var(var, x);
+                } else {
+                    let r = b.use_var(var);
+                    self.push(r);
+                }
+            }
+            0..=3 => {
+                use BinaryOp::*;
+                let op = self
+                    .rng
+                    .pick(&[Iadd, Isub, Imul, Band, Bor, Bxor, Ishl, Sshr, Ushr]);
+                let (x, y) = (self.value(b, ty), self.value(b, ty));
+                let i = b.ins();
+                let r = match op {
+                    Iadd => i.iadd(x, y),
+                    Isub => i.isub(x, y),
+                    Imul => i.imul(x, y),
+                    Band => i.band(x, y),
+                    Bor => i.bor(x, y),
+                    Bxor => i.bxor(x, y),
+                    Ishl => i.ishl(x, y),
+                    Sshr => i.sshr(x, y),
+                    _ => i.ushr(x, y),
+                };
+                self.push(r);
+            }
+            4 => {
+                // Division by a divisor made non-zero (unsigned) or 1..=64 (signed).
+                let (x, y) = (self.value(b, ty), self.value(b, ty));
+                let r = match self.rng.below(6) {
+                    // By a constant, which code generation does without `div`;
+                    // sometimes both the quotient and the remainder, one after
+                    // the other, which share a division. Not -1 signed, which
+                    // traps on the minimum, nor 0.
+                    4 | 5 => {
+                        const DIVISORS: [i64; 26] = [
+                            1,
+                            2,
+                            3,
+                            4,
+                            5,
+                            6,
+                            7,
+                            10,
+                            16,
+                            64,
+                            100,
+                            641,
+                            1 << 30,
+                            1000003,
+                            1000000007,
+                            i32::MAX as i64,
+                            i32::MIN as i64,
+                            -2,
+                            -3,
+                            -7,
+                            -8,
+                            -10,
+                            -1000003,
+                            -(1 << 30),
+                            0x7fff,
+                            -0x8000,
+                        ];
+                        let signed = self.rng.below(2) == 0;
+                        let mut c = self.rng.pick(&DIVISORS);
+                        // As the type holds it: narrow types cut it short.
+                        let held = match ty.bits() {
+                            8 => c as i8 as i64,
+                            16 => c as i16 as i64,
+                            32 => c as i32 as i64,
+                            _ => c,
+                        };
+                        if held == 0 || (signed && held == -1) {
+                            c = 3;
+                        }
+                        let d = b.ins().iconst(ty, c);
+                        let (div, rem) = if signed {
+                            (b.ins().sdiv(x, d), b.ins().srem(x, d))
+                        } else {
+                            (b.ins().udiv(x, d), b.ins().urem(x, d))
+                        };
+                        if self.rng.below(2) == 0 {
+                            self.push(div);
+                        }
+                        rem
+                    }
+                    0 | 1 => {
+                        let one = b.ins().iconst(ty, 1);
+                        let d = b.ins().bor(y, one);
+                        if self.rng.below(2) == 0 {
+                            b.ins().udiv(x, d)
+                        } else {
+                            b.ins().urem(x, d)
+                        }
+                    }
+                    _ => {
+                        let mask = b.ins().iconst(ty, 63);
+                        let d = b.ins().band(y, mask);
+                        let d = b.ins().iadd_imm(d, 1);
+                        if self.rng.below(2) == 0 {
+                            b.ins().sdiv(x, d)
+                        } else {
+                            b.ins().srem(x, d)
+                        }
+                    }
+                };
+                self.push(r);
+            }
+            5 => {
+                let cc = self.rng.pick(&[
+                    IntCC::Eq,
+                    IntCC::Ne,
+                    IntCC::Slt,
+                    IntCC::Sge,
+                    IntCC::Sgt,
+                    IntCC::Sle,
+                    IntCC::Ult,
+                    IntCC::Uge,
+                    IntCC::Ugt,
+                    IntCC::Ule,
+                ]);
+                let (x, y) = (self.value(b, ty), self.value(b, ty));
+                // Sometimes a bit test: `x & c` compared with 0, which compiles
+                // to `test`.
+                let r = if self.rng.below(4) == 0 && matches!(cc, IntCC::Eq | IntCC::Ne) {
+                    let mask = self
+                        .rng
+                        .pick(&[1, 2, 7, 0x80, 0x100, -2, i32::MIN as i64, -1]);
+                    let t = b.ins().band_imm(x, mask);
+                    b.ins().icmp_imm(cc, t, 0)
+                } else if self.rng.below(5) == 0 && matches!(cc, IntCC::Eq | IntCC::Ne) {
+                    // A select between two constants compared with one of
+                    // them (or, rarely, a third): the condition, as flags.
+                    let st = self.rng.pick(&[Type::I8, Type::I32, Type::I64]);
+                    let cond = self.condition(b);
+                    let k1 = self.rng.pick(&[0, 1, 2, -1, 1000]);
+                    let k2 = self.rng.pick(&[0, 1, 5, -7, i32::MAX as i64]);
+                    let (k1, k2) = if st == Type::I8 {
+                        (k1 as i8 as i64, k2 as i8 as i64)
+                    } else {
+                        (k1, k2)
+                    };
+                    let a = b.ins().iconst(st, k1);
+                    let c = b.ins().iconst(st, k2);
+                    let s = b.ins().select(cond, a, c);
+                    let against = self.rng.pick(&[k1, k2, k1, k2, 3]);
+                    b.ins().icmp_imm(cc, s, against)
+                } else {
+                    b.ins().icmp(cc, x, y)
+                };
+                self.push(r);
+            }
+            6 => {
+                let t = self.rng.pick(&[Type::I8, Type::I32, Type::I64, Type::F64]);
+                let (x, y) = (self.value(b, t), self.value(b, t));
+                let cond = self.condition(b);
+                // Sometimes an operand made right before, used nowhere else.
+                let (x, y) = match self.rng.below(3) {
+                    0 => (self.fresh(b, x), y),
+                    1 => (x, self.fresh(b, y)),
+                    _ => (x, y),
+                };
+                let r = b.ins().select(cond, x, y);
+                self.push(r);
+            }
+            7 => {
+                let t = self.rng.pick(&[Type::I32, Type::I64]);
+                let (x, y) = (self.value(b, t), self.value(b, t));
+                let (r, o) = match self.rng.below(3) {
+                    0 => b.ins().sadd_overflow(x, y),
+                    1 => b.ins().ssub_overflow(x, y),
+                    _ => b.ins().smul_overflow(x, y),
+                };
+                self.push(r);
+                self.push(o);
+            }
+            8 => {
+                // Between integer widths.
+                let (from, to) = (self.rng.pick(&INTS), self.rng.pick(&INTS));
+                let x = self.value(b, from);
+                let r = if to.bits() > from.bits() {
+                    if self.rng.below(2) == 0 {
+                        b.ins().uextend(to, x)
+                    } else {
+                        b.ins().sextend(to, x)
+                    }
+                } else if to.bits() < from.bits() {
+                    b.ins().ireduce(to, x)
+                } else {
+                    return;
+                };
+                self.push(r);
+            }
+            9 | 10 => {
+                let (x, y) = (self.value(b, Type::F64), self.value(b, Type::F64));
+                let i = b.ins();
+                let r = match self.rng.below(12) {
+                    8 => i.trunc(x),
+                    9 => i.nearest(x),
+                    10 => i.floor(x),
+                    11 => i.ceil(x),
+                    0 => i.fadd(x, y),
+                    1 => i.fsub(x, y),
+                    2 => i.fmul(x, y),
+                    3 => i.fdiv(x, y),
+                    4 => i.fneg(x),
+                    5 => i.fabs(x),
+                    6 => i.sqrt(x),
+                    _ => {
+                        let cc = self.rng.pick(&[
+                            FloatCC::Eq,
+                            FloatCC::Ne,
+                            FloatCC::Lt,
+                            FloatCC::Le,
+                            FloatCC::Gt,
+                            FloatCC::Ge,
+                            FloatCC::Ordered,
+                            FloatCC::Unordered,
+                        ]);
+                        i.fcmp(cc, x, y)
+                    }
+                };
+                self.push(r);
+            }
+            11 => {
+                // Floats from integers and back: fcvt_from_sint of any integer;
+                // the bits of a float, its NaNs made one; or half an i32,
+                // which converts back to an integer without going out of range.
+                match self.rng.below(4) {
+                    0 => {
+                        let x = self.value(b, ty);
+                        let r = b.ins().fcvt_from_sint(Type::F64, x);
+                        self.push(r);
+                    }
+                    3 => {
+                        let x = (self.rng.int() % 1_000_000) as f64 / 4.0;
+                        let x = b.ins().f64const(x);
+                        let to = self.rng.pick(&[Type::I32, Type::I64]);
+                        let r = b.ins().fcvt_to_sint(to, x);
+                        self.push(r);
+                    }
+                    1 => {
+                        let x = self.value(b, Type::F64);
+                        let nan = b.ins().fcmp(FloatCC::Unordered, x, x);
+                        let canonical = b.ins().f64const(f64::NAN);
+                        let x = b.ins().select(nan, canonical, x);
+                        let r = b.ins().bitcast(Type::I64, x);
+                        self.push(r);
+                    }
+                    _ => {
+                        let x = self.value(b, Type::I32);
+                        let f = b.ins().fcvt_from_sint(Type::F64, x);
+                        let half = b.ins().f64const(0.5);
+                        let f = b.ins().fmul(f, half);
+                        let to = self.rng.pick(&[Type::I32, Type::I64]);
+                        let r = b.ins().fcvt_to_sint(to, f);
+                        self.push(r);
+                    }
+                }
+            }
+            12 | 13 => {
+                // A store into the stack slot, or a load from it.
+                let base = b.ins().stack_addr(self.slot, 0);
+                if self.rng.below(2) == 0 {
+                    let t = self
+                        .rng
+                        .pick(&[Type::I8, Type::I16, Type::I32, Type::I64, Type::F64]);
+                    let x = self.value(b, t);
+                    let access = if t.is_int() {
+                        self.rng
+                            .pick(&INTS[..=INTS.iter().position(|&i| i == t).unwrap()])
+                    } else {
+                        t
+                    };
+                    let off = self.rng.below(65 - access.bytes() as usize) as i32;
+                    match access {
+                        _ if access == t => b.ins().store(x, base, off),
+                        Type::I8 => b.ins().istore8(x, base, off),
+                        Type::I16 => b.ins().istore16(x, base, off),
+                        _ => b.ins().istore32(x, base, off),
+                    };
+                } else {
+                    let t = self.rng.pick(&[Type::I8, Type::I16, Type::I32, Type::I64]);
+                    let access = self
+                        .rng
+                        .pick(&INTS[..=INTS.iter().position(|&i| i == t).unwrap()]);
+                    let off = self.rng.below(65 - access.bytes() as usize) as i32;
+                    let signed = self.rng.below(2) == 0;
+                    let r = match (access, signed) {
+                        _ if access == t => b.ins().load(t, base, off),
+                        (Type::I8, false) => b.ins().uload8(t, base, off),
+                        (Type::I8, true) => b.ins().sload8(t, base, off),
+                        (Type::I16, false) => b.ins().uload16(t, base, off),
+                        (Type::I16, true) => b.ins().sload16(t, base, off),
+                        (_, false) => b.ins().uload32(t, base, off),
+                        (_, true) => b.ins().sload32(t, base, off),
+                    };
+                    self.push(r);
+                }
+            }
+            15 => {
+                // An atomic access to an aligned place in the stack slot.
+                let t = self.rng.pick(&INTS);
+                let size = t.bytes() as usize;
+                let off = (size * self.rng.below(64 / size)) as i64;
+                let base = b.ins().stack_addr(self.slot, 0);
+                let addr = b.ins().iadd_imm(base, off);
+                let r = match self.rng.below(4) {
+                    0 => b.ins().atomic_load(t, addr),
+                    1 => {
+                        let x = self.value(b, t);
+                        b.ins().atomic_store(x, addr);
+                        return;
+                    }
+                    2 => {
+                        use thinjit::ir::AtomicRmwOp::*;
+                        let op = self.rng.pick(&[Add, Sub, And, Or, Xor, Xchg]);
+                        let x = self.value(b, t);
+                        b.ins().atomic_rmw(op, addr, x)
+                    }
+                    _ => {
+                        let (e, x) = (self.value(b, t), self.value(b, t));
+                        b.ins().atomic_cas(addr, e, x)
+                    }
+                };
+                self.push(r);
+            }
+            14 => {
+                if let Some(h) = self.helper {
+                    let (x, y) = (self.value(b, Type::I64), self.value(b, Type::I64));
+                    let c = if self.rng.below(2) == 0 {
+                        b.ins().call(h, &[x, y])
+                    } else {
+                        let sig = b.import_signature(helper_signature());
+                        let callee = b.ins().iconst(Type::I64, helper_address());
+                        b.ins().call_indirect(sig, callee, &[x, y])
+                    };
+                    let r = b.inst_results(c)[0];
+                    self.push(r);
+                }
+            }
+            _ => {
+                let x = self.value(b, ty);
+                let r = if self.rng.below(2) == 0 {
+                    b.ins().ineg(x)
+                } else {
+                    b.ins().bnot(x)
+                };
+                self.push(r);
+            }
+        }
+    }
+}

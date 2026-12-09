@@ -1,0 +1,18 @@
+[package]
+name = "thinjit-ref"
+description = "Development only: thinjit IR translated to Cranelift, for differential tests and the speed baseline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+thinjit = { path = "../thinjit" }
+# The Cranelift version thinjit is measured against.
+cranelift-codegen = "0.131.3"
+cranelift-frontend = "0.131.3"
+cranelift-jit = "0.131.3"
+cranelift-module = "0.131.3"
+cranelift-native = "0.131.3"
+# Disassembly for the `listing` tool: the x86 decoder and Intel formatter only.
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "intel"] }

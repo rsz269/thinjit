@@ -1,0 +1,247 @@
+//! thinjit against Cranelift on the same random functions: compile time, code
+//! size, and the speed of the code.
+//!
+//! `cargo run --release -p thinjit-ref --bin compare`
+//!
+//! Compile time covers what a JIT pays from finished IR to code it can call:
+//! for thinjit, `define_function` (code generation) and `finalize`; for
+//! Cranelift, translating thinjit's IR into Cranelift's (which stands in for a
+//! front end building Cranelift IR directly, and is reported on its own too),
+//! `define_function` and `finalize_definitions`. Each figure is the best of
+//! several runs.
+
+use std::time::{Duration, Instant};
+use thinjit::{FuncId, Function, Module};
+use thinjit_ref::Reference;
+use thinjit_ref::generate::{Rng, Shape, generate, helper, helper_signature, signature};
+
+const RUNS: usize = 5;
+
+struct Workload {
+    name: &'static str,
+    count: usize,
+    shape: Shape,
+}
+
+const WORKLOADS: [Workload; 3] = [
+    Workload {
+        name: "small",
+        count: 2000,
+        shape: Shape {
+            blocks: 3,
+            insts_per_block: 6,
+        },
+    },
+    Workload {
+        name: "medium",
+        count: 200,
+        shape: Shape {
+            blocks: 16,
+            insts_per_block: 20,
+        },
+    },
+    Workload {
+        name: "large",
+        count: 10,
+        shape: Shape {
+            blocks: 100,
+            insts_per_block: 60,
+        },
+    },
+];
+
+struct Result {
+    time: Duration,
+    code: usize,
+}
+
+fn best(mut f: impl FnMut() -> Result) -> Result {
+    (0..RUNS).map(|_| f()).min_by_key(|r| r.time).unwrap()
+}
+
+fn thinjit(funcs: &[Function], verify: bool) -> Result {
+    best(|| {
+        let mut m = Module::new();
+        m.set_verify(verify);
+        let h = m.declare_extern("helper", helper_signature(), helper as *const u8);
+        let ids: Vec<FuncId> = funcs
+            .iter()
+            .map(|f| m.declare_function(&f.name, signature()))
+            .collect();
+        let _ = h;
+        let start = Instant::now();
+        let mut code = 0;
+        for (id, f) in ids.iter().zip(funcs) {
+            code += m.define_function(*id, f).unwrap().size();
+        }
+        m.finalize().unwrap();
+        Result {
+            time: start.elapsed(),
+            code,
+        }
+    })
+}
+
+fn cranelift(funcs: &[Function], opt: &str, translate_only: bool) -> Result {
+    best(|| {
+        let mut r = Reference::new(opt, &[("helper", helper as *const u8)]);
+        r.declare_extern("helper", &helper_signature());
+        for f in funcs {
+            r.declare_function(&f.name, &signature());
+        }
+        let start = Instant::now();
+        let mut code = 0;
+        for (n, f) in funcs.iter().enumerate() {
+            let id = FuncId::from_index(n + 1);
+            if translate_only {
+                r.translate_only(f);
+            } else {
+                code += r.define(id, f);
+            }
+        }
+        if !translate_only {
+            r.finalize();
+        }
+        Result {
+            time: start.elapsed(),
+            code,
+        }
+    })
+}
+
+/// The time to call every function once per input, best of several runs.
+fn run_time(addrs: &[*const u8], inputs: &[(i64, i64)]) -> Duration {
+    let fs: Vec<extern "C" fn(i64, i64) -> i64> = addrs
+        .iter()
+        .map(|&p| unsafe { std::mem::transmute::<*const u8, extern "C" fn(i64, i64) -> i64>(p) })
+        .collect();
+    (0..RUNS)
+        .map(|_| {
+            let start = Instant::now();
+            let mut acc = 0i64;
+            for &(x, y) in inputs {
+                for f in &fs {
+                    acc = acc.wrapping_add(f(x, y));
+                }
+            }
+            std::hint::black_box(acc);
+            start.elapsed()
+        })
+        .min()
+        .unwrap()
+}
+
+fn main() {
+    println!("Compile time from IR to callable code (best of {RUNS}), and code size.\n");
+    println!(
+        "{:<8} {:>6} {:>7} | {:<22} {:>10} {:>9} {:>9} {:>8}",
+        "workload", "funcs", "insts", "compiler", "total", "ns/inst", "bytes/inst", "vs thinjit"
+    );
+    let mut rng = Rng::new(7);
+    let mut generated = Vec::new();
+    for w in &WORKLOADS {
+        let funcs: Vec<Function> = (0..w.count)
+            .map(|n| {
+                let mut f = Function::default();
+                // The helper is declared first in both modules: FuncId 0.
+                generate(
+                    &mut Rng::new(rng.next_u64()),
+                    &format!("{}{n}", w.name),
+                    w.shape,
+                    Some(FuncId::from_index(0)),
+                    &mut f,
+                );
+                f
+            })
+            .collect();
+        let insts: usize = funcs.iter().map(Function::num_insts).sum();
+        let ours = thinjit(&funcs, false);
+        let rows = [
+            ("thinjit", ours.time, ours.code),
+            ("thinjit + verify", thinjit(&funcs, true).time, ours.code),
+            (
+                "cranelift none",
+                cranelift(&funcs, "none", false).time,
+                cranelift(&funcs, "none", false).code,
+            ),
+            (
+                "cranelift speed",
+                cranelift(&funcs, "speed", false).time,
+                cranelift(&funcs, "speed", false).code,
+            ),
+            (
+                "  (translation only)",
+                cranelift(&funcs, "none", true).time,
+                0,
+            ),
+        ];
+        for (name, time, code) in rows {
+            let ns = time.as_nanos() as f64 / insts as f64;
+            let bytes = if code > 0 {
+                format!("{:.1}", code as f64 / insts as f64)
+            } else {
+                "-".into()
+            };
+            println!(
+                "{:<8} {:>6} {:>7} | {:<22} {:>8.2}ms {:>9.1} {:>9} {:>9.1}x",
+                w.name,
+                w.count,
+                insts,
+                name,
+                time.as_secs_f64() * 1e3,
+                ns,
+                bytes,
+                time.as_secs_f64() / ours.time.as_secs_f64()
+            );
+        }
+        println!();
+        generated.push((w, funcs));
+    }
+
+    println!(
+        "Run time of the compiled code: every function called once per input (best of {RUNS}).\n"
+    );
+    let mut inputs = Vec::new();
+    let mut r = Rng::new(3);
+    for _ in 0..50 {
+        inputs.push((r.int(), r.int()));
+    }
+    for (w, funcs) in &generated {
+        let mut m = Module::new();
+        m.declare_extern("helper", helper_signature(), helper as *const u8);
+        let ids: Vec<FuncId> = funcs
+            .iter()
+            .map(|f| m.declare_function(&f.name, signature()))
+            .collect();
+        for (id, f) in ids.iter().zip(funcs) {
+            m.define_function(*id, f).unwrap();
+        }
+        m.finalize().unwrap();
+        let ours: Vec<*const u8> = ids.iter().map(|&id| m.get_function(id).unwrap()).collect();
+        let t_ours = run_time(&ours, &inputs);
+        print!(
+            "{:<8} thinjit {:>8.3}ms",
+            w.name,
+            t_ours.as_secs_f64() * 1e3
+        );
+        for opt in ["none", "speed"] {
+            let mut c = Reference::new(opt, &[("helper", helper as *const u8)]);
+            c.declare_extern("helper", &helper_signature());
+            for (n, f) in funcs.iter().enumerate() {
+                c.declare_function(&f.name, &signature());
+                c.define(FuncId::from_index(n + 1), f);
+            }
+            c.finalize();
+            let theirs: Vec<*const u8> = (0..funcs.len())
+                .map(|n| c.get(FuncId::from_index(n + 1)))
+                .collect();
+            let t = run_time(&theirs, &inputs);
+            print!(
+                " | cranelift {opt} {:>8.3}ms (thinjit {:.2}x slower)",
+                t.as_secs_f64() * 1e3,
+                t_ours.as_secs_f64() / t.as_secs_f64()
+            );
+        }
+        println!();
+    }
+}

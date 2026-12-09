@@ -1,0 +1,2069 @@
+//! Compiles small functions and runs them.
+
+use Type::*;
+use thinjit::{FloatCC, FuncId, Function, FunctionBuilder, IntCC, Module, Signature, Type, Value};
+
+/// Builds a function with `body`, which gets the builder and the entry block's
+/// parameters, compiles it in `m` and gives its address.
+fn compile(
+    m: &mut Module,
+    params: &[Type],
+    returns: &[Type],
+    body: impl FnOnce(&mut FunctionBuilder, &[Value]),
+) -> *const u8 {
+    let (id, func) = build(m, "f", params, returns, body);
+    m.define_function(id, &func)
+        .unwrap_or_else(|e| panic!("{e}\n{func}"));
+    m.finalize().unwrap();
+    m.get_function(id).unwrap()
+}
+
+fn build(
+    m: &mut Module,
+    name: &str,
+    params: &[Type],
+    returns: &[Type],
+    body: impl FnOnce(&mut FunctionBuilder, &[Value]),
+) -> (FuncId, Function) {
+    let sig = Signature::new(params, returns);
+    let id = m.declare_function(name, sig.clone());
+    let mut func = Function::new(name, sig);
+    let mut b = FunctionBuilder::new(&mut func);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let ps = b.block_params(entry).to_vec();
+    body(&mut b, &ps);
+    (id, func)
+}
+
+macro_rules! jit {
+    ($m:expr, fn($($p:ty),*) -> $r:ty, $params:expr, $returns:expr, $body:expr) => {{
+        let p = compile($m, $params, $returns, $body);
+        unsafe { std::mem::transmute::<*const u8, extern "C" fn($($p),*) -> $r>(p) }
+    }};
+}
+
+#[test]
+fn loop_sums() {
+    // sum of 0..n
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+        let head = b.create_block();
+        let body = b.create_block();
+        let exit = b.create_block();
+        let i = b.append_block_param(head, I64);
+        let acc = b.append_block_param(head, I64);
+        let res = b.append_block_param(exit, I64);
+        let zero = b.ins().iconst(I64, 0);
+        b.ins().jump(head, &[zero, zero]);
+        b.switch_to_block(head);
+        let more = b.ins().icmp(IntCC::Slt, i, p[0]);
+        b.ins().brif(more, body, &[], exit, &[acc]);
+        b.switch_to_block(body);
+        let acc2 = b.ins().iadd(acc, i);
+        let i2 = b.ins().iadd_imm(i, 1);
+        b.ins().jump(head, &[i2, acc2]);
+        b.switch_to_block(exit);
+        b.ins().return_(&[res]);
+    });
+    assert_eq!(f(0), 0);
+    assert_eq!(f(10), 45);
+    assert_eq!(f(100_000), 4_999_950_000);
+}
+
+#[test]
+fn branch_arguments_are_a_parallel_move() {
+    // Fibonacci by swapping two block parameters: (a, b) -> (b, a + b).
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+        let head = b.create_block();
+        let exit = b.create_block();
+        let n = b.append_block_param(head, I64);
+        let x = b.append_block_param(head, I64);
+        let y = b.append_block_param(head, I64);
+        let zero = b.ins().iconst(I64, 0);
+        let one = b.ins().iconst(I64, 1);
+        b.ins().jump(head, &[p[0], zero, one]);
+        b.switch_to_block(head);
+        let sum = b.ins().iadd(x, y);
+        let n1 = b.ins().iadd_imm(n, -1);
+        b.ins().brif(n, head, &[n1, y, sum], exit, &[]);
+        b.switch_to_block(exit);
+        b.ins().return_(&[x]);
+    });
+    assert_eq!(f(0), 0);
+    assert_eq!(f(1), 1);
+    assert_eq!(f(10), 55);
+    assert_eq!(f(90), 2880067194370816120);
+}
+
+#[test]
+fn recursive_calls_through_the_module() {
+    let mut m = Module::new();
+    let sig = Signature::new(&[I64], &[I64]);
+    let id = m.declare_function("fib", sig.clone());
+    let mut func = Function::new("fib", sig.clone());
+    let mut b = FunctionBuilder::new(&mut func);
+    let me = b.import_function(id, sig);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let n = b.block_params(entry)[0];
+    let small = b.create_block();
+    let big = b.create_block();
+    let two = b.ins().iconst(I64, 2);
+    let lt = b.ins().icmp(IntCC::Slt, n, two);
+    b.ins().brif(lt, small, &[], big, &[]);
+    b.switch_to_block(small);
+    b.ins().return_(&[n]);
+    b.switch_to_block(big);
+    let n1 = b.ins().iadd_imm(n, -1);
+    let n2 = b.ins().iadd_imm(n, -2);
+    let c1 = b.ins().call(me, &[n1]);
+    let r1 = b.inst_results(c1)[0];
+    let c2 = b.ins().call(me, &[n2]);
+    let r2 = b.inst_results(c2)[0];
+    let s = b.ins().iadd(r1, r2);
+    b.ins().return_(&[s]);
+    m.define_function(id, &func).unwrap();
+    m.finalize().unwrap();
+    let fib: extern "C" fn(i64) -> i64 =
+        unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
+    assert_eq!(fib(20), 6765);
+}
+
+/// Values used only in their block share slots with those of other blocks, and
+/// with each other once they are dead: a function with a thousand temporaries
+/// recurses 1,000 deep in a 256 KiB stack, where slots of their own (8 KB a
+/// frame) would need 8 MB.
+#[test]
+fn temporaries_share_slots() {
+    fn chain(mut x: i64) -> i64 {
+        for i in 0..500 {
+            x = x.wrapping_mul(3).wrapping_add(i);
+        }
+        x
+    }
+    fn want(n: i64) -> i64 {
+        (1..=n).map(chain).fold(0, i64::wrapping_add)
+    }
+    let mut m = Module::new();
+    let sig = Signature::new(&[I64], &[I64]);
+    let id = m.declare_function("rec", sig.clone());
+    let mut func = Function::new("rec", sig.clone());
+    let mut b = FunctionBuilder::new(&mut func);
+    let me = b.import_function(id, sig);
+    let (entry, done, more) = (b.create_block(), b.create_block(), b.create_block());
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let n = b.block_params(entry)[0];
+    b.ins().brif(n, more, &[], done, &[]);
+    b.switch_to_block(done);
+    b.ins().return_(&[n]);
+    b.switch_to_block(more);
+    let mut x = n;
+    for i in 0..500 {
+        let t = b.ins().imul_imm(x, 3);
+        x = b.ins().iadd_imm(t, i);
+    }
+    let n1 = b.ins().iadd_imm(n, -1);
+    let call = b.ins().call(me, &[n1]);
+    let rest = b.inst_results(call)[0];
+    let sum = b.ins().iadd(x, rest);
+    b.ins().return_(&[sum]);
+    m.define_function(id, &func).unwrap();
+    m.finalize().unwrap();
+    // SAFETY: `rec` was built with one i64 in and one out.
+    let rec: extern "C" fn(i64) -> i64 =
+        unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
+    let got = std::thread::Builder::new()
+        .stack_size(256 << 10)
+        .spawn(move || rec(1000))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(got, want(1000));
+}
+
+extern "C" fn mix(a: i64, b: i64, c: f64, d: i32) -> f64 {
+    (a * 10 + b) as f64 + c * d as f64
+}
+
+#[test]
+fn external_and_indirect_calls() {
+    let mut m = Module::new();
+    let sig = Signature::new(&[I64, I64, F64, I32], &[F64]);
+    let ext = m.declare_extern("mix", sig.clone(), mix as *const u8);
+    let f = jit!(&mut m, fn(i64) -> f64, &[I64], &[F64], |b, p| {
+        let fr = b.import_function(ext, sig.clone());
+        let sr = b.import_signature(sig.clone());
+        let a = b.ins().iconst(I64, 4);
+        let c = b.ins().f64const(0.5);
+        let d = b.ins().iconst(I32, 3);
+        let r1 = b.ins().call(fr, &[a, p[0], c, d]);
+        let r1 = b.inst_results(r1)[0];
+        let addr = b.ins().iconst(I64, mix as usize as i64);
+        let r2 = b.ins().call_indirect(sr, addr, &[p[0], a, r1, d]);
+        let r2 = b.inst_results(r2)[0];
+        b.ins().return_(&[r2]);
+    });
+    // mix(4, 2, 0.5, 3) = 43.5; mix(2, 4, 43.5, 3) = 154.5
+    assert_eq!(f(2), 154.5);
+}
+
+#[test]
+fn integer_arithmetic() {
+    use thinjit::ir::BinaryOp;
+    let ops = [
+        (BinaryOp::Iadd, i64::wrapping_add as fn(i64, i64) -> i64),
+        (BinaryOp::Isub, i64::wrapping_sub),
+        (BinaryOp::Imul, i64::wrapping_mul),
+        (BinaryOp::Sdiv, |a, b| a.wrapping_div(b)),
+        (BinaryOp::Srem, |a, b| a.wrapping_rem(b)),
+        (BinaryOp::Udiv, |a, b| ((a as u64) / (b as u64)) as i64),
+        (BinaryOp::Urem, |a, b| ((a as u64) % (b as u64)) as i64),
+        (BinaryOp::Band, |a, b| a & b),
+        (BinaryOp::Bor, |a, b| a | b),
+        (BinaryOp::Bxor, |a, b| a ^ b),
+        (BinaryOp::Ishl, |a, b| a.wrapping_shl(b as u32)),
+        (BinaryOp::Sshr, |a, b| a.wrapping_shr(b as u32)),
+        (BinaryOp::Ushr, |a, b| {
+            ((a as u64).wrapping_shr(b as u32)) as i64
+        }),
+    ];
+    let inputs = [
+        (7, 3),
+        (-7, 3),
+        (i64::MAX, 2),
+        (-1, 63),
+        (12345678901, -97),
+        (1 << 40, 65),
+    ];
+    let mut m = Module::new();
+    for (op, reference) in ops {
+        let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+            let r = binary(b, op, p[0], p[1]);
+            b.ins().return_(&[r]);
+        });
+        for (x, y) in inputs {
+            assert_eq!((op, x, y, f(x, y)), (op, x, y, reference(x, y)));
+        }
+    }
+}
+
+fn binary(b: &mut FunctionBuilder, op: thinjit::ir::BinaryOp, x: Value, y: Value) -> Value {
+    use thinjit::ir::BinaryOp::*;
+    let i = b.ins();
+    match op {
+        Iadd => i.iadd(x, y),
+        Isub => i.isub(x, y),
+        Imul => i.imul(x, y),
+        Sdiv => i.sdiv(x, y),
+        Udiv => i.udiv(x, y),
+        Srem => i.srem(x, y),
+        Urem => i.urem(x, y),
+        Band => i.band(x, y),
+        Bor => i.bor(x, y),
+        Bxor => i.bxor(x, y),
+        Ishl => i.ishl(x, y),
+        Sshr => i.sshr(x, y),
+        Ushr => i.ushr(x, y),
+        Fadd => i.fadd(x, y),
+        Fsub => i.fsub(x, y),
+        Fmul => i.fmul(x, y),
+        Fdiv => i.fdiv(x, y),
+    }
+}
+
+#[test]
+fn narrow_integers() {
+    // i8 arithmetic, then right shifts and division that see the sign.
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        let x = b.ins().ireduce(I8, p[0]);
+        let y = b.ins().ireduce(I8, p[1]);
+        let s = b.ins().iadd(x, y); // wraps in 8 bits
+        let sh = b.ins().iconst(I8, 9); // modulo 8: 1
+        let a = b.ins().sshr(s, sh);
+        let u = b.ins().ushr(s, sh);
+        let d = b.ins().sdiv(s, y);
+        let lt = b.ins().icmp(IntCC::Slt, s, y);
+        let ult = b.ins().icmp(IntCC::Ult, s, y);
+        let parts = [a, u, d, lt, ult];
+        let mut acc = b.ins().iconst(I64, 0);
+        for (n, &v) in parts.iter().enumerate() {
+            let wide = if n == 1 {
+                b.ins().uextend(I64, v)
+            } else {
+                b.ins().sextend(I64, v)
+            };
+            let k = b.ins().iconst(I64, 1 << (12 * n));
+            let scaled = b.ins().imul(wide, k);
+            acc = b.ins().iadd(acc, scaled);
+        }
+        b.ins().return_(&[acc]);
+    });
+    let reference = |x: i64, y: i64| {
+        let (x, y) = (x as i8, y as i8);
+        let s = x.wrapping_add(y);
+        let parts = [
+            (s >> 1) as i64,
+            ((s as u8) >> 1) as i64,
+            s.wrapping_div(y) as i64,
+            (s < y) as i64,
+            ((s as u8) < (y as u8)) as i64,
+        ];
+        parts.iter().enumerate().fold(0i64, |acc, (n, &v)| {
+            acc.wrapping_add(v.wrapping_mul(1 << (12 * n)))
+        })
+    };
+    for (x, y) in [
+        (100, 100),
+        (-3, 5),
+        (0x1_7f, 1),
+        (-128, -1),
+        (7, -2),
+        (0x5_00, 3),
+    ] {
+        assert_eq!((x, y, f(x, y)), (x, y, reference(x, y)));
+    }
+}
+
+#[test]
+fn overflow_arithmetic() {
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        let (s, o1) = b.ins().sadd_overflow(p[0], p[1]);
+        let (_, o2) = b.ins().smul_overflow(p[0], p[1]);
+        let x = b.ins().ireduce(I32, p[0]);
+        let y = b.ins().ireduce(I32, p[1]);
+        let (_, o3) = b.ins().ssub_overflow(x, y);
+        let flags = [o1, o2, o3];
+        let mut acc = b.ins().iconst(I64, 0);
+        for (n, &o) in flags.iter().enumerate() {
+            let w = b.ins().uextend(I64, o);
+            let k = b.ins().iconst(I64, n as i64);
+            let sh = b.ins().ishl(w, k);
+            acc = b.ins().bor(acc, sh);
+        }
+        let s8 = b.ins().iconst(I64, 8);
+        let s = b.ins().ishl(s, s8);
+        let r = b.ins().bor(acc, s);
+        b.ins().return_(&[r]);
+    });
+    let reference = |x: i64, y: i64| {
+        let (s, o1) = x.overflowing_add(y);
+        let o2 = x.overflowing_mul(y).1;
+        let o3 = (x as i32).overflowing_sub(y as i32).1;
+        (o1 as i64 | (o2 as i64) << 1 | (o3 as i64) << 2) | s << 8
+    };
+    for (x, y) in [
+        (1, 2),
+        (i64::MAX, 1),
+        (1 << 32, 1 << 32),
+        (i32::MIN as i64, 1),
+        (-5, i64::MIN),
+    ] {
+        assert_eq!((x, y, f(x, y)), (x, y, reference(x, y)));
+    }
+}
+
+/// A float computed in `rax` and returned at once is still returned in `xmm0`.
+#[test]
+fn returning_a_float_made_just_before() {
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64) -> f64, &[I64], &[F64], |b, p| {
+        let x = b.ins().bitcast(F64, p[0]);
+        b.ins().return_(&[x]);
+    });
+    let g = jit!(&mut m, fn() -> f64, &[], &[F64], |b, _| {
+        let x = b.ins().f64const(2.5);
+        b.ins().return_(&[x]);
+    });
+    let bits = (-1.25f64).to_bits() as i64;
+    assert_eq!((f(bits), g()), (-1.25, 2.5));
+}
+
+#[test]
+fn floats() {
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(f64, f64) -> f64, &[F64, F64], &[F64], |b, p| {
+        let s = b.ins().fadd(p[0], p[1]);
+        let d = b.ins().fsub(s, p[1]);
+        let q = b.ins().fdiv(d, p[1]);
+        let n = b.ins().fneg(q);
+        let a = b.ins().fabs(n);
+        let r = b.ins().sqrt(a);
+        let t = b.ins().fmul(r, p[1]);
+        b.ins().return_(&[t]);
+    });
+    let reference = |x: f64, y: f64| (-(((x + y) - y) / y)).abs().sqrt() * y;
+    for (x, y) in [(2.0, 8.0), (-9.0, 3.0), (1e300, 1e-300), (0.0, -0.0)] {
+        let (got, want) = (f(x, y), reference(x, y));
+        assert!(
+            got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+            "{x} {y}: {got} {want}"
+        );
+    }
+}
+
+#[test]
+fn comparisons() {
+    let fccs = [
+        FloatCC::Eq,
+        FloatCC::Ne,
+        FloatCC::Lt,
+        FloatCC::Le,
+        FloatCC::Gt,
+        FloatCC::Ge,
+        FloatCC::Ordered,
+        FloatCC::Unordered,
+    ];
+    let fref = |cc: FloatCC, x: f64, y: f64| match cc {
+        FloatCC::Eq => x == y,
+        FloatCC::Ne => x != y,
+        FloatCC::Lt => x < y,
+        FloatCC::Le => x <= y,
+        FloatCC::Gt => x > y,
+        FloatCC::Ge => x >= y,
+        FloatCC::Ordered => !x.is_nan() && !y.is_nan(),
+        FloatCC::Unordered => x.is_nan() || y.is_nan(),
+    };
+    let mut m = Module::new();
+    for cc in fccs {
+        let f = jit!(&mut m, fn(f64, f64) -> i64, &[F64, F64], &[I64], |b, p| {
+            let c = b.ins().fcmp(cc, p[0], p[1]);
+            let r = b.ins().uextend(I64, c);
+            b.ins().return_(&[r]);
+        });
+        for (x, y) in [
+            (1.0, 2.0),
+            (2.0, 1.0),
+            (1.0, 1.0),
+            (f64::NAN, 1.0),
+            (1.0, f64::NAN),
+        ] {
+            assert_eq!(
+                (cc, x.to_bits(), y.to_bits(), f(x, y)),
+                (cc, x.to_bits(), y.to_bits(), fref(cc, x, y) as i64)
+            );
+        }
+    }
+    let iccs = [
+        IntCC::Eq,
+        IntCC::Ne,
+        IntCC::Slt,
+        IntCC::Sge,
+        IntCC::Sgt,
+        IntCC::Sle,
+        IntCC::Ult,
+        IntCC::Uge,
+        IntCC::Ugt,
+        IntCC::Ule,
+    ];
+    let iref = |cc: IntCC, x: i64, y: i64| match cc {
+        IntCC::Eq => x == y,
+        IntCC::Ne => x != y,
+        IntCC::Slt => x < y,
+        IntCC::Sge => x >= y,
+        IntCC::Sgt => x > y,
+        IntCC::Sle => x <= y,
+        IntCC::Ult => (x as u64) < (y as u64),
+        IntCC::Uge => (x as u64) >= (y as u64),
+        IntCC::Ugt => (x as u64) > (y as u64),
+        IntCC::Ule => (x as u64) <= (y as u64),
+    };
+    for cc in iccs {
+        // Through select, so both comparison and select are tested.
+        let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+            let c = b.ins().icmp(cc, p[0], p[1]);
+            let yes = b.ins().iconst(I64, 1);
+            let no = b.ins().iconst(I64, 0);
+            let r = b.ins().select(c, yes, no);
+            b.ins().return_(&[r]);
+        });
+        for (x, y) in [(1, 2), (2, 1), (1, 1), (-1, 1), (1, -1)] {
+            assert_eq!((cc, x, y, f(x, y)), (cc, x, y, iref(cc, x, y) as i64));
+        }
+    }
+}
+
+#[test]
+fn memory_and_stack_slots() {
+    // Writes the bytes of x into a stack slot piece by piece, then reads them
+    // back in other widths.
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        let ss = b.create_stack_slot(16);
+        let base = b.ins().stack_addr(ss, 0);
+        b.ins().store(p[0], base, 0);
+        b.ins().istore8(p[1], base, 8);
+        b.ins().istore16(p[1], base, 9);
+        let w = b.ins().ireduce(I32, p[1]);
+        b.ins().store(w, base, 11);
+        let x = b.ins().sload8(I64, base, 8);
+        let y = b.ins().uload16(I64, base, 9);
+        let z = b.ins().sload32(I64, base, 11);
+        let lo = b.ins().uload32(I64, base, 0);
+        let hi = b.ins().load(I32, base, 4);
+        let hi = b.ins().uextend(I64, hi);
+        let sum = [x, y, z, lo, hi]
+            .into_iter()
+            .reduce(|a, v| b.ins().iadd(a, v))
+            .unwrap();
+        b.ins().return_(&[sum]);
+    });
+    let reference = |x: i64, y: i64| {
+        (y as i8 as i64)
+            + (y as u16 as i64)
+            + (y as i32 as i64)
+            + (x as u32 as i64)
+            + ((x as u64 >> 32) as i64)
+    };
+    for (x, y) in [(0x1234_5678_9abc_def0, -2), (-1, 0x80), (7, 0x1234_8000)] {
+        assert_eq!(f(x, y), reference(x, y));
+    }
+}
+
+#[test]
+fn conversions() {
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+        let x32 = b.ins().ireduce(I32, p[0]);
+        let fl = b.ins().fcvt_from_sint(F64, x32);
+        let half = b.ins().f64const(0.5);
+        let fl = b.ins().fmul(fl, half);
+        let back = b.ins().fcvt_to_sint(I64, fl);
+        let bits = b.ins().bitcast(I64, fl);
+        let again = b.ins().bitcast(F64, bits);
+        let back32 = b.ins().fcvt_to_sint(I32, again);
+        let back32 = b.ins().sextend(I64, back32);
+        let r = b.ins().iadd(back, back32);
+        b.ins().return_(&[r]);
+    });
+    let reference = |x: i64| ((x as i32 as f64 * 0.5) as i64) * 2;
+    for x in [0, 7, -7, 1 << 33 | 5, i32::MIN as i64] {
+        assert_eq!(f(x), reference(x));
+    }
+}
+
+#[test]
+fn redefinition_takes_effect_for_callers() {
+    let mut m = Module::new();
+    let sig = Signature::new(&[], &[I64]);
+    let callee = m.declare_function("callee", sig.clone());
+    let constant = |m: &mut Module, k: i64| {
+        let mut func = Function::new("callee", sig.clone());
+        let mut b = FunctionBuilder::new(&mut func);
+        let e = b.create_block();
+        b.switch_to_block(e);
+        let v = b.ins().iconst(I64, k);
+        b.ins().return_(&[v]);
+        m.define_function(callee, &func).unwrap();
+        m.finalize().unwrap();
+    };
+    constant(&mut m, 1);
+    let caller = jit!(&mut m, fn() -> i64, &[], &[I64], |b, _| {
+        let fr = b.import_function(callee, sig.clone());
+        let c = b.ins().call(fr, &[]);
+        let r = b.inst_results(c)[0];
+        b.ins().return_(&[r]);
+    });
+    assert_eq!(caller(), 1);
+    constant(&mut m, 2);
+    assert_eq!(caller(), 2);
+}
+
+#[test]
+fn verifier_finds_problems() {
+    let mut m = Module::new();
+    let (id, func) = build(&mut m, "bad", &[I64], &[I64], |b, p| {
+        let other = b.create_block();
+        let x = b.ins().f64const(1.0);
+        let y = b.ins().iadd(p[0], x); // i64 + f64
+        b.ins().jump(other, &[y]); // other has no parameters
+        b.switch_to_block(other);
+        let z = b.ins().fcmp(FloatCC::Eq, x, x);
+        b.ins().return_(&[z]); // i8, not i64
+    });
+    let err = m.define_function(id, &func).unwrap_err().to_string();
+    assert!(err.contains("inst1: v1 is f64, expected i64"), "{err}");
+    assert!(err.contains("block1 takes [], given [I64]"), "{err}");
+    assert!(err.contains("return takes [I64], given [I8]"), "{err}");
+
+    // A use not dominated by its definition.
+    let (id, func) = build(&mut m, "undominated", &[I64], &[I64], |b, p| {
+        let left = b.create_block();
+        let right = b.create_block();
+        b.ins().brif(p[0], left, &[], right, &[]);
+        b.switch_to_block(left);
+        let x = b.ins().iconst(I64, 1);
+        b.ins().return_(&[x]);
+        b.switch_to_block(right);
+        b.ins().return_(&[x]);
+    });
+    let err = m.define_function(id, &func).unwrap_err().to_string();
+    assert!(
+        err.contains("v1 is used where its definition does not dominate"),
+        "{err}"
+    );
+}
+
+#[test]
+fn printing() {
+    let mut m = Module::new();
+    let (_, func) = build(&mut m, "show", &[I64, F64], &[I64], |b, p| {
+        let next = b.create_block();
+        let v = b.append_block_param(next, I64);
+        let c = b.ins().iconst(I64, 3);
+        let s = b.ins().iadd(p[0], c);
+        let l = b.ins().sload8(I64, s, -4);
+        b.ins().jump(next, &[l]);
+        b.switch_to_block(next);
+        b.ins().return_(&[v]);
+    });
+    assert_eq!(
+        func.to_string(),
+        "function %show(i64, f64) -> i64 {\n\
+         block0(v0: i64, v1: f64):\n    v3 = iconst.i64 3\n    v4 = iadd v0, v3\n    v5 = sload8.i64 v4 - 4\n    jump block1(v5)\n\
+         block1(v2: i64):\n    return v2\n}\n"
+    );
+}
+
+#[test]
+fn jump_tables() {
+    // index 0..4 → 10 * (i + 1) through blocks with and without arguments;
+    // anything else → the default, with an argument.
+    for index_type in [I8, I32, I64] {
+        let mut m = Module::new();
+        let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+            let plain = b.create_block();
+            let with_arg = b.create_block();
+            let arg = b.append_block_param(with_arg, I64);
+            let default = b.create_block();
+            let darg = b.append_block_param(default, I64);
+            let (ten, thirty, forty) = (
+                b.ins().iconst(I64, 10),
+                b.ins().iconst(I64, 30),
+                b.ins().iconst(I64, 40),
+            );
+            let twenty = b.ins().iconst(I64, 20);
+            let minus = b.ins().iconst(I64, -1);
+            let jt = b.create_jump_table(
+                (default, &[minus]),
+                &[
+                    (plain, &[]),
+                    (with_arg, &[twenty]),
+                    (with_arg, &[thirty]),
+                    (with_arg, &[forty]),
+                ],
+            );
+            let index = if index_type == I64 {
+                p[0]
+            } else {
+                b.ins().ireduce(index_type, p[0])
+            };
+            b.ins().br_table(index, jt);
+            b.switch_to_block(plain);
+            b.ins().return_(&[ten]);
+            b.switch_to_block(with_arg);
+            b.ins().return_(&[arg]);
+            b.switch_to_block(default);
+            b.ins().return_(&[darg]);
+        });
+        let bits = index_type.bits();
+        for x in [0i64, 1, 2, 3, 4, 5, -1, 256, 1 << 32, i64::MIN] {
+            // The index is unsigned, of the index type's width.
+            let i = if bits == 64 {
+                x as u64
+            } else {
+                (x as u64) & ((1u64 << bits) - 1)
+            };
+            let want = if i < 4 { 10 * (i as i64 + 1) } else { -1 };
+            assert_eq!((index_type, x, f(x)), (index_type, x, want));
+        }
+    }
+}
+
+#[test]
+fn a_big_jump_table_in_a_loop() {
+    // Sums 0..n of (i % 100) * 3 by dispatching on i % 100 to 100 blocks.
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+        let head = b.create_block();
+        let i = b.append_block_param(head, I64);
+        let acc = b.append_block_param(head, I64);
+        let next = b.create_block();
+        let add = b.append_block_param(next, I64);
+        let exit = b.create_block();
+        let zero = b.ins().iconst(I64, 0);
+        b.ins().jump(head, &[zero, zero]);
+        b.switch_to_block(head);
+        let more = b.ins().icmp(IntCC::Slt, i, p[0]);
+        let dispatch = b.create_block();
+        b.ins().brif(more, dispatch, &[], exit, &[]);
+        b.switch_to_block(dispatch);
+        let hundred = b.ins().iconst(I64, 100);
+        let r = b.ins().urem(i, hundred);
+        let cases: Vec<_> = (0..100).map(|_| b.create_block()).collect();
+        let targets: Vec<(thinjit::Block, &[Value])> =
+            cases.iter().map(|&c| (c, &[][..])).collect();
+        let jt = b.create_jump_table((exit, &[]), &targets);
+        b.ins().br_table(r, jt);
+        for (k, &c) in cases.iter().enumerate() {
+            b.switch_to_block(c);
+            let v = b.ins().iconst(I64, 3 * k as i64);
+            b.ins().jump(next, &[v]);
+        }
+        b.switch_to_block(next);
+        let acc2 = b.ins().iadd(acc, add);
+        let i2 = b.ins().iadd_imm(i, 1);
+        b.ins().jump(head, &[i2, acc2]);
+        b.switch_to_block(exit);
+        b.ins().return_(&[acc]);
+    });
+    let want = |n: i64| (0..n).map(|i| (i % 100) * 3).sum::<i64>();
+    for n in [0, 1, 99, 100, 1234] {
+        assert_eq!((n, f(n)), (n, want(n)));
+    }
+}
+
+#[test]
+fn frame_and_stack_pointers() {
+    // `inner` gives the frame pointer saved in its frame (its caller's);
+    // `outer` checks that it is its own, and that its stack pointer is below
+    // its frame pointer and aligned.
+    let mut m = Module::new();
+    let (inner, func) = build(&mut m, "inner", &[], &[I64], |b, _| {
+        let fp = b.ins().get_frame_pointer();
+        let saved = b.ins().load(I64, fp, 0);
+        b.ins().return_(&[saved]);
+    });
+    m.define_function(inner, &func).unwrap();
+    let f = jit!(&mut m, fn() -> i64, &[], &[I64], |b, _| {
+        let callee = b.import_function(inner, Signature::new(&[], &[I64]));
+        let c = b.ins().call(callee, &[]);
+        let saved = b.inst_results(c)[0];
+        let fp = b.ins().get_frame_pointer();
+        let sp = b.ins().get_stack_pointer();
+        let same = b.ins().icmp(IntCC::Eq, saved, fp);
+        let below = b.ins().icmp(IntCC::Ult, sp, fp);
+        let fifteen = b.ins().iconst(I64, 15);
+        let low = b.ins().band(sp, fifteen);
+        let zero = b.ins().iconst(I64, 0);
+        let aligned = b.ins().icmp(IntCC::Eq, low, zero);
+        let ok = b.ins().band(same, below);
+        let ok = b.ins().band(ok, aligned);
+        let ok = b.ins().uextend(I64, ok);
+        b.ins().return_(&[ok]);
+    });
+    assert_eq!(f(), 1);
+}
+
+#[test]
+fn a_value_live_in_a_block_laid_out_before_its_own() {
+    // Laid out: entry, uses, defines, end; run: entry, defines, uses, end. `v`
+    // is live in `uses`, before its definition in layout order, across a call
+    // to a function that keeps values in registers.
+    let mut m = Module::new();
+    let (g, func) = build(&mut m, "g", &[I64], &[I64], |b, p| {
+        let ws: Vec<Value> = (1..=8).map(|k| b.ins().imul_imm(p[0], k)).collect();
+        let s = ws[1..].iter().fold(ws[0], |s, &w| b.ins().bxor(s, w));
+        b.ins().return_(&[s]);
+    });
+    m.define_function(g, &func).unwrap();
+    let f = compile(&mut m, &[I64], &[I64], |b, p| {
+        let callee = b.import_function(g, Signature::new(&[I64], &[I64]));
+        let (uses, defines, end) = (b.create_block(), b.create_block(), b.create_block());
+        b.ins().jump(defines, &[]);
+        b.switch_to_block(uses);
+        b.switch_to_block(defines);
+        let v = b.ins().iadd_imm(p[0], 1);
+        b.ins().jump(uses, &[]);
+        b.switch_to_block(uses);
+        let c = b.ins().call(callee, &[p[0]]);
+        let c = b.inst_results(c)[0];
+        b.ins().jump(end, &[]);
+        b.switch_to_block(end);
+        let r = b.ins().iadd(v, c);
+        b.ins().return_(&[r]);
+    });
+    // SAFETY: built with one i64 in and one out.
+    let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(f) };
+    for x in [0i64, 5, -7, 1 << 40] {
+        let g = (1..=8).fold(0, |s, k| s ^ x.wrapping_mul(k));
+        let want = (x + 1).wrapping_add(g);
+        assert_eq!((x, f(x)), (x, want));
+    }
+}
+
+mod unwinding {
+    //! A minimal unwinder, as a runtime would write one: walk the frame
+    //! pointers from the raising frame to a call site with a landing pad, then
+    //! resume there.
+
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static MODULE: Cell<*const Module> = const { Cell::new(std::ptr::null()) };
+        static RAISED: Cell<i64> = const { Cell::new(0) };
+    }
+
+    /// Raises `value` from the compiled frame whose frame pointer is `fp`.
+    extern "C" fn raise(fp: usize, value: i64) -> i64 {
+        RAISED.with(|r| r.set(value));
+        let module = unsafe { &*MODULE.with(|m| m.get()) };
+        let mut fp = fp;
+        loop {
+            // SAFETY: `fp` is a compiled frame's frame pointer; frames save
+            // their caller's frame pointer at `fp` and the return address above.
+            let (caller_fp, ret) = unsafe { (*(fp as *const usize), *((fp + 8) as *const usize)) };
+            if let Some(pad) = module.landing_pad(ret) {
+                // SAFETY: the pad belongs to the frame `caller_fp`, which is live:
+                // it is the caller of a frame being unwound.
+                unsafe { resume(caller_fp, pad) }
+            }
+            fp = caller_fp;
+        }
+    }
+
+    /// Jumps to `pc` with `rbp` set to `fp`; the pad sets `rsp` itself. Every
+    /// other register is clobbered at a pad: the callee-saved ones are here,
+    /// as frames abandoned on the way might have left them, and `r10` and
+    /// `r11`, which code may keep values in.
+    unsafe fn resume(fp: usize, pc: usize) -> ! {
+        unsafe {
+            std::arch::asm!(
+                "mov rbx, -1",
+                "mov r12, -2",
+                "mov r13, -3",
+                "mov r14, -4",
+                "mov r15, -5",
+                "mov r10, -6",
+                "mov r11, -7",
+                "mov rbp, rdi",
+                "mov rsp, rdi",
+                "jmp rsi",
+                in("rdi") fp,
+                in("rsi") pc,
+                options(noreturn)
+            )
+        }
+    }
+
+    extern "C" fn last_raised() -> i64 {
+        RAISED.with(|r| r.get())
+    }
+
+    #[test]
+    fn try_call_lands_at_its_pad() {
+        let mut m = Module::new();
+        let sig1 = Signature::new(&[I64], &[I64]);
+        let raise_id = m.declare_extern(
+            "raise",
+            Signature::new(&[I64, I64], &[I64]),
+            raise as *const u8,
+        );
+        let last_id = m.declare_extern(
+            "last_raised",
+            Signature::new(&[], &[I64]),
+            last_raised as *const u8,
+        );
+
+        // thrower(x): raises 7 * x if x < 0, else gives 2 * x.
+        let (thrower, func) = build(&mut m, "thrower", &[I64], &[I64], |b, p| {
+            let r = b.import_function(raise_id, Signature::new(&[I64, I64], &[I64]));
+            let bad = b.create_block();
+            let good = b.create_block();
+            let zero = b.ins().iconst(I64, 0);
+            let neg = b.ins().icmp(IntCC::Slt, p[0], zero);
+            b.ins().brif(neg, bad, &[], good, &[]);
+            b.switch_to_block(bad);
+            let fp = b.ins().get_frame_pointer();
+            let seven = b.ins().iconst(I64, 7);
+            let v = b.ins().imul(p[0], seven);
+            b.ins().call(r, &[fp, v]);
+            b.ins().trap();
+            b.switch_to_block(good);
+            let two = b.ins().iadd(p[0], p[0]);
+            b.ins().return_(&[two]);
+        });
+        m.define_function(thrower, &func).unwrap();
+
+        // middle(x) = thrower(x) + 1, with a plain call: unwound through.
+        let (middle, func) = build(&mut m, "middle", &[I64], &[I64], |b, p| {
+            let t = b.import_function(thrower, Signature::new(&[I64], &[I64]));
+            let c = b.ins().call(t, &[p[0]]);
+            let r = b.inst_results(c)[0];
+            let r = b.ins().iadd_imm(r, 1);
+            b.ins().return_(&[r]);
+        });
+        m.define_function(middle, &func).unwrap();
+
+        // The indirect call needs middle's address, known after finalizing it.
+        m.finalize().unwrap();
+        MIDDLE.with(|c| c.set(m.get_function(middle).unwrap() as usize));
+        let (catcher, func) = build_catcher(&mut m, middle, last_id, &sig1);
+        m.define_function(catcher, &func)
+            .unwrap_or_else(|e| panic!("{e}\n{func}"));
+        m.finalize().unwrap();
+        MODULE.with(|c| c.set(&m));
+        let f: extern "C" fn(i64, i64) -> i64 =
+            unsafe { std::mem::transmute(m.get_function(catcher).unwrap()) };
+        // The callee-saved registers come back as they were, raised or not.
+        for (x, indirect) in [(5, 0), (-3, 0), (-3, 1)] {
+            // SAFETY: `f` is the catcher, a function of two integers; `rbx` is
+            // saved around the call by hand, since Rust reserves it.
+            let (got, kept) = unsafe { call_keeping(f as usize, x, indirect) };
+            assert_eq!((x, indirect, kept), (x, indirect, 0));
+            assert_eq!(got, f(x, indirect));
+        }
+        for indirect in [0, 1] {
+            assert_eq!(f(5, indirect), 11); // 2 * 5 + 1, + 0
+            // Raised: (x + 100) * 1000 + 7x, and the flag for k surviving.
+            assert_eq!(f(-3, indirect), 97 * 1000 - 21 + (1 << 40));
+            // Many times over: the stack must not grow or break.
+            for x in 1..2000 {
+                assert_eq!(f(-x, indirect), (100 - x) * 1000 - 7 * x + (1 << 40));
+            }
+        }
+        MODULE.with(|c| c.set(std::ptr::null()));
+    }
+
+    thread_local! {
+        static MIDDLE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// A variable used often enough to live in a register, changed before a
+    /// `try_call` and read at its landing pad, where registers are clobbered;
+    /// and a function without a pad that keeps one in a register, which must
+    /// still give its caller the callee-saved registers back.
+    #[test]
+    fn variables_in_registers_survive_unwinding() {
+        let mut m = Module::new();
+        let sig1 = Signature::new(&[I64], &[I64]);
+        let raise_sig = Signature::new(&[I64, I64], &[I64]);
+        let raise_id = m.declare_extern("raise", raise_sig.clone(), raise as *const u8);
+        let last_id = m.declare_extern(
+            "last_raised",
+            Signature::new(&[], &[I64]),
+            last_raised as *const u8,
+        );
+        // thrower(x): raises 7 * x if x < 0, else gives 2 * x + 1.
+        let (thrower, func) = build(&mut m, "thrower", &[I64], &[I64], |b, p| {
+            let r = b.import_function(raise_id, raise_sig.clone());
+            let bad = b.create_block();
+            let good = b.create_block();
+            let neg = b.ins().icmp_imm(IntCC::Slt, p[0], 0);
+            b.ins().brif(neg, bad, &[], good, &[]);
+            b.switch_to_block(bad);
+            let fp = b.ins().get_frame_pointer();
+            let v = b.ins().imul_imm(p[0], 7);
+            b.ins().call(r, &[fp, v]);
+            b.ins().trap();
+            b.switch_to_block(good);
+            let two = b.ins().iadd(p[0], p[0]);
+            let two = b.ins().iadd_imm(two, 1);
+            b.ins().return_(&[two]);
+        });
+        m.define_function(thrower, &func).unwrap();
+        // catcher(x): v = 3x; v += 1; try thrower(x): v + result; at the
+        // pad: v * 1000 + the raised value.
+        let (catcher, func) = build(&mut m, "catcher", &[I64], &[I64], |b, p| {
+            let callee = b.import_function(thrower, sig1.clone());
+            let last = b.import_function(last_id, Signature::new(&[], &[I64]));
+            let v = b.declare_var(I64);
+            let ok = b.create_block();
+            let r = b.append_block_param(ok, I64);
+            let pad = b.create_block();
+            let x3 = b.ins().imul_imm(p[0], 3);
+            b.def_var(v, x3);
+            let cur = b.use_var(v);
+            let more = b.ins().iadd_imm(cur, 1);
+            b.def_var(v, more);
+            b.ins().try_call(callee, &[p[0]], ok, &[], pad, &[]);
+            b.switch_to_block(ok);
+            let cur = b.use_var(v);
+            let sum = b.ins().iadd(cur, r);
+            b.ins().return_(&[sum]);
+            b.switch_to_block(pad);
+            let raised = b.ins().call(last, &[]);
+            let raised = b.inst_results(raised)[0];
+            let cur = b.use_var(v);
+            let s = b.ins().imul_imm(cur, 1000);
+            let s = b.ins().iadd(s, raised);
+            b.ins().return_(&[s]);
+        });
+        m.define_function(catcher, &func)
+            .unwrap_or_else(|e| panic!("{e}\n{func}"));
+        // plain(x): a variable summed in a loop, no calls.
+        let (plain, func) = build(&mut m, "plain", &[I64, I64], &[I64], |b, p| {
+            let v = b.declare_var(I64);
+            let head = b.create_block();
+            let exit = b.create_block();
+            let i = b.append_block_param(head, I64);
+            let zero = b.ins().iconst(I64, 0);
+            b.ins().jump(head, &[zero]);
+            b.switch_to_block(head);
+            let cur = b.use_var(v);
+            let cur = b.ins().iadd(cur, i);
+            b.def_var(v, cur);
+            let i2 = b.ins().iadd_imm(i, 1);
+            let more = b.ins().icmp(IntCC::Slt, i2, p[0]);
+            b.ins().brif(more, head, &[i2], exit, &[]);
+            b.switch_to_block(exit);
+            let cur = b.use_var(v);
+            let twice = b.use_var(v);
+            let s = b.ins().iadd(cur, twice);
+            b.ins().return_(&[s]);
+        });
+        m.define_function(plain, &func).unwrap();
+        m.finalize().unwrap();
+        MODULE.with(|c| c.set(&m));
+        let f: extern "C" fn(i64) -> i64 =
+            unsafe { std::mem::transmute(m.get_function(catcher).unwrap()) };
+        for x in [5i64, 0, -3, -100] {
+            let v = 3 * x + 1;
+            let want = if x < 0 {
+                v * 1000 + 7 * x
+            } else {
+                v + 2 * x + 1
+            };
+            assert_eq!((x, f(x)), (x, want));
+        }
+        MODULE.with(|c| c.set(std::ptr::null()));
+        for n in [1i64, 10, 1000] {
+            // SAFETY: `plain` is a function of two integers.
+            let (got, changed) =
+                unsafe { call_keeping(m.get_function(plain).unwrap() as usize, n, 0) };
+            assert_eq!((n, got, changed), (n, 2 * (n * (n - 1) / 2), 0));
+        }
+    }
+
+    /// Calls `f(x, y)` with known values in the callee-saved registers, and
+    /// gives its result and which of those registers changed (a bit each).
+    unsafe fn call_keeping(f: usize, x: i64, y: i64) -> (i64, i64) {
+        let (got, changed): (i64, i64);
+        // SAFETY: the caller's guarantee that `f` is such a function.
+        unsafe {
+            std::arch::asm!(
+                "push rbx",
+                "sub rsp, 8",
+                "mov rbx, 101",
+                "mov r12, 102",
+                "mov r13, 103",
+                "mov r14, 104",
+                "mov r15, 105",
+                "call {f}",
+                "xor ecx, ecx",
+                "cmp rbx, 101", "setne dl", "or cl, dl",
+                "cmp r12, 102", "setne dl", "shl dl, 1", "or cl, dl",
+                "cmp r13, 103", "setne dl", "shl dl, 2", "or cl, dl",
+                "cmp r14, 104", "setne dl", "shl dl, 3", "or cl, dl",
+                "cmp r15, 105", "setne dl", "shl dl, 4", "or cl, dl",
+                "add rsp, 8",
+                "pop rbx",
+                f = in(reg) f,
+                in("rdi") x,
+                in("rsi") y,
+                lateout("rax") got,
+                lateout("rcx") changed,
+                clobber_abi("C"),
+                out("r12") _, out("r13") _, out("r14") _, out("r15") _,
+            );
+        }
+        (got, changed)
+    }
+
+    /// catcher(x, indirect): k = x + 100; tries middle(x), directly or through
+    /// its address. Normally it gives the result; at the pad it gives
+    /// k * 1000 + the raised value, plus 1 << 40 if k (passed to the pad) still
+    /// equals k (read from its slot). The edges' arguments are computed in the
+    /// calling block, where they could have lived in registers.
+    fn build_catcher(
+        m: &mut Module,
+        middle: FuncId,
+        last_id: FuncId,
+        sig1: &Signature,
+    ) -> (FuncId, Function) {
+        build(m, "catcher", &[I64, I64], &[I64], |b, p| {
+            let callee = b.import_function(middle, sig1.clone());
+            let last = b.import_function(last_id, Signature::new(&[], &[I64]));
+            let sr = b.import_signature(sig1.clone());
+            let ok = b.create_block();
+            let r = b.append_block_param(ok, I64);
+            let extra = b.append_block_param(ok, I64);
+            let pad = b.create_block();
+            let kp = b.append_block_param(pad, I64);
+            let direct = b.create_block();
+            let indirect = b.create_block();
+            let k = b.ins().iadd_imm(p[0], 100);
+            let zero = b.ins().iconst(I64, 0);
+            b.ins().brif(p[1], indirect, &[], direct, &[]);
+            let _ = zero;
+            b.switch_to_block(direct);
+            let (k_here, zero_here) = (b.ins().iadd_imm(p[0], 100), b.ins().band_imm(p[0], 0));
+            b.ins()
+                .try_call(callee, &[p[0]], ok, &[zero_here], pad, &[k_here]);
+            b.switch_to_block(indirect);
+            let (k_here, zero_here) = (b.ins().iadd_imm(p[0], 100), b.ins().band_imm(p[0], 0));
+            let target = b.ins().iconst(I64, MIDDLE.with(|c| c.get()) as i64);
+            b.ins()
+                .try_call_indirect(sr, target, &[p[0]], ok, &[zero_here], pad, &[k_here]);
+            b.switch_to_block(ok);
+            let sum = b.ins().iadd(r, extra);
+            b.ins().return_(&[sum]);
+            b.switch_to_block(pad);
+            let raised = b.ins().call(last, &[]);
+            let raised = b.inst_results(raised)[0];
+            let thousand = b.ins().iconst(I64, 1000);
+            let s = b.ins().imul(kp, thousand);
+            let s = b.ins().iadd(s, raised);
+            let same = b.ins().icmp(IntCC::Eq, kp, k); // k is still in its slot
+            let same = b.ins().uextend(I64, same);
+            let big = b.ins().iconst(I64, 1 << 40);
+            let flag = b.ins().imul(same, big);
+            let s = b.ins().iadd(s, flag);
+            b.ins().return_(&[s]);
+        })
+    }
+}
+
+#[test]
+fn atomics_compute_what_rust_does() {
+    use thinjit::ir::AtomicRmwOp;
+    let ops = [
+        AtomicRmwOp::Add,
+        AtomicRmwOp::Sub,
+        AtomicRmwOp::And,
+        AtomicRmwOp::Or,
+        AtomicRmwOp::Xor,
+        AtomicRmwOp::Xchg,
+    ];
+    let mut m = Module::new();
+    for ty in [I8, I16, I32, I64] {
+        let mask = if ty == I64 {
+            u64::MAX
+        } else {
+            (1u64 << ty.bits()) - 1
+        };
+        for op in ops {
+            // f(addr, x): old = rmw(addr, x); gives old, and leaves the new
+            // value in memory.
+            let f = jit!(
+                &mut m,
+                fn(*mut u64, i64) -> i64,
+                &[I64, I64],
+                &[I64],
+                |b, p| {
+                    let x = if ty == I64 {
+                        p[1]
+                    } else {
+                        b.ins().ireduce(ty, p[1])
+                    };
+                    let old = b.ins().atomic_rmw(op, p[0], x);
+                    let old = if ty == I64 {
+                        old
+                    } else {
+                        b.ins().uextend(I64, old)
+                    };
+                    b.ins().return_(&[old]);
+                }
+            );
+            for (start, x) in [(5u64, 3i64), (0xf0f0, 0x0ff0), (u64::MAX, 1), (0x80, -1)] {
+                // Bytes beyond the access must not change.
+                let mut cell = start | 0xabcd_0000_0000_0000 & !mask;
+                let old = f(&mut cell, x) as u64;
+                let (s, xv) = (start & mask, x as u64 & mask);
+                let new = match op {
+                    AtomicRmwOp::Add => s.wrapping_add(xv),
+                    AtomicRmwOp::Sub => s.wrapping_sub(xv),
+                    AtomicRmwOp::And => s & xv,
+                    AtomicRmwOp::Or => s | xv,
+                    AtomicRmwOp::Xor => s ^ xv,
+                    AtomicRmwOp::Xchg => xv,
+                } & mask;
+                let rest = (start | 0xabcd_0000_0000_0000 & !mask) & !mask;
+                assert_eq!(
+                    (ty, op, start, x, old, cell),
+                    (ty, op, start, x, s, rest | new)
+                );
+            }
+        }
+        // load, store and compare-and-swap: g(addr, expected, new) does
+        // old = cas(addr, expected, new); store(load(addr) + 1)... and gives old.
+        let g = jit!(
+            &mut m,
+            fn(*mut u64, i64, i64) -> i64,
+            &[I64, I64, I64],
+            &[I64],
+            |b, p| {
+                let (e, n) = if ty == I64 {
+                    (p[1], p[2])
+                } else {
+                    (b.ins().ireduce(ty, p[1]), b.ins().ireduce(ty, p[2]))
+                };
+                let old = b.ins().atomic_cas(p[0], e, n);
+                b.ins().fence();
+                let now = b.ins().atomic_load(ty, p[0]);
+                let one = b.ins().iconst(ty, 1);
+                let next = b.ins().iadd(now, one);
+                b.ins().atomic_store(next, p[0]);
+                let old = if ty == I64 {
+                    old
+                } else {
+                    b.ins().uextend(I64, old)
+                };
+                b.ins().return_(&[old]);
+            }
+        );
+        for (start, e, n) in [(10u64, 10i64, 20i64), (10, 11, 20), (mask, -1, 0)] {
+            let mut cell = start;
+            let old = g(&mut cell, e, n) as u64;
+            let swapped = if start & mask == e as u64 & mask {
+                n as u64 & mask
+            } else {
+                start & mask
+            };
+            let want = (start & !mask) | (swapped.wrapping_add(1) & mask);
+            assert_eq!(
+                (ty, start, e, n, old, cell),
+                (ty, start, e, n, start & mask, want)
+            );
+        }
+    }
+}
+
+#[test]
+fn atomics_are_atomic_across_threads() {
+    // Four threads each add 1 a hundred thousand times, by atomic_rmw add and
+    // by a compare-and-swap loop.
+    use thinjit::ir::AtomicRmwOp;
+    let mut m = Module::new();
+    let add = jit!(
+        &mut m,
+        fn(*const i64, i64) -> i64,
+        &[I64, I64],
+        &[I64],
+        |b, p| {
+            let head = b.create_block();
+            let i = b.append_block_param(head, I64);
+            let body = b.create_block();
+            let exit = b.create_block();
+            let zero = b.ins().iconst(I64, 0);
+            b.ins().jump(head, &[zero]);
+            b.switch_to_block(head);
+            let more = b.ins().icmp(IntCC::Slt, i, p[1]);
+            b.ins().brif(more, body, &[], exit, &[]);
+            b.switch_to_block(body);
+            let one = b.ins().iconst(I64, 1);
+            b.ins().atomic_rmw(AtomicRmwOp::Add, p[0], one);
+            // And once more with compare-and-swap, retrying until it wins.
+            let retry = b.create_block();
+            let done = b.create_block();
+            b.ins().jump(retry, &[]);
+            b.switch_to_block(retry);
+            let seen = b.ins().atomic_load(I64, p[0]);
+            let want = b.ins().iadd(seen, one);
+            let old = b.ins().atomic_cas(p[0], seen, want);
+            let won = b.ins().icmp(IntCC::Eq, old, seen);
+            b.ins().brif(won, done, &[], retry, &[]);
+            b.switch_to_block(done);
+            let i2 = b.ins().iadd(i, one);
+            b.ins().jump(head, &[i2]);
+            b.switch_to_block(exit);
+            b.ins().return_(&[zero]);
+        }
+    );
+    let counter = std::sync::atomic::AtomicI64::new(0);
+    let n = 100_000;
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| add(counter.as_ptr(), n));
+        }
+    });
+    assert_eq!(counter.into_inner(), 4 * 2 * n);
+}
+
+#[test]
+fn immediate_shorthands() {
+    // Each shorthand against Rust, on i64 and on i8 (where the constant and the
+    // shift amount are taken modulo the width).
+    type Op = fn(&mut FunctionBuilder, Value, Value, i64) -> Value;
+    type Reference = fn(i64, i64, i64) -> i64;
+    let cases: [(&str, Op, Reference); 9] = [
+        (
+            "band_imm",
+            |b, x, _, k| b.ins().band_imm(x, k),
+            |x, _, k| x & k,
+        ),
+        (
+            "bor_imm",
+            |b, x, _, k| b.ins().bor_imm(x, k),
+            |x, _, k| x | k,
+        ),
+        (
+            "bxor_imm",
+            |b, x, _, k| b.ins().bxor_imm(x, k),
+            |x, _, k| x ^ k,
+        ),
+        (
+            "imul_imm",
+            |b, x, _, k| b.ins().imul_imm(x, k),
+            |x, _, k| x.wrapping_mul(k),
+        ),
+        (
+            "ishl_imm",
+            |b, x, _, k| b.ins().ishl_imm(x, k),
+            |x, _, k| x.wrapping_shl(k as u32),
+        ),
+        (
+            "sshr_imm",
+            |b, x, _, k| b.ins().sshr_imm(x, k),
+            |x, _, k| x.wrapping_shr(k as u32),
+        ),
+        (
+            "ushr_imm",
+            |b, x, _, k| b.ins().ushr_imm(x, k),
+            |x, _, k| (x as u64).wrapping_shr(k as u32) as i64,
+        ),
+        (
+            "icmp_imm",
+            |b, x, _, k| {
+                let c = b.ins().icmp_imm(IntCC::Slt, x, k);
+                if b.value_type(x) == I64 {
+                    b.ins().uextend(I64, c)
+                } else {
+                    c
+                }
+            },
+            |x, _, k| (x < k) as i64,
+        ),
+        (
+            "band_not",
+            |b, x, y, _| b.ins().band_not(x, y),
+            |x, y, _| x & !y,
+        ),
+    ];
+    let mut m = Module::new();
+    for (name, build_op, reference) in cases {
+        for k in [0i64, 1, 3, 7, 63, -2, 0x1234_5678_9abc] {
+            for narrow in [false, true] {
+                let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+                    let r = if narrow {
+                        let x = b.ins().ireduce(I8, p[0]);
+                        let y = b.ins().ireduce(I8, p[1]);
+                        let r = build_op(b, x, y, k);
+                        b.ins().sextend(I64, r)
+                    } else {
+                        build_op(b, p[0], p[1], k)
+                    };
+                    b.ins().return_(&[r]);
+                });
+                for (x, y) in [(5i64, 3i64), (-100, 0x0f), (i64::MAX, -1), (0x7f, 0x80)] {
+                    let want = if narrow {
+                        // In 8 bits: the operands, the constant and shift
+                        // amounts reduced, the result sign-extended.
+                        let (x8, y8, k8) = (x as i8 as i64, y as i8 as i64, k as i8 as i64);
+                        let r = match name {
+                            "ishl_imm" | "sshr_imm" | "ushr_imm" => {
+                                let s = (k8 & 7) as u32;
+                                match name {
+                                    "ishl_imm" => x8 << s,
+                                    "sshr_imm" => x8 >> s,
+                                    _ => ((x8 as u8) >> s) as i64,
+                                }
+                            }
+                            _ => reference(x8, y8, k8),
+                        };
+                        r as i8 as i64
+                    } else {
+                        reference(x, y, k)
+                    };
+                    assert_eq!(
+                        (name, narrow, k, x, y, f(x, y)),
+                        (name, narrow, k, x, y, want)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rounding() {
+    let two52 = 4_503_599_627_370_496.0f64;
+    let inputs = [
+        0.5,
+        1.5,
+        2.5,
+        3.5,
+        -0.5,
+        -1.5,
+        -2.5,
+        2.7,
+        -2.7,
+        2.2,
+        -2.2,
+        0.0,
+        -0.0,
+        0.49999999999999994,
+        -0.49999999999999994,
+        two52 - 0.5,
+        -(two52 - 0.5),
+        two52 + 1.0,
+        1e300,
+        -1e300,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        f64::MIN_POSITIVE,
+        -f64::MIN_POSITIVE,
+    ];
+    type Op = fn(&mut FunctionBuilder, Value) -> Value;
+    type Reference = fn(f64) -> f64;
+    let cases: [(&str, Op, Reference); 4] = [
+        ("trunc", |b, x| b.ins().trunc(x), f64::trunc),
+        ("nearest", |b, x| b.ins().nearest(x), f64::round_ties_even),
+        ("floor", |b, x| b.ins().floor(x), f64::floor),
+        ("ceil", |b, x| b.ins().ceil(x), f64::ceil),
+    ];
+    let mut m = Module::new();
+    for (name, op, reference) in cases {
+        let f = jit!(&mut m, fn(f64) -> f64, &[F64], &[F64], |b, p| {
+            let r = op(b, p[0]);
+            b.ins().return_(&[r]);
+        });
+        for x in inputs {
+            let (got, want) = (f(x), reference(x));
+            let same = got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan());
+            assert!(same, "{name}({x:e}): {got:e}, expected {want:e}");
+        }
+    }
+}
+
+#[test]
+fn variables_in_a_loop() {
+    // sum of 0..n, with i and acc as variables instead of block parameters.
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+        let i = b.declare_var(I64);
+        let acc = b.declare_var(I64);
+        let head = b.create_block();
+        let body = b.create_block();
+        let exit = b.create_block();
+        b.ins().jump(head, &[]); // both start at zero
+        b.switch_to_block(head);
+        let iv = b.use_var(i);
+        let more = b.ins().icmp(IntCC::Slt, iv, p[0]);
+        b.ins().brif(more, body, &[], exit, &[]);
+        b.switch_to_block(body);
+        let (iv, av) = (b.use_var(i), b.use_var(acc));
+        let av = b.ins().iadd(av, iv);
+        b.def_var(acc, av);
+        let iv = b.ins().iadd_imm(iv, 1);
+        b.def_var(i, iv);
+        b.ins().jump(head, &[]);
+        b.switch_to_block(exit);
+        let r = b.use_var(acc);
+        b.ins().return_(&[r]);
+    });
+    assert_eq!(f(0), 0);
+    assert_eq!(f(10), 45);
+    assert_eq!(f(1000), 499_500);
+}
+
+#[test]
+fn variables_merge_and_start_at_zero() {
+    // g(c, x): an i8, an f64 and an i64 variable, set on one side of a branch
+    // or both, read after it. Each call starts from zero again.
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        let small = b.declare_var(I8);
+        let float = b.declare_var(F64);
+        let wide = b.declare_var(I64);
+        let yes = b.create_block();
+        let no = b.create_block();
+        let join = b.create_block();
+        b.ins().brif(p[0], yes, &[], no, &[]);
+        b.switch_to_block(yes);
+        let x8 = b.ins().ireduce(I8, p[1]);
+        b.def_var(small, x8);
+        let xf = b.ins().fcvt_from_sint(F64, p[1]);
+        b.def_var(float, xf);
+        b.def_var(wide, p[1]);
+        b.ins().jump(join, &[]);
+        b.switch_to_block(no);
+        let seven = b.ins().iconst(I64, 7);
+        b.def_var(wide, seven); // small and float stay unset on this side
+        b.ins().jump(join, &[]);
+        b.switch_to_block(join);
+        let s = b.use_var(small);
+        let s = b.ins().sextend(I64, s);
+        let fl = b.use_var(float);
+        let fl = b.ins().fcvt_to_sint(I64, fl);
+        let w = b.use_var(wide);
+        // s * 1_000_000 + fl * 1000 + w
+        let s = b.ins().imul_imm(s, 1_000_000);
+        let fl = b.ins().imul_imm(fl, 1000);
+        let r = b.ins().iadd(s, fl);
+        let r = b.ins().iadd(r, w);
+        b.ins().return_(&[r]);
+    });
+    assert_eq!(f(1, 300), 44 * 1_000_000 + 300_000 + 300); // 300 as i8 is 44
+    assert_eq!(f(0, 300), 7); // unset: zero, even after the call before set them
+    assert_eq!(f(1, -2), -2_000_000 - 2000 - 2);
+    assert_eq!(f(0, -2), 7);
+}
+
+#[test]
+#[should_panic(expected = "def_var of v1, a f64, to a variable of type i64")]
+fn def_var_checks_the_type() {
+    let mut func = Function::new("f", Signature::new(&[I64], &[]));
+    let mut b = FunctionBuilder::new(&mut func);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let v = b.declare_var(I64);
+    let x = b.ins().f64const(1.0);
+    b.def_var(v, x);
+}
+
+mod listing {
+    //! What compiled code says about itself, for listings.
+
+    use super::*;
+    use thinjit::{Compiler, SourceLoc};
+
+    extern "C" fn helper(x: i64) -> i64 {
+        x * 3
+    }
+
+    #[test]
+    fn spans_skip_locations_without_code() {
+        // loc 1: a = x + 1; loc 2: a constant, which makes no code; loc 1
+        // again: a * 3; loc 3: return. The constant's location gets no span,
+        // and the two stretches of loc 1 make one.
+        let sig = Signature::new(&[I64], &[I64]);
+        let mut func = Function::new("f", sig);
+        let mut b = FunctionBuilder::new(&mut func);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let x = b.block_params(entry)[0];
+        b.set_srcloc(SourceLoc::new(1));
+        let a = b.ins().iadd_imm(x, 1);
+        b.set_srcloc(SourceLoc::new(2));
+        let three = b.ins().iconst(I64, 3);
+        b.set_srcloc(SourceLoc::new(1));
+        let r = b.ins().imul(a, three);
+        b.set_srcloc(SourceLoc::new(3));
+        b.ins().return_(&[r]);
+        let code = Compiler::new().compile(&func).unwrap();
+        let spans = code.srclocs();
+        let locs: Vec<u32> = spans[1..].iter().map(|s| s.loc.bits()).collect();
+        assert_eq!(locs, [1, 3]);
+        assert!(spans.windows(2).all(|w| w[0].end == w[1].start));
+        assert_eq!(spans.last().unwrap().end as usize, code.size());
+    }
+
+    #[test]
+    fn spans_relocations_and_data() {
+        let mut m = Module::new();
+        let sig = Signature::new(&[I64], &[I64]);
+        let h = m.declare_extern("helper", sig.clone(), helper as *const u8);
+        let local = m.declare_function("local", sig.clone());
+        let id = m.declare_function("f", sig.clone());
+        // f(x): loc 1: y = helper(x); loc 2: z = local(y); loc 3: br_table on
+        // x over two blocks, each loc 4 and 5, returning z + 10 or z + 20.
+        let mut func = Function::new("f", sig.clone());
+        let mut b = FunctionBuilder::new(&mut func);
+        let hr = b.import_function(h, sig.clone());
+        let lr = b.import_function(local, sig.clone());
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let x = b.block_params(entry)[0];
+        b.set_srcloc(SourceLoc::new(1));
+        let c = b.ins().call(hr, &[x]);
+        let y = b.inst_results(c)[0];
+        b.set_srcloc(SourceLoc::new(2));
+        let c = b.ins().call(lr, &[y]);
+        let z = b.inst_results(c)[0];
+        b.set_srcloc(SourceLoc::new(3));
+        let (one, two) = (b.create_block(), b.create_block());
+        let jt = b.create_jump_table((two, &[]), &[(one, &[]), (two, &[])]);
+        b.ins().br_table(x, jt);
+        for (n, blk) in [(4, one), (5, two)] {
+            b.switch_to_block(blk);
+            b.set_srcloc(SourceLoc::new(n));
+            let r = b.ins().iadd_imm(z, 10 * (n as i64 - 3));
+            b.ins().return_(&[r]);
+        }
+        let code = Compiler::new().compile(&func).unwrap();
+
+        // The spans cover the code, in order, without gaps; the prologue has no
+        // location; the instructions' come in the order built.
+        let spans = code.srclocs();
+        assert_eq!(spans[0].start, 0);
+        assert!(spans[0].loc.is_default());
+        assert_eq!(spans.last().unwrap().end as usize, code.size());
+        assert!(
+            spans
+                .windows(2)
+                .all(|w| w[0].end == w[1].start && w[0].loc != w[1].loc)
+        );
+        let locs: Vec<u32> = spans[1..].iter().map(|s| s.loc.bits()).collect();
+        assert_eq!(locs, [1, 2, 3, 4, 5]);
+
+        // Two calls, each `movabs rax, 0` with the relocation at its immediate,
+        // in the spans of locs 1 and 2.
+        let relocs = code.relocs();
+        assert_eq!(
+            relocs.iter().map(|r| r.func).collect::<Vec<_>>(),
+            [h, local]
+        );
+        for (r, loc) in relocs.iter().zip([1, 2]) {
+            let at = r.offset as usize;
+            assert_eq!(code.code()[at - 2..at], [0x48, 0xb8]);
+            assert_eq!(code.code()[at..at + 8], [0; 8]);
+            let span = spans
+                .iter()
+                .find(|s| s.start <= r.offset && r.offset < s.end)
+                .unwrap();
+            assert_eq!(span.loc.bits(), loc);
+        }
+
+        // The jump table: two 4-byte entries, in loc 3's span.
+        assert_eq!(code.data_ranges().len(), 1);
+        let (start, end) = code.data_ranges()[0];
+        assert_eq!(end - start, 8);
+        let span = spans
+            .iter()
+            .find(|s| s.start <= start && end <= s.end)
+            .unwrap();
+        assert_eq!(span.loc.bits(), 3);
+
+        // Installed, the calls hold their targets: helper's address, called
+        // directly, and local's cell, called through.
+        m.define_function(local, &{
+            let mut f = Function::new("local", sig.clone());
+            let mut b = FunctionBuilder::new(&mut f);
+            let e = b.create_block();
+            b.append_block_params_for_function_params(e);
+            b.switch_to_block(e);
+            let v = b.block_params(e)[0];
+            let v = b.ins().iadd_imm(v, 1);
+            b.ins().return_(&[v]);
+            f
+        })
+        .unwrap();
+        m.install(id, &code).unwrap();
+        m.finalize().unwrap();
+        let at = m.get_function(id).unwrap();
+        // SAFETY: the code is mapped readable and executable, and as long as `m`.
+        let installed = unsafe { std::slice::from_raw_parts(at, code.size()) };
+        let word = |o: usize| u64::from_le_bytes(installed[o..o + 8].try_into().unwrap());
+        let (r0, r1) = (relocs[0].offset as usize, relocs[1].offset as usize);
+        assert_eq!(word(r0), helper as usize as u64);
+        assert_eq!(installed[r0 + 8..r0 + 10], [0xff, 0xd0]); // call rax
+        assert_ne!(word(r1), 0);
+        assert_eq!(installed[r1 + 8..r1 + 10], [0xff, 0x10]); // call [rax]
+        // `relocated` gives the same bytes without reading the installed code.
+        assert_eq!(m.relocated(&code), installed);
+        // SAFETY: `at` is `f`, finalized with this signature; `m` outlives the calls.
+        let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(at) };
+        assert_eq!(f(0), 1 + 10); // helper(0) is 0
+        assert_eq!(f(1), 3 + 1 + 20);
+        assert_eq!(f(7), 21 + 1 + 20);
+    }
+}
+
+/// Division and remainder by constants, which compile without `div`: alone,
+/// and as a quotient and remainder pair sharing one division.
+#[test]
+fn division_by_constants() {
+    let numerators: Vec<i64> = {
+        let mut ns = vec![0, 1, -1, 2, -2, 3, -3, 7, -7, 99, -99, 1 << 40, -(1 << 40)];
+        for k in [7, 8, 15, 16, 30, 31, 32, 33, 62, 63] {
+            let p = 1i64.wrapping_shl(k);
+            ns.extend([p, p.wrapping_sub(1), p.wrapping_neg(), p.wrapping_add(1)]);
+        }
+        ns.extend([i64::MAX, i64::MIN, i64::MIN + 1, 0x1234_5678_9abc_def0]);
+        ns
+    };
+    let divisors: [i64; 22] = [
+        1,
+        -1,
+        2,
+        3,
+        4,
+        5,
+        7,
+        10,
+        64,
+        641,
+        1000003,
+        1000000007,
+        -2,
+        -3,
+        -8,
+        -10,
+        -1000003,
+        i32::MAX as i64,
+        i32::MIN as i64,
+        1 << 30,
+        -(1 << 30),
+        0x7fff,
+    ];
+    let mut m = Module::new();
+    for d in divisors {
+        for signed in [true, false] {
+            // `sdiv` by -1 traps on the minimum; Rust's `wrapping_div` does not.
+            let quotient_ok = !(signed && d == -1);
+            for (want_q, want_r) in [(true, false), (false, true), (true, true)] {
+                if want_q && !quotient_ok {
+                    continue;
+                }
+                let body = |b: &mut FunctionBuilder, ty: Type, x: Value| {
+                    let c = b.ins().iconst(ty, d);
+                    let (q, r) = match signed {
+                        true => (
+                            want_q.then(|| b.ins().sdiv(x, c)),
+                            want_r.then(|| b.ins().srem(x, c)),
+                        ),
+                        false => (
+                            want_q.then(|| b.ins().udiv(x, c)),
+                            want_r.then(|| b.ins().urem(x, c)),
+                        ),
+                    };
+                    let out = match (q, r) {
+                        (Some(q), Some(r)) => {
+                            let k = b.ins().iconst(ty, 1000);
+                            let s = b.ins().imul(q, k);
+                            b.ins().bxor(s, r)
+                        }
+                        (Some(q), None) => q,
+                        (None, Some(r)) => r,
+                        (None, None) => unreachable!(),
+                    };
+                    b.ins().return_(&[out]);
+                };
+                let f64_ = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| body(
+                    b, I64, p[0]
+                ));
+                let f32_ = jit!(&mut m, fn(i32) -> i32, &[I32], &[I32], |b, p| body(
+                    b, I32, p[0]
+                ));
+                for &n in &numerators {
+                    let want = |q: i64, r: i64| match (want_q, want_r) {
+                        (true, true) => q.wrapping_mul(1000) ^ r,
+                        (true, false) => q,
+                        _ => r,
+                    };
+                    let w64 = if signed {
+                        want(n.wrapping_div(d), n.wrapping_rem(d))
+                    } else {
+                        want(
+                            ((n as u64) / (d as u64)) as i64,
+                            ((n as u64) % (d as u64)) as i64,
+                        )
+                    };
+                    let got = f64_(n);
+                    assert_eq!(
+                        (d, signed, want_q, want_r, n, got),
+                        (d, signed, want_q, want_r, n, w64)
+                    );
+                    let (n32, d32) = (n as i32, d as i32);
+                    if d32 == 0 || (signed && d32 == -1 && want_q) {
+                        continue;
+                    }
+                    let w32 = if signed {
+                        let (q, r) = (n32.wrapping_div(d32), n32.wrapping_rem(d32));
+                        want(q as i64, r as i64) as i32
+                    } else {
+                        let (q, r) = ((n32 as u32) / (d32 as u32), (n32 as u32) % (d32 as u32));
+                        want(q as i32 as i64, r as i32 as i64) as i32
+                    };
+                    let w32 = if want_q && want_r {
+                        let (q, r) = if signed {
+                            (n32.wrapping_div(d32), n32.wrapping_rem(d32))
+                        } else {
+                            (
+                                ((n32 as u32) / (d32 as u32)) as i32,
+                                ((n32 as u32) % (d32 as u32)) as i32,
+                            )
+                        };
+                        q.wrapping_mul(1000) ^ r
+                    } else {
+                        w32
+                    };
+                    let got = f32_(n32);
+                    assert_eq!(
+                        (d32, signed, want_q, want_r, n32, got),
+                        (d32, signed, want_q, want_r, n32, w32)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Arithmetic and comparisons on two constants, which are folded.
+#[test]
+fn folded_constants() {
+    use thinjit::ir::BinaryOp;
+    let ops = [
+        (BinaryOp::Iadd, i64::wrapping_add as fn(i64, i64) -> i64),
+        (BinaryOp::Isub, i64::wrapping_sub),
+        (BinaryOp::Imul, i64::wrapping_mul),
+        (BinaryOp::Band, |a, b| a & b),
+        (BinaryOp::Bor, |a, b| a | b),
+        (BinaryOp::Bxor, |a, b| a ^ b),
+        (BinaryOp::Ishl, |a, b| a.wrapping_shl(b as u32)),
+        (BinaryOp::Sshr, |a, b| a.wrapping_shr(b as u32)),
+        (BinaryOp::Ushr, |a, b| {
+            ((a as u64).wrapping_shr(b as u32)) as i64
+        }),
+    ];
+    let pairs = [
+        (7, 3),
+        (-7, 3),
+        (i32::MAX as i64, 2),
+        (-1, 63),
+        (i32::MIN as i64, -1),
+        (65536, 65536),
+        (5, 65),
+    ];
+    let mut m = Module::new();
+    for (op, reference) in ops {
+        for (x, y) in pairs {
+            let f = jit!(&mut m, fn() -> i64, &[], &[I64], |b, _| {
+                let (cx, cy) = (b.ins().iconst(I64, x), b.ins().iconst(I64, y));
+                let r = binary(b, op, cx, cy);
+                // And through a second folded instruction.
+                let one = b.ins().iconst(I64, 1);
+                let r2 = b.ins().iadd(r, one);
+                let r3 = b.ins().isub(r2, one);
+                b.ins().return_(&[r3]);
+            });
+            assert_eq!((op, x, y, f()), (op, x, y, reference(x, y)));
+            let g = jit!(&mut m, fn() -> i32, &[], &[I32], |b, _| {
+                let (cx, cy) = (b.ins().iconst(I32, x), b.ins().iconst(I32, y));
+                let r = binary(b, op, cx, cy);
+                b.ins().return_(&[r]);
+            });
+            let want = match op {
+                BinaryOp::Ishl => (x as i32).wrapping_shl(y as u32),
+                BinaryOp::Sshr => (x as i32).wrapping_shr(y as u32),
+                BinaryOp::Ushr => ((x as u32).wrapping_shr(y as u32)) as i32,
+                _ => reference(x as i32 as i64, y as i32 as i64) as i32,
+            };
+            assert_eq!((op, x, y, g()), (op, x, y, want));
+        }
+    }
+    for cc in [
+        IntCC::Eq,
+        IntCC::Ne,
+        IntCC::Slt,
+        IntCC::Ult,
+        IntCC::Sge,
+        IntCC::Ugt,
+    ] {
+        for (x, y) in pairs {
+            let f = jit!(&mut m, fn() -> i8, &[], &[I8], |b, _| {
+                let (cx, cy) = (b.ins().iconst(I64, x), b.ins().iconst(I64, y));
+                let r = b.ins().icmp(cc, cx, cy);
+                b.ins().return_(&[r]);
+            });
+            let want = match cc {
+                IntCC::Eq => x == y,
+                IntCC::Ne => x != y,
+                IntCC::Slt => x < y,
+                IntCC::Ult => (x as u64) < (y as u64),
+                IntCC::Sge => x >= y,
+                _ => (x as u64) > (y as u64),
+            };
+            assert_eq!((cc, x, y, f()), (cc, x, y, want as i8));
+        }
+    }
+}
+
+/// A zeroed slot whose first write in the entry block covers only part of it:
+/// the rest must still read as zero.
+#[test]
+fn zeroed_slot_written_in_part_first() {
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+        let ss = b.func.create_zeroed_stack_slot(8);
+        let byte = b.ins().ireduce(I8, p[0]);
+        b.ins().stack_store(byte, ss, 0);
+        let all = b.ins().stack_load(I64, ss, 0);
+        b.ins().return_(&[all]);
+    });
+    for x in [0x1234_5678_9abc_deffi64, -1, 0x42] {
+        assert_eq!((x, f(x)), (x, x & 0xff));
+    }
+}
+
+/// `x & c` compared with 0, which compiles to `test`, at 32 and 64 bits.
+#[test]
+fn bit_tests() {
+    let mut m = Module::new();
+    let xs = [
+        0i64,
+        1,
+        2,
+        3,
+        0x80,
+        1 << 31,
+        1 << 32,
+        (1 << 33) + 1,
+        -1,
+        i64::MIN,
+    ];
+    for mask in [1i64, -2, 0x80, i32::MIN as i64, -1] {
+        for cc in [IntCC::Eq, IntCC::Ne] {
+            let f = jit!(&mut m, fn(i64) -> i8, &[I64], &[I8], |b, p| {
+                let t = b.ins().band_imm(p[0], mask);
+                let r = b.ins().icmp_imm(cc, t, 0);
+                b.ins().return_(&[r]);
+            });
+            let g = jit!(&mut m, fn(i32) -> i8, &[I32], &[I8], |b, p| {
+                let t = b.ins().band_imm(p[0], mask);
+                let r = b.ins().icmp_imm(cc, t, 0);
+                b.ins().return_(&[r]);
+            });
+            for x in xs {
+                let want = ((x & mask) == 0) == (cc == IntCC::Eq);
+                assert_eq!((mask, cc, x, f(x)), (mask, cc, x, want as i8));
+                let x32 = x as i32;
+                let want = ((x32 & mask as i32) == 0) == (cc == IntCC::Eq);
+                assert_eq!((mask, cc, x32, g(x32)), (mask, cc, x32, want as i8));
+            }
+        }
+    }
+}
+
+/// A loop that goes through a block laid out after the rest, with values
+/// live around the loop and one defined before it and read after.
+#[test]
+fn a_loop_through_a_block_laid_out_last() {
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        let head = b.create_block();
+        let rare = b.create_block();
+        let usual = b.create_block();
+        let join = b.create_block();
+        let exit = b.create_block();
+        let i = b.append_block_param(head, I64);
+        let acc = b.append_block_param(head, I64);
+        let s = b.append_block_param(join, I64);
+        let k = b.ins().imul_imm(p[1], 3);
+        let zero = b.ins().iconst(I64, 0);
+        b.ins().jump(head, &[zero, zero]);
+        b.switch_to_block(head);
+        let r = b.ins().urem(i, k);
+        let is_rare = b.ins().icmp_imm(IntCC::Eq, r, 0);
+        b.ins().brif(is_rare, rare, &[], usual, &[]);
+        b.switch_to_block(usual);
+        let a = b.ins().iadd(acc, i);
+        b.ins().jump(join, &[a]);
+        b.switch_to_block(join);
+        let i2 = b.ins().iadd_imm(i, 1);
+        let more = b.ins().icmp(IntCC::Slt, i2, p[0]);
+        b.ins().brif(more, head, &[i2, s], exit, &[]);
+        b.switch_to_block(exit);
+        let out = b.ins().imul(s, k);
+        b.ins().return_(&[out]);
+        // Laid out last, after the loop's exit.
+        b.switch_to_block(rare);
+        let a = b.ins().iadd(acc, k);
+        b.ins().jump(join, &[a]);
+    });
+    for (n, c) in [(1, 1), (10, 1), (100, 7), (1000, 2)] {
+        let k = c * 3;
+        let mut acc = 0i64;
+        for i in 0..n {
+            acc += if i % k == 0 { k } else { i };
+        }
+        assert_eq!((n, c, f(n, c)), (n, c, acc * k));
+    }
+}
+
+/// A value defined in a block laid out last and used in a block laid out
+/// before it, where temporaries want registers: the layout does not put
+/// dominators first, and the value must be live from that earlier block.
+#[test]
+fn a_value_used_in_a_block_laid_out_before_its_definition() {
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        let make = b.create_block();
+        let uses = b.create_block();
+        b.ins().jump(make, &[]);
+        b.switch_to_block(uses);
+        // Laid out before `make`, though it runs after.
+        let mut acc = b.ins().iadd_imm(p[1], 1);
+        let mut ts = Vec::new();
+        for k in 0..6 {
+            let t = b.ins().imul_imm(acc, 3 + k);
+            ts.push(t);
+            acc = b.ins().iadd(acc, t);
+        }
+        b.switch_to_block(make);
+        let v = b.ins().imul_imm(p[0], 7);
+        let w = b.ins().iadd_imm(p[0], 5);
+        b.ins().jump(uses, &[]);
+        b.switch_to_block(uses);
+        let s = b.ins().iadd(acc, v);
+        let s = b.ins().imul(s, w);
+        b.ins().return_(&[s]);
+    });
+    for (x, y) in [(1i64, 2i64), (-5, 100), (1 << 40, 3)] {
+        let mut acc = y.wrapping_add(1);
+        for k in 0..6 {
+            let t = acc.wrapping_mul(3 + k);
+            acc = acc.wrapping_add(t);
+        }
+        let want = acc
+            .wrapping_add(x.wrapping_mul(7))
+            .wrapping_mul(x.wrapping_add(5));
+        assert_eq!((x, y, f(x, y)), (x, y, want));
+    }
+}
+
+/// A select between two constants compared with one of them, or with
+/// neither, or between equal constants: the comparison is the condition
+/// only in the first case.
+#[test]
+fn comparisons_of_selects_between_constants() {
+    let mut m = Module::new();
+    for (k1, k2, against, eq) in [
+        (1i64, 0i64, 1i64, true),
+        (1, 0, 0, true),
+        (5, -7, -7, false),
+        (5, 5, 5, true),
+        (2, 3, 4, false),
+    ] {
+        let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+            let cond = b.ins().icmp(IntCC::Slt, p[0], p[1]);
+            let a = b.ins().iconst(I64, k1);
+            let c = b.ins().iconst(I64, k2);
+            let s = b.ins().select(cond, a, c);
+            let cc = if eq { IntCC::Eq } else { IntCC::Ne };
+            let t = b.ins().icmp_imm(cc, s, against);
+            let t = b.ins().uextend(I64, t);
+            b.ins().return_(&[t]);
+        });
+        for (x, y) in [(1i64, 2i64), (2, 1), (3, 3)] {
+            let s = if x < y { k1 } else { k2 };
+            let want = ((s == against) == eq) as i64;
+            assert_eq!(
+                (k1, k2, against, eq, x, y, f(x, y)),
+                (k1, k2, against, eq, x, y, want)
+            );
+        }
+    }
+}

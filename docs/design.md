@@ -1,0 +1,400 @@
+# thinjit design
+
+**Status:** started 2026-12-08. Tier 0 works for the instruction set below. Sections marked *proposal* are not decided.
+
+## Goal
+
+A JIT compiler that turns a low-level IR into x86-64 machine code as fast as possible, for use as the JIT backend of a dynamic-language runtime. Its first user, called *the host* below, is a bytecode VM for a Python-like language that also has a Cranelift backend. Compile speed comes first and code quality second. The baseline is Cranelift 0.131.3, the version the host's Cranelift backend uses.
+
+Non-goals:
+
+- WebAssembly or any other standard input format. The IR is our own and fits what a JIT front end for a dynamic language emits.
+- Abstractions over memory, objects, allocation, dispatch or garbage collection. The front end writes these out as loads, stores and calls. thinjit knows nothing about the host's values.
+- Heavy optimisation. Optimisations that pay for themselves in compile time on JIT workloads (folding a compare into a branch, immediates, a fast register allocator) are in scope; global value numbering, loop optimisation and instruction scheduling are not.
+
+## The IR (`crates/thinjit/src/ir.rs`)
+
+SSA with block parameters, as in Cranelift:
+
+- **Types:** `i8`, `i16`, `i32`, `i64`, `f64`. Pointers are `i64`. Comparisons give `i8` 0 or 1.
+- **Instructions:** constants; integer `iadd isub imul sdiv udiv srem urem band bor bxor ishl sshr ushr ineg bnot`; `sadd_overflow`, `ssub_overflow` and `smul_overflow` on `i32`/`i64`, giving the value and an `i8` flag; float `fadd fsub fmul fdiv fneg fabs sqrt trunc nearest floor ceil`; `icmp`, `fcmp`, `select`; `uextend sextend ireduce fcvt_from_sint fcvt_to_sint bitcast`; `load` and `store`, also 8-, 16- and 32-bit accesses with zero or sign extension; `stack_addr`, `stack_load`, `stack_store`; `get_frame_pointer`, `get_stack_pointer`; `atomic_load`, `atomic_store`, `atomic_rmw` (add, sub, and, or, xor, xchg), `atomic_cas`, `fence`; `call` (a module function), `call_indirect` (an address); and the terminators `jump`, `brif`, `br_table`, `try_call`, `try_call_indirect`, `return`, `trap`.
+- **Semantics** follow Cranelift's where both have the instruction, so the differential test can compare them. There is one deliberate difference: `fcvt_to_sint` does not trap, and gives x86's result for NaN and out-of-range values.
+- **Storage:** flat vectors and `u32` handles, with operand lists in one pool. A `Function` can be cleared and reused, so building one allocates little.
+- **Variables** (`declare_var`, `def_var`, `use_var`), as in `cranelift_frontend`, for values simpler to treat as mutable. See "Variables" below.
+- **Builder** (`builder.rs`): `b.ins().iadd(x, y)`, `create_block`, `switch_to_block`, `append_block_param`, named as in `cranelift_frontend`. Porting an emitter written for Cranelift is then mostly a matter of renaming. Blocks are laid out in the order they are first switched to.
+- **Verifier** (`verify.rs`): types, block structure, and that each definition dominates its uses. It runs by default and can be turned off (`Module::set_verify(false)`). It costs about as much again as tier-0 code generation (see the measurements).
+
+### Decision: SSA, not mutable variables (decided 2026-12-08)
+
+The IR is already in SSA form. The front end passes values between blocks as block arguments, and thinjit does no SSA construction. The alternative was mutable virtual registers, with SSA built inside thinjit or no SSA at all. The reasons for SSA:
+
+1. The host's emitter was written against Cranelift's builder, so the closer the IR is, the cheaper the port.
+2. A register allocator needs each value's single definition and its last use. SSA gives both without a dataflow pass.
+3. The host's front end already knows which bytecode register holds what. Where it does use `cranelift_frontend::Variable`, a small `Variable` helper can be added later, if the port shows that one is needed.
+
+### Calls, exceptions and unwinding (2026-12-08)
+
+Calls between functions are plain `call` and `ret`. That was decided 2026-12-08, following the host's calling design. There are no tail calls.
+
+`try_call` and `try_call_indirect` end a block and have two destinations:
+
+- **On return:** the call's result (at most one), followed by the normal edge's arguments, goes to the normal block's parameters.
+- **On unwinding:** execution goes on at the landing pad block, with the pad edge's arguments. Those are values from before the call.
+
+The unwinder is the runtime's; thinjit's part is the contract:
+
+- **Finding the pad:** `Module::landing_pad(return_address)` gives the landing pad of a `try_call` whose call returns to `return_address`, or `None`.
+- **Walking frames:** a compiled frame's `rbp` points at the saved caller `rbp`, with the return address at `rbp + 8`. `get_frame_pointer` gives the raising frame's `rbp` to start the walk.
+- **Resuming:** set `rbp` to the frame being resumed and jump to the pad. The pad resets `rsp` itself from `rbp`. Every other register is clobbered. A function with a `try_call` therefore saves the callee-saved registers (`rbx`, `r12`–`r15`) in its prologue and restores them before it returns, so that its caller gets them back as the System V convention promises even after a landing pad (2026-12-08; found integrating with the host, whose trampoline from Rust into compiled code catches exceptions). Functions without a `try_call` save the ones they use (register allocation, below).
+
+This works because no value live across a `try_call`, or passed to its edges, is in a register: those values are in the frame. Values in callee-saved registers across plain calls belong to frames that unwinding abandons, and the catching frame restores its caller's registers when it returns.
+
+`br_table index, jt` takes the index as unsigned, of its type's width. An index in range jumps through a table of 32-bit offsets placed in the code; any other index goes to the default. Edges with arguments go through a short stub that moves them.
+
+Atomics are sequentially consistent and act on integers at naturally aligned addresses, with no offset. As in Cranelift:
+
+- **`atomic_load`** is a plain `mov`.
+- **`atomic_store`** is `xchg`.
+- **add, sub and xchg** are `lock xadd` or `xchg`.
+- **and, or and xor** are a `lock cmpxchg` loop.
+- **`fence`** is `mfence`.
+
+## Code generation
+
+### Tier 0 (now): a slot for every value (`crates/thinjit/src/x64/mod.rs`)
+
+One pass over the blocks in layout order. At first every SSA value had an 8-byte slot in the frame (shared with other values since step 4 below; integers have registers since "Register allocation" below). Each instruction loads its operands into fixed scratch registers (`rax`, `rcx`, `rdx`, `xmm0`), computes, and stores the result. Branch arguments are copied into the destination's parameter slots as a parallel move, through a scratch area only when an argument is one of those parameters. There was no liveness analysis, no register allocation, and there is only one fix-up pass, which patches jumps.
+
+Properties that matter to the host:
+
+- **Frame pointer always kept** (`push rbp; mov rbp, rsp`), so the host's unwinder can walk compiled frames along `rbp`, as it does with Cranelift's `preserve_frame_pointers`.
+- **No callee-saved registers used, and no value is ever held only in a register across a call.** At any call site, every live value is in the frame. A landing pad therefore needs no register state restored, which makes `try_call` simple to add (see the gaps below).
+- **Calls to module functions go through a cell.** A function can be defined again and callers pick up the new code at the next `finalize`. The host recompiles functions that keep leaving compiled code, so it needs this.
+
+### Tier 0 improvements (2026-12-08)
+
+Cheap changes that keep tier 0 a single pass, measured with `compare` against the commit before each (same machine, same random functions):
+
+1. **Constants as immediates.** An `iconst` whose value fits in 32 bits gets no slot and no code. Each use takes it as an immediate (`add rax, 31`, `imul rax, rax, 31`, `cmp rax, 7`, `shl rax, 3`, `mov qword ptr [slot], 5`) or moves it into a register. A prepass over the function finds these constants, since a use can come before its definition in layout order. Code: 10–15% smaller. Run time: 2–6% faster. Compile time: about 10% slower (the prepass, about 4 ns per instruction).
+2. **The result stays in `rax`.** Most instructions compute their result in `rax` and store it to its slot. The code generator remembers that, and the next instruction takes the value from `rax` (or `mov rcx, rax`) instead of loading the slot again. Every result is still stored, so slots are always current and nothing else changes; what `rax` holds is forgotten at block starts, calls, and as soon as an instruction writes `rax`. Run time: 16–29% faster than after step 1. Code: 6–13% smaller. Compile time: unchanged (less code to emit pays for the bookkeeping).
+3. **Branches take the comparison's flags.** A `brif` or `select` right after the `icmp` or `fcmp` it tests uses the flags the comparison left, since `setcc`, `movzx` and the store keep them: `cmp; setl; movzx; mov [slot]; jge` instead of also reloading the bool and testing it. (`fcmp eq` and `ne` combine two flags, so they are not reused.) The bool is still made, so no use counts are needed; counting uses to drop the bool too cost 20% of compile time and gained nothing measurable. Run time: no measurable change, on the benchmark or on a counted loop (1.32 ns per iteration either way). A predicted branch does not wait for its condition; what limits the loop is its block parameters going through memory every iteration, which only register allocation (tier 1) removes. Compile time: within noise. The random generator now makes comparisons used only by the next `brif` or `select`, so the differential test covers this.
+
+4. **Slots are shared** (2026-12-08, for the host's deep recursion). A prepass notes, for each value, the instruction that last uses it and whether it is defined or used in more than one block. A value of one block only gets a slot that values of other blocks also use, and that values of its own block reuse after its last use. Block parameters and values used across blocks keep slots of their own. The results of an instruction get their slots before its operands' slots are freed, so writing a result can never overwrite an operand still to be read. The host's emitter makes functions with hundreds of short-lived values, and the host's compiled code recurses natively (50,000 deep in its tests): with a slot for every value, fib's frame was 3.3 KB against Cranelift's 1.2 KB, and four of its recursion tests overflowed the stack. Now frames are 0x110–0x2e0 bytes for those programs, about 2.5 times smaller, and they pass on a 64 MB stack, as the host's test harness runs them. They still need more than the 16 MB main thread has; Cranelift's frames there are 0x10–0x40 bytes plus saved registers, which only register allocation matches. Code: 9% smaller (more slot offsets fit in a byte). Run time: 2–4% faster. Compile time: 40% slower (12.2 to 17.4 ms on `small`), the cost of two more walks over every operand. That is a lot for a single-pass tier, and the walks are the first thing to profile; the stack depth made it necessary. `temporaries_share_slots` in `tests/run.rs` recurses 1,000 deep, with 1,000 temporaries a frame, in a 256 KiB stack.
+
+5. **Results read once, at once, are not stored** (2026-12-08). The prepass of step 4 already gives each value's last use. A value used only in its block, by the next instruction that makes code, once, which reads it from `rax` before writing `rax` (or from the flags), is never stored; nor is a value used nowhere. Which instructions read an operand first from `rax` is a short table (`unread`): the first operand of integer arithmetic and comparisons, the address or value of a store, a call's integer arguments, and so on; `fcvt_to_sint`, float arithmetic and float returns read the slot, so they are not in it. Constants without a slot make no code, so they do not count as the next instruction, and they keep the flags: The host's emitter puts one between most values and their use (`iadd_imm`, `icmp_imm`).
+6. **More flags reused.** `sadd/ssub/smul_overflow` leave their flag in the flags for the next `brif` or `select` (`jo`, `cmovo`), and `icmp eq/ne` of a bool just made from the flags with 0 sets no flags of its own. With step 5, the overflow check the host makes after each arithmetic instruction went from `seto; movzx; mov; movzx; cmp; sete; movzx; mov; jne; jmp` to one `jno`.
+7. **A `brif` whose else block comes next** is one `jcc` to the then block, not `jcc` to the else block and `jmp` to the then block.
+
+Measured with `compare` against the commit before, with the same random functions: code 16–21% smaller (9.9, 12.8 and 13.2 bytes per instruction), run time 7–13% faster (now 1.15–1.46 times slower than Cranelift `none` and 1.33–1.65 times slower than `speed`), compile time 0–7% slower. Built without 6 or without 7, the random functions run within noise of all three: the gain there is step 5's. They rarely branch on overflow or fall through to the else block, which the host's code does at every check. The generator now makes those cases, along with operands made just before a `select`, a call and a `try_call`'s normal edge, so the differential test checks the table of step 5: each entry, made wrong on purpose, failed it.
+
+On the host (same day, built with thinjit before and after steps 5–7, release, median of 3 runs of its 64 benchmarks): thinjit's code got 15% faster (geometric mean), faster on 60 benchmarks and slower on none beyond noise; most on loops and calls (`xorshift` 0.022 to 0.013 s, `nested_loops` 0.039 to 0.024, `fib` 0.157 to 0.106, `ackermann` 0.247 to 0.178). Against Cranelift it went from 1.55 to 1.32 times slower. Compiling did not get slower: the eval programs compiled at once took 7.72 s before and 7.68 s after (Cranelift 27.2 s).
+
+**Callee-saved registers only where Rust calls (measured, not done).** Every function with a `try_call` saves and restores `rbx` and `r12`–`r15` (`CALLEE_SAVED`). In the host, only the trampoline is called from Rust, so only it needs to: compiled code never uses those registers, so a clobbering resume matters only on the way back to Rust, which goes through the trampoline. Measured on the host with saves in the trampoline alone: 0.3% faster (geometric mean), within noise; the recursion benchmarks, where calls are densest, did not move. Five stores and five loads per call are cheap next to the rest of a call. If it is wanted later, the way to do it is a calling convention on `Signature`: System V (the default; functions with a landing pad save the registers) and an internal one for code only thinjit code calls, which keeps no register across a call. That is also what tier 1 wants, and Cranelift's `tail` convention, which the host uses with it, is the same idea.
+
+After the first three, on the benchmark's functions: code 16–26% smaller than before them, run time 20–31% faster, compile time 9–16% slower per instruction (the constants prepass is most of it). The generated code is now 1.3–1.7 times slower than Cranelift `none` and 1.5–1.9 times slower than `speed`.
+
+### Register allocation (2026-12-08)
+
+**Done: registers within blocks.** Linear scan over each block, in the same pass that gives slots (`place_values`), so it costs one walk over the operands, which the stores step 5 skips already paid for. A value's interval runs from its definition to its last use (`last`, from the prepass). An integer used in one block only takes a free register at its definition and gives it back after its last use; when none is free, it gets a slot, and nothing is ever evicted. A value whose interval contains a call (`call`, `call_indirect`) takes a register the callee keeps (`rbx`, `r12`–`r15`), which the function saves in its prologue and restores before returning; others take `r10` or `r11` first. Instructions still load operands into `rax`, `rcx` and `rdx`, compute there, and move the result to its register, so those three stay scratch. The argument registers stay out too, so that setting up a call never overwrites a value it still has to read. So 7 of the 14 usable registers hold values. Floats, block parameters, values used in more than one block, and the arguments of a `try_call`'s edges (read after the call or at the landing pad, where registers are clobbered) keep slots.
+
+Measured:
+- `compare`, against the commit before, same functions, quiet machine (best of 3 runs): code 12–13% smaller; run time 8% faster on small functions, 15% on medium, 20% on large (large ones now run level with Cranelift `none` and 4% behind `speed`); compile time 9–12% slower.
+- The host, all 64 benchmarks (thinjit before and after, median of 3): code 8% faster (geometric mean), faster on 40, slower on none beyond noise (the three that looked slower were level in 15 runs each); thinjit's code went from 1.35 to 1.25 times slower than Cranelift's. Compiling the eval programs at once took 6.45 s before and 6.50 s after (Cranelift 26.2 s).
+- How often a value misses a register: in the host's code, never (184,907 block-local integers, all in registers; the host makes one small block per bytecode instruction). On the random functions, 17% of block-local integers got a slot for lack of a register. What the host keeps in memory is the 17% of its integers that cross blocks.
+
+**Done: registers across blocks.** Linear scan (Poletto and Sarkar) over the whole function, still one walk over the operands plus one over the values:
+
+- *Intervals.* The prepass numbers positions in layout order: each block's start has a position of its own, then one per instruction. A value's interval runs from the first to the last position that defines, reads or (for a block parameter) writes it: a parameter is written by each branch to its block, and lives from the block's start. That is liveness without dataflow: it is exact for a value used in one block, and for others it is right except around loops.
+- *Loops.* A branch to a block laid out at or before it closes a loop, the range from the target's start to the branch. Overlapping ranges are merged (sorted once; there are few). A value met in several blocks has its interval widened to every loop range it overlaps: it may be live all around the loop, and in layout order a value can even be live before its definition (in a block laid out earlier, reached from it). A value used in one block only is not widened: it lives from its definition to its last use, wherever its block is. Widening those too, which was the first version, held a register for a whole loop for every temporary in it; on large random functions that made the code bigger than with registers within blocks only.
+- *Order.* Values are taken in the order the prepass first met them, which is the order of their starts before widening, so no sort is needed. That is sound: two values that overlap the same loop both get its end, so they never share a register; the widened start only matters for which calls an interval contains. (Wrong, found 2026-12-09: a value met only in blocks laid out before its loop's start can still clash with one local to such a block. Values whose intervals start early are now taken by their starts; see "Closing the run-time gap".)
+- *Choice.* Calls are found with a cursor that moves forward as values do. A value whose interval contains a call takes a callee-saved register (`rbx`, `r12`–`r15`), others `r10` and `r11` first. When none is free, the interval that ends last gives up its register, if it ends after the new one, and goes to a slot for its whole life; there is no splitting. A value live across a `try_call` gets a slot, as do floats and the arguments of a `try_call`'s edges. Slots are given in a second scan over the values without a register, each reused once its interval ends.
+- *Code.* Block arguments move straight into their parameter's register or slot (the existing parallel move, through the scratch area when an argument is itself a parameter). A function's parameters move from the argument registers to their places in the prologue.
+
+Tests: bounded loops in the random generator (a back edge to an earlier block, taken at most twice per call, counted in a variable), and the last block leaves a quarter of the entry block's values out of its result, so that some values made before a loop are last used inside it. Both were needed: planted bugs in the widening went unnoticed by 20,000 differential cases until the second change. A unit test covers a value live across a call in a block laid out before its definition, which needed the block-start positions (without them the call was the first position of the widened interval, not inside it). Seven planted bugs (no end widening, no start widening, no block-start positions, evicted values kept in registers, calls or `try_call`s ignored, parameters not written at branches) are all caught.
+
+Measured (2026-12-08, quiet machine, best of 3 alternating runs, the random functions now with loops, so not comparable with earlier rows):
+
+| | small | medium | large |
+|---|---|---|---|
+| compile, registers within blocks | 19.5 ms | 16.7 ms | 12.7 ms |
+| compile, across blocks | 21.3 ms (+9%) | 18.3 ms (+9%) | 14.0 ms (+10%) |
+| code, bytes per instruction | 8.7 → 8.4 | 10.8 → 9.8 | 11.3 → 10.9 |
+| run time | 5.27 → 5.18 ms (−2%) | 1.79 → 1.60 ms (−11%) | 0.412 → 0.378 ms (−8%) |
+| run time against Cranelift `none` / `speed` | 1.07× / 1.24× | 1.11× / 1.26× | 0.85× / 0.90× |
+
+Compiling is still 15–18 times faster than Cranelift on small functions, 12–14 on medium, 8–10 on large. The first version cost +22–31% compile time: a sort of all intervals, a scan of all registers for ended intervals at every value, and widening temporaries. Taking values in the prepass's order, scanning only when the interval that ends first has ended, cursors for calls and loops, and walking branch targets once per block (only a block's last instruction branches) brought it to +9–10%.
+
+On the host it gains about nothing. Its 64 benchmarks (median of 3) are 1.2% faster (geometric mean), 1.26 times slower than Cranelift (was 1.28); the ones that moved by more than 5% moved either way when rerun 16 times. Compiling the eval programs at once took 6.67 s before and 6.90 s after, on average over three noisy runs (Cranelift 26.8 s). The reason: the host's loops call runtime helpers, so nearly every value live around a loop lives across a call and needs one of the five callee-saved registers. In xorshift 14 of its 34 cross-block integers get a register; of the 20 that do not, 16 found no callee-saved register free and 4 were evicted; in mandelbrot 22 of 212, in sieve, word_count and threads_cpu similar (threads_cpu also has 296 values live across a `try_call`). Random functions call less, so they gain.
+
+**Done: computing in place** (2026-12-08). An instruction whose result has a register computes there: `mov r13, r12; add r13, rbx` instead of `mov rax, r12; add rax, rbx; mov r13, rax`, and `lea r13, [r12 + 8]` for adding a constant to a value in a register. Operands that are in registers are read from there: the base of a load or store, a stored value, the left side of a compare, the condition of a `brif` or `select`. When the result goes to `rax` instead (it has no register, or the next instruction takes it from `rax` without a store, step 5), nothing changes. `rax` then still holds what it held before, so the next instruction can take that from there. This is safe because a result's register is never an operand's: an interval ends at its last use, and a register is reused only by an interval that starts after that. Two cases had to keep `rax` free: a store whose address is in `rax` and whose value is about to be loaded there, and a `select` whose condition is in `rax` and whose result goes there. Planting four bugs (those two, `rax` taken as still valid after computing in it, and the `rax` hand-off ignored) made the tests fail each time. Division and shifts by a variable amount still go through `rax`, `rcx` and `rdx`, so those three stay scratch.
+
+Measured, against the commit before (best of 3 alternating runs):
+
+| | small | medium | large |
+|---|---|---|---|
+| compile | 21.4 → 21.6 ms (+1%) | 18.3 → 18.6 ms (+2%) | 14.3 → 14.5 ms (+1%) |
+| code, bytes per instruction | 8.4 → 7.9 | 9.8 → 9.4 | 10.9 → 10.6 |
+| run time | 5.11 → 4.88 ms (−5%) | 1.60 → 1.60 ms | 0.379 → 0.374 ms (−1%) |
+
+On the host, counting cycles and instructions with `perf stat` over its 64 benchmarks (geometric mean): 8% fewer instructions, 2% fewer cycles. matrix, mandelbrot and abstract_shapes take 9–15% fewer cycles. gcd takes 4% more cycles while running 13% fewer instructions (its loop is two `idiv`s). Wall time over the median of 3 runs is level (0.998), within noise. The eval programs compiled at once took 6.5 s against 7.4 s before, over two noisy runs, with all 340 passing. The host's 315 tests pass.
+
+**Tried, not kept: values across calls in `r10`/`r11`** (2026-12-08, branch `save-around-calls`). A value live across a call could take `r10` or `r11` when no callee-saved register was free. It was stored to a slot before each call it crosses and loaded back after, so it also needed a slot. At first any such value could do that. boxed_ints then ran 12–22% slower: values used once around a loop paid a store and a load at each call to save one load at their use. With the rule changed so only values read at least twice per call they cross qualify, it gained nothing over computing in place alone. On the host the cycles were the same with and without it (0.975 of the base either way), and the random functions' code came out the same size. It cost 1–2% more compile time. The host's hot values cross helper calls about as often as they are read, which is the case where a slot is just as good.
+
+What is left is in "Closing the run-time gap" below.
+
+### Closing the run-time gap (2026-12-08, done 2026-12-09)
+
+On the host's 64 benchmarks Cranelift's code is about 1.22–1.25 times as fast as thinjit's (geometric mean). The gap is concentrated: in CPU cycles (`perf stat`, the host built against thinjit at f77438d) ackermann takes 2.9 times Cranelift's, collatz 2.6, fib 2.1, tak 1.6, gcd 1.25, xorshift 1.8. thinjit also runs about twice as many instructions on each of them. Reading the two backends' listings of the same functions shows four causes.
+
+**A. Division by a constant is an `idiv`.** collatz's loop does `n % 2` and `n // 2`. The host computes floor division and modulo from `sdiv` and `srem` together, so thinjit runs four 64-bit `idiv`s per iteration. Cranelift turns all of them into shifts (`sar`, `shr`). This is most of collatz's gap. Where the divisor is a variable (gcd), both backends do two `idiv`s for the pair, though one gives both quotient and remainder.
+
+**B. Calls cost about 20 more instructions at each end.** fib's prologue is about 30 instructions against Cranelift's 12:
+- it saves all five callee-saved registers (Cranelift saves two);
+- it zeroes seven variable slots;
+- it copies the host's register-file and module-slot pointers from the context into variable slots;
+- it enters through a bounds-checked jump table with one entry, where Cranelift does `test; jne`.
+
+At each call site, thinjit reloads the context pointer from its slot (`mov rcx, [rbp-8]`) about eight times, and after the call stores the reloaded pointers back into variable slots. Cranelift keeps the context in `r13` and the two pointers in `rcx` and `rdx`. The frame is 0x1d0 bytes against 0x10. In ackermann, fib and tak, calls are most of the work.
+
+**C. Values that should be in registers are in memory.** This has two parts:
+- *Variables are always stack slots* (`declare_var`, see "Variables"). The host keeps its register-file pointer in one and reads it at almost every bytecode instruction: `mov rax, [rbp-0x50]; mov rcx, rax` before each access, where Cranelift uses `[r8+off]` directly.
+- *Liveness is approximate.* The host's exit block, which calls the VM's `leave` helper and jumps back to the dispatcher, is laid out before the function body. Every failed check branches to it, and the allocator takes each such branch as closing a loop. The merged loop covers the whole function and contains the `leave` call. So every value used in more than one block looks live across a call, competes for the five callee-saved registers, and mostly loses. gcd's `a` and `b` and the context pointer end up in slots, though its loop makes no calls.
+
+**D. Single-instruction selection.** Patterns Cranelift folds and thinjit emits in full:
+- a tag check `and rax, 1; cmp rax, 0; je` that could be `test rax, 1; je`;
+- two comparisons combined through `setcc; movzx; setcc; movzx; and; test`, where Cranelift does `setcc; setcc; test`;
+- a tagged bool made with `cmov` from two constants and then compared against both constants again, where Cranelift branches on the original condition;
+- a constant stored through `rax` (`mov rax, 0; mov [rcx+0x18], rax`) instead of as an immediate.
+
+#### What was done (2026-12-09)
+
+Every step of the plan was built, each behind a switch so it could be timed alone and left out, then kept or dropped on the numbers. Run time is CPU cycles over the host's 64 benchmarks (`perf stat`, geometric mean). "Alone" is the step on top of none of the others, "left out" is everything but it, both against everything at once; ±1% is noise. Compile time is `compare`, the step alone, small / medium / large functions.
+
+| Step | Run time alone | Run time left out | Compile time | Kept |
+|---|---|---|---|---|
+| Folding `iadd`, `icmp` and the like of two constants | 1.000 | 1.023 | +1% | yes: the host's divisors are untagged constants, so division by constants needs it |
+| Division by constants (shifts, or a multiply by a magic number) | 1.000 (needs folding) | 1.016 | +0–1% | yes; collatz 0.51 with folding |
+| An `sdiv` and `srem` of the same operands share one division | 0.978 | 1.014 | 0 | yes; collatz 0.73 alone, gcd 0.85 |
+| A `br_table` with 0 or 1 entries as a compare | 1.001 | 0.994, 1.006 (two runs) | 0 | yes, within noise; ackermann, fib and tak lose 3–7% without it |
+| No zeroing of a variable the entry block sets first | 0.992 | 0.999, 0.998 | +0.5% | no: nothing when the others are in |
+| `x & c` then compare with 0 as `test` | 0.995 | 1.009 | 0 | yes |
+| Constants stored as immediates; a store's address stays in `rax` | 0.996 | 1.013 | 0 | yes |
+| A bool read only by its low byte skips the `movzx` | 0.992 | 1.015 | +1–3% | yes |
+| A `select` of two constants compared with one of them is the condition | 1.002 | 1.007, 1.000 | 0 | no |
+| Cold blocks laid out last (`set_cold_block`, the host's exit and slow paths marked) | 1.004 | 0.995 | +0–2% | no: see below |
+| Exact liveness (walking back from each use to the definition) | 0.937 | 1.070 | +5–12% after tuning, +15–25% on the host | no: dominance-order widening below does as well |
+| Variables in registers | 0.978 | 1.012 | 0 | yes |
+
+The steps that pay together are folding with division by constants (collatz), the division pair, liveness and variables in registers (the recursive benchmarks and the loops), and the small selections (`test`, immediates, `movzx`), which each give about 1%.
+
+**Liveness: exact, then cheap.** Exact liveness found, for each value used in several blocks, the blocks it is live in, by walking back over predecessors from each use to the definition. It gave the biggest single gain (7% left out), from the host's exit block: it calls the VM and jumps back to the dispatcher, so loop widening saw one loop around the whole function, containing a call, and every value in it competed for the five callee-saved registers. The walk itself is cheap on random functions, but the host's functions have many values used across blocks, and it cost 15–25% of the host's compile time even after tuning: walking only values in a loop, uses threaded into per-value lists, the first and last call of each block instead of searching the call list, a budget on the walk, and sorting only the values whose intervals start early.
+
+What replaced it is the cheap version the plan named as a fallback: when every block comes after its dominators in the layout, a value defined inside a loop is not live around that loop, because from the loop's header every path to a use passes the definition. So a value is widened only over the loops that start after it is first met, one per back edge, unmerged. Whether the layout puts dominators first is checked in one pass over the edges: it does if every block entered from a later block (or itself) is also entered from an earlier one, by induction over the layout. When the check fails, values are widened over every loop they overlap, as before. On the host's benchmarks this ran as fast as exact liveness: 0.998 of the cycles of exact liveness used where the check fails, and exact liveness everywhere took 1.001, in the same run. Its compile time is within noise on both `compare` and the host, against 15–25% on the host for exact liveness.
+
+**Cold blocks.** Laying cold blocks out last made no difference to the host's run time, and it broke the dominance order in most of the host's functions (a slow path's continuation, reached only from it, moved before it). With it, cheap widening fell back to loop widening almost everywhere. So it went, and `set_cold_block` with it.
+
+**Variables in registers.** Up to three variables live in `r13`–`r15` for the whole function: zeroed 8-byte slots read and written only whole, at one integer type, never addressed, used at least four times; the most used first. They are kept from the value allocator. A `stack_load` becomes a `mov` from the register, a `stack_store` a `mov` into it. Before a `try_call` they are stored to their slots, and the landing stub loads them back, as unwinding clobbers registers. In the host these are the register-file and module-slot pointers, which almost every bytecode instruction reads.
+
+**A bug found on the way.** Loop widening can move an interval's start before the value is first met (in a block laid out earlier, when the layout does not put dominators first). Values were taken in the order of first meetings, so such a value could take a register or slot freed by a value that was still live in that stretch. It was there since registers went across blocks (see "Order" above, where the argument for soundness was wrong). Values are now taken by where their intervals start: the few that start early are sorted and merged into the rest. The random generator now makes such layouts (a detour block, entered only from the block before it, laid out before that block), the Cranelift translation goes in reverse postorder so that definitions come first, and the differential test catches the bug when it is put back.
+
+**Tests.** Each step has run-time tests (`division_by_constants`, `folded_constants`, `bit_tests`, `variables_in_registers_survive_unwinding`, `a_value_used_in_a_block_laid_out_before_its_definition` and others) and generator cases: constant divisors with div and rem side by side, bit tests, detour blocks. Planted bugs, each caught by `run.rs` or the 20,000-case differential test: wrong magic numbers for negative divisors, the quotient and remainder defined in the wrong order, a 32-bit `test` for an `i64`, a variable's register not zeroed, not saved, not stored before a `try_call` or not reloaded at its pad, a value given a variable's register, no widening, too little widening, no layout check, and values taken by first meeting.
+
+**Result**, against master before this work (f77438d), the host at a4f4322:
+
+| | before | after |
+|---|---|---|
+| The host's 64 benchmarks, cycles | 1 | 0.861 |
+| … against Cranelift | 1.194× | 1.028× (faster on 32 of 64) |
+| ackermann, fib, tak against Cranelift | 3.42×, 2.13×, 1.57× | 2.05×, 1.56×, 1.35× |
+| collatz, gcd, xorshift against Cranelift | 2.60×, 1.29×, 1.34× | 1.30×, 0.91×, 0.95× |
+| The host compiling all its eval programs at once (16.9 M instructions) | 1,561 ms | 1,678 ms (+7.5%) |
+| `compare` compile time, small / medium / large | 21.9 / 18.8 / 14.5 ms | 24.1 / 20.9 / 15.9 ms (+10%, +11%, +10%) |
+| `compare` run time against Cranelift `speed` | 1.22× / 1.28× / 0.94× | 1.19× / 1.24× / 0.92× |
+| `compare` code, bytes per instruction | 8.0 / 9.6 / 10.7 | 7.6 / 9.4 / 10.7 |
+
+Only one benchmark got slower by more than 2% (slicing, 3%, string work that thinjit's code hardly touches). The calls in ackermann, fib and tak are still the largest gap: the prologue saves every callee-saved register the function uses, and the context pointer is reloaded around each call.
+
+### Compiling apart from installing (2026-12-08)
+
+`Compiler::compile(&Function) -> CompiledFunction` needs no module. The result holds no addresses: each call of a module function is `movabs rax, 0; call [rax]`, with a relocation (`Reloc { offset, func }`) at the immediate. `Module::install(id, &compiled)` checks the declaration, the signature and that every callee is declared, copies the code into the pending batch, and patches each call: for a function of the module, the address of its cell, called through (`call [rax]`, `FF 10`); for an external function, its address, called directly (`call rax`, `FF D0`, by changing the ModRM byte). `define_function` is `compile` and `install` in one, reusing the module's buffers, and returns the `CompiledFunction` it made. `Module::relocated(&compiled)` gives the code with the calls patched as `install` writes them, without reading executable memory; the host's listings use it.
+
+For listings, every instruction carries a `SourceLoc` (a `u32` the front end chooses, set with `FunctionBuilder::set_srcloc`; none by default). The code generator records where each instruction's code starts; `CompiledFunction::srclocs()` gives spans `start..end → loc` that cover the whole code, in order, with neighbours of the same location merged and the prologue under no location. `data_ranges()` marks jump tables, which a disassembler must not decode. `cargo run -p thinjit-ref --bin listing [--color|--no-color] [SEED [BLOCKS [INSTS]]]` shows a random function's IR with each instruction's machine code under it, using `iced-x86` as the host does: offsets from the function's start, hex as `0x…`, spaces after commas and around `+`, `-` and `*`, and colours on a terminal (off with `NO_COLOR`). The IR printer also spaces offsets: `load.i64 v4 + 8`. Recording the spans costs one push per instruction; the benchmark shows no difference above noise.
+
+### Threads (2026-12-08)
+
+- `Module` is `Send` and `Sync`. Changing it (`declare_*`, `define_function`, `install`, `finalize`) takes `&mut`; calling its code, `get_function` and `landing_pad` work through `&`, from any number of threads.
+- Compiling is the expensive part and needs no module, so it can run on any thread: build IR on the VM thread, compile on a background thread, install on the VM thread. That is the shape of the host's background compile thread for Cranelift.
+- Redefinition is safe while other threads call. New code goes into fresh memory, made executable before the callee's cell is set with a release store; executable memory is never written again. A call reads the cell once, so it runs either the old code or the new, whole. Old code stays mapped until the module drops.
+- Dropping a module unmaps its code: no thread may be running it then. That is the owner's to ensure.
+- The host currently gives each OS thread its own JIT, so it needs `Send` (made inside the thread is enough today) and, for a background compiler, `Send` compiled code. Sharing one module between threads works but the host does not need it yet.
+
+## Measurements
+
+`cargo run --release -p thinjit-ref --bin compare`: the same random functions compiled by thinjit and by Cranelift. The random functions mix integer and float arithmetic, narrow integers, branches, stack memory and calls. Compile time runs from finished IR to callable code, best of 5.
+
+2026-12-08, tier 0, x86-64 Linux. This is the second run of the day: the random functions now also contain jump tables, `try_call`s and atomics, so they are not the same functions as in the first run.
+
+| Workload | IR instructions | thinjit | Cranelift `none` | Cranelift `speed` |
+|---|---:|---:|---:|---:|
+| 2000 small functions | 135,131 | 6.9 ms (51 ns/inst) | 177 ms (26×) | 234 ms (34×) |
+| 200 medium functions | 130,051 | 7.0 ms (54 ns/inst) | 173 ms (25×) | 193 ms (28×) |
+| 10 large functions | 109,426 | 5.5 ms (51 ns/inst) | 92 ms (17×) | 106 ms (19×) |
+
+The Cranelift figures include translating thinjit IR into Cranelift IR, about 8–11 ms of each. That stands in for a front end building Cranelift IR itself. Verifying first adds about 70–90% to thinjit's time.
+
+- **Code size:** 17–20 bytes per IR instruction, against Cranelift's 3.5–5.8.
+- **Run time:** the generated code ran 1.4–2.4 times slower than Cranelift's. In the first run, on functions without atomics, it was 2.5–5 times slower. Locked instructions cost the same whoever compiles them, so they hide part of the difference; the first run is the fairer measure of the gap.
+
+That gap is what tier 1 is for.
+
+2026-12-08, third run, after splitting `Compiler` from `Module` and recording source spans. The generator now mixes every value into the result, so the functions are bigger again (the instruction counts differ from the table above). The machine was loaded (load average 4–7), so expect ±30% noise:
+
+| Workload | IR instructions | thinjit | Cranelift `none` | Cranelift `speed` |
+|---|---:|---:|---:|---:|
+| 2000 small functions | 260,479 | 11.6 ms (45 ns/inst) | 324 ms (28×) | 390 ms (34×) |
+| 200 medium functions | 161,904 | 14.2 ms (88 ns/inst) | 438 ms (31×) | 326 ms (23×) |
+| 10 large functions | 111,865 | 5.8 ms (52 ns/inst) | 100 ms (17×) | 113 ms (20×) |
+
+The same benchmark built from the commit before the split ran in the same conditions at 11.6, 14.8 and 5.5 ms: no change above noise. Code ran 1.6–2.2 times slower than Cranelift `none` and 1.5–2.0 times slower than `speed`.
+
+The 50 ns per instruction is itself slow for a one-pass emitter, and it hasn't been profiled yet. 10–20 ns should be reachable.
+
+2026-12-09, after closing the run-time gap: compiling 24.1 / 20.9 / 15.9 ms against 21.9 / 18.8 / 14.5 ms before, on the same functions (best of 5, alternating runs); Cranelift `none` 7.3–12.8 times slower, `speed` 7.9–15.3. The run-time results are in "Closing the run-time gap".
+
+2026-12-09, cheap compile-time fixes, from a profile of thinjit alone. The profile is flat: emitting code takes about 42%, `place_values` 31%, the prepass 17%, allocation and copying under 4%. Tried one at a time, each against the one before (best of 7 interleaved runs, noise 0.1%):
+
+| Change | small | medium | large | Kept |
+|---|---|---|---|---|
+| Slots only for the values the register scan leaves out, instead of a second walk over all values | −0.7% | −1.8% | −2.1% | yes |
+| `first`, `last`, `home`, `lo` and `hi` in one record per value (`Span`) | −2.0% | −1.0% | −1.2% | yes |
+| `konst`, `disp` and `reg` in one record per value too | +0.8% | +0.5% | +0.9% | no: emission reads nearby values, so the separate arrays were already in cache |
+| Generating code straight into the module's buffer | | | | not tried: the copy is 0.7%, and the growth seen in the profile comes from the benchmark making a new module for each run |
+| Less setup per function | | | | not tried: buffers are already reused; memory operations are 3.6% of small functions in all, none above 0.6% |
+
+`compare`, best of 5 alternating runs: 24.3 / 21.1 / 15.9 ms before, 23.4 / 20.4 / 15.5 ms after (−3.4%, −3.4%, −2.7%). The code is the same.
+
+**Tried, not kept: the prepass while building** (2026-12-09, branch `prepass-in-builder`). The prepass is 17% of compile time, so the function kept it up to date as each instruction was appended, and code generation only copied it. That works while a function is built in layout order (every instruction appended to the block laid out last, no parameter added to a block once it is laid out or branched to), and the host builds all its functions so. Otherwise code generation walked the function as before; debug builds ran both and compared them. Compiling alone got 14–17% faster, but building got slower by more, so measured over both:
+
+| | before | after |
+|---|---|---|
+| Random functions, build and compile, small / medium / large | 35.7 / 43.7 / 49.4 ms | 37.8 / 45.1 / 50.0 ms (+5.7%, +3.1%, +1.2%) |
+| The host's eval programs: building the IR | 1,537 ms | 2,252 ms (+47%) |
+| … compiling and installing | 1,884 ms | 1,700 ms (−10%) |
+| … together | 3,421 ms | 3,952 ms (+15.5%) |
+
+The same steps cost far more spread through a front end's own work than run in one tight loop over the finished function: the per-value tables and the prepass's code compete with the front end's for the caches. The separate walk over the instructions was never the expensive part; what each operand costs is.
+
+2026-12-09, fast paths in emitting code. A profile counting inlined functions put the encoder (`Asm::op`) at 17% of compile time: it pushed each byte separately and was a call per instruction. Each change against the one before (best of 7 interleaved runs, thinjit alone, noise 0.1%):
+
+| Change | small | medium | large | Kept |
+|---|---|---|---|---|
+| An instruction's bytes put together in a 16-byte array and appended at once | −5.1% | −5.2% | −4.6% | yes |
+| The encoder inlined into its callers, which fold its constant opcode, prefix and width (+15 KB of code) | −4.0% | −2.9% | −2.9% | yes |
+| A source span started only where the location changes, not per instruction | −3.5% | −3.1% | −2.6% | yes; the best case, as the random functions have one location |
+| `unread` checks what reads a result before counting its uses | −0.8% | −1.0% | −0.8% | yes |
+| The instruction built in a `u128` instead of an array | +0.7% | +0.7% | +0.9% | no |
+| Immediates appended with their instruction | +0.3% | +0.6% | +0.4% | no |
+| Writing into 16 bytes of room kept after the code instead of a local array | +2.6% | +2.3% | +1.6% | no |
+
+The code is the same. `compare`, best of 5 alternating runs: 23.5 / 20.3 / 15.5 ms before, 20.3 / 18.0 / 14.7 ms after (−13.9%, −11.7%, −5.0%); Cranelift `none` now takes 7.9–15.9 times as long. The host, over its eval programs (best of 3): compiling and installing 2,124 ms before, 1,900 ms after (−10.5%); building its IR is unchanged (1,711 and 1,723 ms).
+
+2026-12-09, register allocation. `place_values` was the largest phase, 29% of compile time, half of it the register scan. Each change against the one before (best of 7 interleaved runs, thinjit alone); the generated code is the same byte for byte (a hash of all code, with the helper's address blanked):
+
+| Change | small | medium | large |
+|---|---|---|---|
+| Free and held registers as bitmasks: the first free register is a `trailing_zeros`, and only held registers are visited to take one back (ties to the highest, as before) | −4.8% | −4.8% | −4.8% |
+| Constants left out of the order `place_values` walks: the prepass skips a value that is a constant when it first meets it, at its definition | −3.0% | −2.5% | −2.6% |
+
+`compare`, best of 5 alternating runs: 20.3 / 17.8 / 14.7 ms before, 18.6 / 16.6 / 13.6 ms after (−8.5%, −6.6%, −7.4%). The host over its eval programs (best of 3): compiling and installing 1,887 ms before, 1,723 ms after (−8.7%), all 340 passing. Left as they are: the slot pass's heap (about 5% of compile time, the standard structure for it, where a list scanned like the registers could go quadratic on functions with many slots), and the per-value lookups of the register scan, each about 1%.
+
+## Correctness
+
+- `crates/thinjit/tests/run.rs` compiles and runs every instruction against Rust's semantics, including the edge cases: NaN comparisons, narrow integers, overflow flags, parallel moves on branches, recursion, and redefinition. It also covers:
+  - jump tables, including out-of-range and wide indexes;
+  - frame-pointer chains;
+  - `try_call` and `try_call_indirect` through a real unwinder, a few lines of inline assembly unwinding through a frame without a pad, 4,000 times over;
+  - every atomic operation at every width, against Rust's;
+  - an atomic counter shared by four threads.
+- `crates/thinjit-ref/tests/differential.rs` compiles 400 random functions with both compilers and compares their results on ten inputs each (`THINJIT_DIFF_CASES=20000` for more; 20,000 passed on 2026-12-08). The random functions include jump tables, `try_call` on its normal path, atomics on the stack, rounding, and variables set and read in any block. Each function returns a mix of every value its last block can see: integers widened, floats by their bits. Before 2026-12-08 only the last few 64-bit integers counted, and a planted bug in `nearest` went unseen. Planted bugs were each caught within the default 400 functions:
+  - unsigned `<` compiled as `<=`;
+  - a jump table's bounds check off by one;
+  - atomic subtract compiled as add;
+  - `nearest` compiled as `trunc`;
+  - variables' slots not zeroed on entry.
+- `crates/thinjit/src/x64/asm.rs` tests the encoder's bytes against the assembler.
+
+## Coverage of what the host's JIT uses
+
+Taken from the host's Cranelift emitter on 2026-12-08. It calls 53 different instruction-builder methods.
+
+- **All 53 thinjit has**, under the same names, since `trunc` and `nearest` were added (2026-12-08). Ten are builder shorthands that emit a constant and the operation, or `bnot` and `band`, as two instructions: `iadd_imm band_imm bor_imm bxor_imm icmp_imm imul_imm ishl_imm sshr_imm ushr_imm band_not` (added 2026-12-08). Tier 1 is to fold such constants into the instruction.
+
+Beyond single instructions:
+
+| Feature | The host's use | Status |
+|---|---|---|
+| `try_call` / `try_call_indirect`, exception tables | Exceptions | **Done** (2026-12-08). |
+| `br_table` | `Switch`: entering compiled code at an instruction | **Done**. `Switch` with sparse keys becomes a dense table with a default, or a small builder helper. |
+| `get_frame_pointer`, `get_stack_pointer` | Unwinding, stack-depth check | **Done**. |
+| `atomic_load`, `atomic_store` (and rmw, cas, fence) | The heap's "collection wanted" flag | **Done**. |
+| Tail calls, `CallConv::Tail` | Calls between compiled functions (today) | **Not needed**: calls become `call`/`ret` (decided 2026-12-08). |
+| Variables (`declare_var`, `def_var`, `use_var`) | Values the emitter keeps across its blocks (one per bytecode instruction): the register-file and module-slot pointers, reloaded after each call of the VM; unboxed doubles, one variable per bytecode register; and the length and items of a list or tuple, merged after a two-way branch | **Done** as stack slots, same names and meaning (see "Variables"). `seal_block` and `seal_all_blocks` are not needed and do not exist; the port drops those calls. |
+| `set_cold_block` (29 uses) | Moving rarely run code out of the way | **Missing**, harmless: a layout hint, and the host's wrapper ignores it. Placing cold blocks last was tried (2026-12-09) and made no difference; see "Closing the run-time gap". |
+| Machine-code listing | Listings of compiled code | **Done** (2026-12-08). `FunctionBuilder::set_srcloc` as in Cranelift; `CompiledFunction` gives the code, `srclocs()` (byte spans by source location), `relocs()` (call sites), `data_ranges()` (jump tables) and `landing_pads()`. See "Compiling apart from installing". |
+| More than 6 integer / 8 float arguments; several return values | Not yet known | Fails with a clear error if the port needs it. |
+| `Send` modules | Threads | **Done** (2026-12-08). `Module` is `Send + Sync`; `Compiler` and `CompiledFunction` are `Send`, so compiling can run on a background thread. See "Threads". |
+| `f32`, `i128`, SIMD, aarch64 | Not used by the host | Not planned. |
+
+### Rounding (2026-12-08)
+
+All four take an `f64` and give an `f64`. Each keeps infinities, NaNs and the sign of zero, and leaves values of 2^52 or more in magnitude alone, since those have no fractional part.
+
+| Instruction | Rounds | Examples |
+|---|---|---|
+| `trunc` | toward zero | 2.7 → 2, -2.7 → -2, -0.5 → -0 |
+| `nearest` | to the nearest integer, halves to the even one (IEEE 754's default, and banker's rounding) | 2.5 → 2, 3.5 → 4, -2.5 → -2, 0.5 → 0 |
+| `floor` | down | -2.5 → -3 |
+| `ceil` | up | 2.1 → 3, -0.5 → -0 |
+
+Python's `round(x)` rounds halves to even, so it is `nearest`; `int(x)` truncates, so it is `trunc` followed by a conversion; `math.floor` and `math.ceil` are the other two.
+
+Each is one SSE4.1 instruction, `roundsd`, with the rounding mode as an immediate. SSE4.1 has been in every x86-64 processor since about 2008 and 2011 (Intel and AMD). On a processor without it, compiling a rounding instruction fails with `Error::Unsupported`. A fallback without SSE4.1 is a few instructions, if one is ever needed: add and subtract 2^52, with the sign copied back.
+
+### Variables (decided 2026-12-08: option 1 implemented)
+
+Cranelift's `cranelift_frontend` lets the front end declare a variable, assign it anywhere (`def_var`) and read it anywhere (`use_var`). The builder then works out which definition reaches each use, inserting block parameters where control flow merges. That is SSA construction (Braun et al., 2013), and it needs blocks to be "sealed" once all their predecessors are known.
+
+The host's emitter declares variables in 5 places:
+
+- **`regs` and `globals`:** where the VM's register file and the module slots are. They are loaded from the `Ctx` at entry and again after every call into the VM, since the register file may move. They are read by almost every instruction.
+- **`raws`:** one `f64` variable per bytecode register (`func.nregs` of them). Each holds the register's float unboxed while the next instructions can use it raw, so that chains of float arithmetic skip boxing.
+- **`len` and `items`:** two variables local to indexing a list or a tuple. Each branch sets them and the join point reads them. That is an ordinary two-way merge, which `index` block parameters express directly.
+
+There are three ways to support this:
+
+1. **Variables as stack slots** (chosen, implemented 2026-12-08; since 2026-12-09 the three most used live in registers, see "Closing the run-time gap"). `declare_var` makes an 8-byte frame slot, `def_var` stores to it and `use_var` loads from it, behind the same names as Cranelift. That is about 40 lines and costs no compile time. In tier 0 it gives the same code that SSA construction would: tier 0 keeps every value in a frame slot anyway, and block parameters are copies between slots. The slots are zeroed in the prologue, as Cranelift gives zero for a variable read before it is defined.
+2. **Real SSA construction behind the same API**, needed only once tier 1 wants these values in machine registers across blocks. The port does not change, since the names and meaning are the same. Its costs are compile time (a lookup through predecessors at each use, a few hundred lines) and the sealing protocol, which the host's emitter already follows (`seal_all_blocks`).
+3. **Changing the port.** `len` and `items` become block parameters, which is easy. `regs` and `globals` could be reloaded from the `Ctx` at each use: one load, the same cost as reading a variable's slot in tier 0. The raw doubles have no simple replacement, since that optimisation depends on carrying values across blocks.
+
+## Plugging into the host
+
+The plan (2026-12-08): a thinjit backend next to the host's Cranelift one, taking the place of its hand-written baseline tier.
+
+1. The host's JIT crate depends on `thinjit`.
+2. Port the Cranelift emitter to thinjit's builder. Everything the emitter needs from the table above comes first.
+3. Run the host's whole test suite with the new backend forced on. Then compare compile time, and run time against Cranelift and the baseline tier it replaces.
+
+**Decided 2026-12-08:** thinjit replaces the baseline tier as soon as it runs the host's test suite. The host then has two backends, thinjit and Cranelift.
+
+**Done 2026-12-08: steps 1–3.** The emitter is compiled twice: against Cranelift's builder, and against thinjit's, which a thin wrapper gives Cranelift's names. Two spots reached into Cranelift's data structures (the exception table of `try_call_indirect`, reading an `iconst` back) and now go through a small trait. Every one of the host's 653 test programs passes on thinjit, compiled at once and once hot. Its tests found one problem: frames were too big for its 50,000-deep recursion tests, so slots are now shared (tier 0, step 4); those tests still need more than a 16 MB stack.
+
+Measured the same day (release, median of 3, all 64 of the host's benchmarks, each giving the interpreter's output everywhere):
+
+| | Geometric-mean speed-up over the interpreter | Total |
+|---|---:|---:|
+| Interpreter | 1.00× | 11.3 s |
+| Baseline tier | 1.17× | 10.9 s |
+| thinjit | 1.49× | 7.9 s |
+| Cranelift | 2.38× | 5.2 s |
+
+thinjit beat the baseline on 51 of 64 benchmarks. It was 1.60× slower than Cranelift (geometric mean), up to 5.3× on recursion through calls (`ackermann`, `fib`, `tak`) and level on string and container work. On the host's 340 eval cases with every function compiled at once, where compile time dominates: Cranelift 25.7 s, thinjit 6.4 s, the baseline 2.4 s, the interpreter 2.3 s. Since then thinjit has become the host's default backend, and register allocation brought it to 1.25× slower than Cranelift.

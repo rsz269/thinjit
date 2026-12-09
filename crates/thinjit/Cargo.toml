@@ -1,0 +1,10 @@
+[package]
+name = "thinjit"
+description = "A small JIT compiler built for compilation speed, from an explicit low-level SSA IR"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Executable memory: `mmap`, `mprotect`, `munmap`.
+libc = "0.2"

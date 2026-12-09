@@ -1,0 +1,147 @@
+//! Compiling apart from installing, so that compiling can happen on any thread.
+//!
+//! A `Compiler` turns a `Function` into a `CompiledFunction`: machine code that
+//! does not yet know where it will run or where the functions it calls are.
+//! Calls are left as relocations (`Reloc`), which `Module::install` patches.
+//! Neither holds an address, so both can move between threads. A front end can
+//! build IR on the thread that runs the program, compile on a background thread,
+//! and install the result back on the first, as JITs built on Cranelift do.
+//! `Module::define_function` does both steps at once.
+//!
+//! A compiled function also says, for listings, which bytes come from which
+//! source location (`srclocs`), which bytes are data rather than instructions
+//! (`data_ranges`: jump tables), and where it calls other functions (`relocs`).
+
+use crate::Error;
+use crate::ir::{FuncId, Function, Signature, SourceLoc};
+use crate::x64::Codegen;
+
+/// A call of a module's function: the offset of the 8-byte address in the code
+/// that installing fills in, and the function.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Reloc {
+    pub offset: u32,
+    pub func: FuncId,
+}
+
+/// The bytes `start..end` of a function's code come from instructions with
+/// source location `loc`. The prologue and anything else not from an
+/// instruction has the default location.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SrcSpan {
+    pub start: u32,
+    pub end: u32,
+    pub loc: SourceLoc,
+}
+
+/// A function's machine code, not yet installed in a module.
+#[derive(Clone, Debug, Default)]
+pub struct CompiledFunction {
+    pub(crate) name: String,
+    pub(crate) signature: Signature,
+    pub(crate) code: Vec<u8>,
+    pub(crate) relocs: Vec<Reloc>,
+    pub(crate) srclocs: Vec<SrcSpan>,
+    pub(crate) data: Vec<(u32, u32)>,
+    pub(crate) landing_pads: Vec<(u32, u32)>,
+}
+
+impl CompiledFunction {
+    pub(crate) fn clear(&mut self) {
+        self.name.clear();
+        self.code.clear();
+        self.relocs.clear();
+        self.srclocs.clear();
+        self.data.clear();
+        self.landing_pads.clear();
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    /// The machine code. Calls of module functions hold zero as the callee's
+    /// address until installed (`relocs`).
+    pub fn code(&self) -> &[u8] {
+        &self.code
+    }
+
+    pub fn size(&self) -> usize {
+        self.code.len()
+    }
+
+    /// Where the code calls module functions.
+    pub fn relocs(&self) -> &[Reloc] {
+        &self.relocs
+    }
+
+    /// Which bytes come from which source location, in order, covering the
+    /// whole code.
+    pub fn srclocs(&self) -> &[SrcSpan] {
+        &self.srclocs
+    }
+
+    /// Byte ranges that are data, not instructions (jump tables), for a
+    /// disassembler to skip.
+    pub fn data_ranges(&self) -> &[(u32, u32)] {
+        &self.data
+    }
+
+    /// For each `try_call`: the offset its call returns to, and the offset of
+    /// its landing pad.
+    pub fn landing_pads(&self) -> &[(u32, u32)] {
+        &self.landing_pads
+    }
+}
+
+/// A compiler: IR in, `CompiledFunction`s out. Reusing one keeps its buffers.
+pub struct Compiler {
+    codegen: Codegen,
+    verify: bool,
+}
+
+impl Default for Compiler {
+    fn default() -> Compiler {
+        Compiler::new()
+    }
+}
+
+impl Compiler {
+    pub fn new() -> Compiler {
+        let mut codegen = Codegen::default();
+        codegen.sse41 = std::arch::is_x86_feature_detected!("sse4.1");
+        Compiler {
+            codegen,
+            verify: true,
+        }
+    }
+
+    /// Whether functions are verified before they are compiled (on by default).
+    /// Turning it off saves time when a front end is known to make correct IR;
+    /// incorrect IR then gives incorrect code.
+    pub fn set_verify(&mut self, on: bool) {
+        self.verify = on;
+    }
+
+    /// Compiles `func` into `out`, reusing `out`'s buffers.
+    pub fn compile_into(
+        &mut self,
+        func: &Function,
+        out: &mut CompiledFunction,
+    ) -> Result<(), Error> {
+        if self.verify {
+            crate::verify::verify(func).map_err(Error::Verify)?;
+        }
+        self.codegen.compile(func, out)
+    }
+
+    pub fn compile(&mut self, func: &Function) -> Result<CompiledFunction, Error> {
+        let mut out = CompiledFunction::default();
+        self.compile_into(func, &mut out)?;
+        Ok(out)
+    }
+}
