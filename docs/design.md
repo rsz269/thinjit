@@ -311,6 +311,13 @@ The code is the same. `compare`, best of 5 alternating runs: 23.5 / 20.3 / 15.5 
 
 Tried at the same time, not kept: the value table split into an array of types and one of definitions (compile −1.3% to +0.6%, building about 1% slower). Measured and not built: register allocation of block-local values while emitting code, which could save at most 8.4% of compile time (skipping those values in `place_values` altogether), less what the emitter would then spend on them, and with no way to evict a value whose code is already emitted; and one backward pass for liveness, allocation and emission. A walk over all instructions that only reads them costs about 9% of compile time, and emission has to read every instruction anyway, so merging passes could save about that much. Against it: a backward pass meets a value's last use before its definition, and widening intervals over loops needs the definition, so it would need liveness at block boundaries, which cost 15–25% of the host's compile time when it was tried.
 
+2026-12-09, what the host spends around thinjit. A profile of the host over its eval programs (all its samples, startup included): compiling 25.6%, building IR in thinjit's builder 15.4%, of which about 10 points are allocation, and 4.3% in the host reading each function's frame size back from its machine code with a disassembler (most of it the disassembler building its tables, once per function). Two additions for it, which change nothing in the code generated:
+
+- `CompiledFunction::frame_size`: the bytes of stack a call of the function takes, from the return address to the end of its prologue's reservation. It stays the same while the function runs, as nothing is pushed for calls.
+- `Function::clear` keeps the emptied blocks, and `create_block` reuses their parameter and instruction lists. Before, a cleared function kept its own lists but allocated a new pair for every block, and the host makes one block per bytecode instruction or more.
+
+Measured with the host changed to use both (it builds each function into the last one, cleared, instead of a new one), best of 5 over its eval programs, all 340 passing, same IR: building 1,585 ms before, 1,376 ms after (−13%); compiling and installing 1,511 ms before, 1,375 ms with the frame size alone (−9%); in total 3,096 ms before, 2,797 ms with both (−9.6%). These runs are noisy, about ±6% for one binary from run to run.
+
 ## Correctness
 
 - `crates/thinjit/tests/run.rs` compiles and runs every instruction against Rust's semantics, including the edge cases: NaN comparisons, narrow integers, overflow flags, parallel moves on branches, recursion, and redefinition. It also covers:

@@ -357,6 +357,8 @@ impl Codegen {
             out.landing_pads.push((ret, self.asm.offset(stub)));
         }
         out.code.extend_from_slice(&self.asm.buf);
+        // The return address, the saved `rbp`, and the frame.
+        out.frame_size = 16 + self.frame as u32;
         // Spans of code by source location, neighbours with the same one merged.
         let end = self.asm.buf.len() as u32;
         for (n, &(start, loc)) in self.starts.iter().enumerate() {

@@ -679,6 +679,9 @@ pub struct Function {
     pub(crate) srclocs: Vec<SourceLoc>,
     pub(crate) values: Vec<ValueData>,
     pub(crate) blocks: Vec<BlockData>,
+    /// Blocks of an earlier function, emptied by `clear`, whose lists
+    /// `create_block` reuses rather than allocating new ones.
+    spare_blocks: Vec<BlockData>,
     /// Blocks in the order their code is laid out: the order they were first
     /// switched to while building.
     pub(crate) layout: Vec<Block>,
@@ -724,7 +727,12 @@ impl Function {
         self.results.clear();
         self.srclocs.clear();
         self.values.clear();
-        self.blocks.clear();
+        for mut b in self.blocks.drain(..) {
+            b.params.clear();
+            b.insts.clear();
+            b.in_layout = false;
+            self.spare_blocks.push(b);
+        }
         self.layout.clear();
         self.pool.clear();
         self.stack_slots.clear();
@@ -766,7 +774,8 @@ impl Function {
     }
 
     pub fn create_block(&mut self) -> Block {
-        self.blocks.push(BlockData::default());
+        let b = self.spare_blocks.pop().unwrap_or_default();
+        self.blocks.push(b);
         Block::new(self.blocks.len() - 1)
     }
 

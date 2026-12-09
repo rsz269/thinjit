@@ -44,6 +44,7 @@ pub struct CompiledFunction {
     pub(crate) srclocs: Vec<SrcSpan>,
     pub(crate) data: Vec<(u32, u32)>,
     pub(crate) landing_pads: Vec<(u32, u32)>,
+    pub(crate) frame_size: u32,
 }
 
 impl CompiledFunction {
@@ -54,6 +55,7 @@ impl CompiledFunction {
         self.srclocs.clear();
         self.data.clear();
         self.landing_pads.clear();
+        self.frame_size = 0;
     }
 
     pub fn name(&self) -> &str {
@@ -62,6 +64,13 @@ impl CompiledFunction {
 
     pub fn signature(&self) -> &Signature {
         &self.signature
+    }
+
+    /// The bytes of native stack a call of the function takes, from the
+    /// return address to the end of what its prologue reserves. It stays the
+    /// same until it returns: nothing is pushed for calls it makes.
+    pub fn frame_size(&self) -> u32 {
+        self.frame_size
     }
 
     /// The machine code. Calls of module functions hold zero as the callee's

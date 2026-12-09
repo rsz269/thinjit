@@ -1570,6 +1570,74 @@ mod listing {
     }
 
     #[test]
+    fn a_cleared_function_builds_like_a_new_one() {
+        // `clear` keeps the emptied blocks for reuse: none of their
+        // parameters or instructions may come back.
+        fn body(func: &mut Function, blocks: usize) {
+            let mut b = FunctionBuilder::new(func);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            let mut x = b.block_params(entry)[0];
+            for _ in 0..blocks {
+                let next = b.create_block();
+                let p = b.append_block_param(next, I64);
+                b.ins().jump(next, &[x]);
+                b.switch_to_block(next);
+                x = b.ins().iadd_imm(p, 1);
+            }
+            b.ins().return_(&[x]);
+        }
+        let sig = Signature::new(&[I64], &[I64]);
+        let mut reused = Function::new("f", sig.clone());
+        body(&mut reused, 5);
+        reused.clear("f", sig.clone());
+        body(&mut reused, 2);
+        let mut fresh = Function::new("f", sig);
+        body(&mut fresh, 2);
+        assert_eq!(reused.to_string(), fresh.to_string());
+        let a = Compiler::new().compile(&reused).unwrap();
+        let b = Compiler::new().compile(&fresh).unwrap();
+        assert_eq!(a.code(), b.code());
+    }
+
+    #[test]
+    fn frame_size_matches_the_prologue() {
+        // The prologue is `push rbp; mov rbp, rsp`, then `sub rsp, N` when
+        // the frame is not empty; the frame size counts the return address
+        // too. Slots of 0, 40 and 400 bytes: no `sub`, an 8-bit and a 32-bit
+        // immediate.
+        for slot in [0, 40, 400] {
+            let sig = Signature::new(&[I64], &[I64]);
+            let mut func = Function::new("f", sig);
+            let mut b = FunctionBuilder::new(&mut func);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            let x = b.block_params(entry)[0];
+            let r = if slot > 0 {
+                let ss = b.create_stack_slot(slot);
+                b.ins().stack_store(x, ss, 0);
+                b.ins().stack_load(I64, ss, 0)
+            } else {
+                x
+            };
+            b.ins().return_(&[r]);
+            let code = Compiler::new().compile(&func).unwrap();
+            let c = code.code();
+            assert_eq!(&c[..4], [0x55, 0x48, 0x89, 0xe5]);
+            let sub = match c[4..7] {
+                [0x48, 0x83, 0xec] => c[7] as u32,
+                [0x48, 0x81, 0xec] => u32::from_le_bytes(c[7..11].try_into().unwrap()),
+                _ => 0,
+            };
+            assert_eq!((slot, code.frame_size()), (slot, 16 + sub));
+            assert_eq!((slot, code.frame_size() % 16), (slot, 0));
+            assert_eq!((slot, sub >= slot), (slot, true));
+        }
+    }
+
+    #[test]
     fn spans_relocations_and_data() {
         let mut m = Module::new();
         let sig = Signature::new(&[I64], &[I64]);
