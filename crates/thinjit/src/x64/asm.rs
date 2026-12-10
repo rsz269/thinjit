@@ -533,6 +533,21 @@ impl Asm {
         self.op(0xf2, false, false, &[0x0f, 0x11], src.0, Rm::M(dst));
     }
 
+    /// `movaps xmm, xmm`: a whole register, for a double that lives in one.
+    pub fn movaps(&mut self, dst: Xmm, src: Xmm) {
+        self.op(0, false, false, &[0x0f, 0x28], dst.0, src.into());
+    }
+
+    /// `movq xmm, r64`.
+    pub fn movq_to_xmm(&mut self, dst: Xmm, src: Gpr) {
+        self.op(0x66, true, false, &[0x0f, 0x6e], dst.0, src.into());
+    }
+
+    /// `movq r64, xmm`.
+    pub fn movq_from_xmm(&mut self, dst: Gpr, src: Xmm) {
+        self.op(0x66, true, false, &[0x0f, 0x7e], src.0, dst.into());
+    }
+
     /// A scalar double operation `op xmm, xmm/m64`: `0x58` add, `0x59` mul,
     /// `0x5c` sub, `0x5e` div, `0x51` sqrt.
     pub fn sse(&mut self, opcode: u8, dst: Xmm, src: impl Into<Rm>) {

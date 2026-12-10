@@ -20,7 +20,11 @@
 //!   Constants without a slot, which make no code, do not come between.
 //! - Integers, block parameters included, live in registers while one is
 //!   free: `r10` and `r11`, or a callee-saved one for values live across a
-//!   call. Floats, and values live across a `try_call`, have slots.
+//!   call. Floats live in `xmm8` up while no call comes inside their interval
+//!   (`xreg`); the others, and values live across a `try_call`, have slots.
+//! - Up to three float variables live in `xmm15` down for the whole function,
+//!   written to their slots around each call and read back after it
+//!   (`var_xreg`).
 //! - Values whose intervals do not overlap share slots (`place_values`).
 //! - A result used only by the next instruction, which reads it from `rax` or
 //!   the flags, is not stored at all (`unread`); nor is one used nowhere.
@@ -132,6 +136,9 @@ pub struct Codegen {
     free: Vec<i32>,
     /// Each value's register (`Gpr` number), or `NO_REG`: then its slot.
     reg: Vec<u8>,
+    /// Each double's register (`Xmm` number), or `NO_REG`: then its slot (or
+    /// `reg`, never both).
+    xreg: Vec<u8>,
     /// The instructions that are calls other than `try_call` (numbered as
     /// `last` numbers them), in order: a value live across one needs a
     /// register a callee keeps.
@@ -183,6 +190,11 @@ pub struct Codegen {
     slot_ty: Vec<Option<Type>>,
     /// The register a stack slot (a variable) lives in, or `NO_REG`.
     var_reg: Vec<u8>,
+    /// The `xmm` register a stack slot holding a double lives in, or
+    /// `NO_REG`; its slot holds it across calls, which clobber every `xmm`.
+    var_xreg: Vec<u8>,
+    /// How many `xmm` registers, from `xmm15` down, variables keep.
+    var_xmms: u8,
     /// The registers kept for variables, as a mask over `place_values`'
     /// registers.
     var_mask: u8,
@@ -233,9 +245,13 @@ fn float_cond(cc: FloatCC) -> Option<Cond> {
 /// The slot of value `$v` (`Codegen::disp`), as a memory operand. A macro, so
 /// that it borrows only that field while `self.asm` is borrowed.
 macro_rules! slot {
-    ($me:expr, $v:expr) => {
+    ($me:expr, $v:expr) => {{
+        debug_assert!(
+            $me.xreg[$v.index()] == NO_REG,
+            "a double in a register has no slot"
+        );
         mem(RBP, $me.disp[$v.index()])
-    };
+    }};
 }
 
 impl Codegen {
@@ -289,6 +305,8 @@ impl Codegen {
                     .mov_imm32(true, mem(RBP, self.slot_disp[ss.index()] + k), 0);
             }
         }
+        // Zeroed above: the doubles in `xmm` registers from their slots.
+        self.sync_xvars(func, false);
         let entry = func.layout()[0];
         let (mut ints, mut floats) = (0, 0);
         for &p in func.block_params(entry) {
@@ -296,7 +314,9 @@ impl Codegen {
                 if floats == FLOAT_ARGS {
                     return Err(too_many_args(func, "parameters"));
                 }
-                self.asm.movsd_store(slot!(self, p), Xmm(floats as u8));
+                if self.span[p.index()].first != UNSEEN {
+                    self.fdef(p, Xmm(floats as u8));
+                }
                 floats += 1;
             } else {
                 let Some(&r) = INT_ARGS.get(ints) else {
@@ -446,8 +466,7 @@ impl Codegen {
         let (slot_uses, slot_ty) = (&mut self.slot_uses[..], &mut self.slot_ty[..]);
         let mut slot_use = |slot: StackSlot, ty: Option<Type>, whole: bool| {
             let k = slot.index();
-            let same =
-                ty.is_some() && ty != Some(Type::F64) && slot_ty[k].is_none_or(|t| Some(t) == ty);
+            let same = ty.is_some() && slot_ty[k].is_none_or(|t| Some(t) == ty);
             if whole && same && slot_uses[k] != u32::MAX {
                 slot_uses[k] += 1;
                 slot_ty[k] = ty;
@@ -593,6 +612,8 @@ impl Codegen {
         self.disp.resize(n, 0);
         self.reg.clear();
         self.reg.resize(n, NO_REG);
+        self.xreg.clear();
+        self.xreg.resize(n, NO_REG);
         // Intervals. A value met in one block only lives from its definition
         // to its last use there, and is not live across any branch.
         self.early.clear();
@@ -680,6 +701,14 @@ impl Codegen {
         let mut unplaced = std::mem::take(&mut self.unplaced);
         unplaced.clear();
         self.evicted.clear();
+        // Doubles live in `xmm8` up to the first `xmm` variables keep, when no
+        // call comes inside their interval: a call clobbers every `xmm`. The
+        // others, `xmm0` to `xmm7`, carry arguments and are scratch.
+        let xmms = 8 - usize::from(self.var_xmms);
+        let mut x_end = [0u32; 8];
+        let mut x_owner = [Value::new(0); 8];
+        let mut x_free: u8 = ((1u16 << xmms) - 1) as u8;
+        let mut x_held: u8 = 0;
         for &v in &order {
             let v = Value::new(v as usize);
             if self.konst[v.index()].is_some() {
@@ -700,17 +729,57 @@ impl Codegen {
                     }
                 }
             }
-            if f.value_type(v) == Type::F64
-                || self.slot_only[v.index()]
-                || (!self.try_calls.is_empty() && inside(&self.try_calls, lo, hi))
-            {
-                unplaced.push(v.index() as u32);
-                continue;
-            }
             while self.calls.get(next_call).is_some_and(|&c| c <= lo) {
                 next_call += 1;
             }
             let crosses = self.calls.get(next_call).is_some_and(|&c| c < hi);
+            if self.slot_only[v.index()]
+                || (!self.try_calls.is_empty() && inside(&self.try_calls, lo, hi))
+                || f.value_type(v) == Type::F64 && crosses
+            {
+                unplaced.push(v.index() as u32);
+                continue;
+            }
+            if f.value_type(v) == Type::F64 {
+                // As for integers below, over the `xmm` registers.
+                let mut h = x_held;
+                while h != 0 {
+                    let k = h.trailing_zeros() as usize;
+                    h &= h - 1;
+                    if x_end[k] < lo {
+                        x_held &= !(1 << k);
+                        x_free |= 1 << k;
+                    }
+                }
+                let k = if x_free != 0 {
+                    let k = x_free.trailing_zeros() as usize;
+                    x_free &= !(1 << k);
+                    k
+                } else {
+                    let mut h = x_held;
+                    let (mut k, mut last) = (0, 0);
+                    while h != 0 {
+                        let j = h.trailing_zeros() as usize;
+                        h &= h - 1;
+                        if x_end[j] >= last {
+                            (k, last) = (j, x_end[j]);
+                        }
+                    }
+                    if last <= hi {
+                        unplaced.push(v.index() as u32);
+                        continue;
+                    }
+                    let other = x_owner[k];
+                    self.xreg[other.index()] = NO_REG;
+                    self.evicted.push(other.index() as u32);
+                    k
+                };
+                x_held |= 1 << k;
+                x_end[k] = hi;
+                x_owner[k] = v;
+                self.xreg[v.index()] = 8 + k as u8;
+                continue;
+            }
             // Callee-saved registers only (`REGS[2..]`) across a call.
             let allowed: u8 = if crosses { 0x7c } else { 0x7f };
             let r = if free & allowed != 0 {
@@ -814,12 +883,52 @@ impl Codegen {
         (g != NO_REG).then_some(Gpr(g))
     }
 
+    /// The `xmm` register double `v` lives in, if it has one.
+    fn xreg_of(&self, v: Value) -> Option<Xmm> {
+        let x = self.xreg[v.index()];
+        (x != NO_REG).then_some(Xmm(x))
+    }
+
+    /// `x` = double `v`.
+    fn fload(&mut self, x: Xmm, v: Value) {
+        // In `rax` first: a value the next instruction takes from there is not
+        // written to its place at all (`unread`).
+        if self.avail == Some(v) {
+            return self.asm.movq_to_xmm(x, RAX);
+        }
+        match self.xreg_of(v) {
+            Some(r) if r != x => self.asm.movaps(x, r),
+            Some(_) => {}
+            None => self.asm.movsd_load(x, slot!(self, v)),
+        }
+    }
+
+    /// Double `v` as the source operand of an SSE instruction.
+    fn fsrc(&self, v: Value) -> Rm {
+        match self.xreg_of(v) {
+            Some(r) => r.into(),
+            None => slot!(self, v).into(),
+        }
+    }
+
+    /// Sets double `v` to `x`: its register or its slot.
+    fn fdef(&mut self, v: Value, x: Xmm) {
+        match self.xreg_of(v) {
+            Some(r) if r != x => self.asm.movaps(r, x),
+            Some(_) => {}
+            None => self.asm.movsd_store(slot!(self, v), x),
+        }
+    }
+
     /// Sets `v`, an integer just computed in `src`: its register or its slot.
     fn def(&mut self, v: Value, src: Gpr) {
         match self.reg_of(v) {
             Some(g) if g == src => {}
             Some(g) => self.asm.mov_load(Size::S64, g, src),
-            None => self.asm.store64(slot!(self, v), src),
+            None => match self.xreg_of(v) {
+                Some(x) => self.asm.movq_to_xmm(x, src),
+                None => self.asm.store64(slot!(self, v), src),
+            },
         }
     }
 
@@ -999,6 +1108,9 @@ impl Codegen {
                     self.asm.mov_load(Size::S64, reg, RAX);
                 }
             }
+            None if self.xreg[v.index()] != NO_REG => {
+                self.asm.movq_from_xmm(reg, Xmm(self.xreg[v.index()]));
+            }
             None => {
                 let at = self.place(v);
                 if at != Rm::from(reg) {
@@ -1058,6 +1170,10 @@ impl Codegen {
                 self.asm.mov_imm32(true, scratch, c);
                 scratch.into()
             }
+            None if self.xreg_of(v).is_some() => {
+                self.ld(scratch, v);
+                scratch.into()
+            }
             None => self.place(v),
         }
     }
@@ -1068,18 +1184,27 @@ impl Codegen {
     fn choose_var_regs(&mut self, f: &Function) {
         self.var_reg.clear();
         self.var_reg.resize(f.num_stack_slots(), NO_REG);
+        self.var_xreg.clear();
+        self.var_xreg.resize(f.num_stack_slots(), NO_REG);
         self.var_mask = 0;
+        self.var_xmms = 0;
+        // The three integer variables and the three doubles with the most uses.
         let mut best: [(u32, usize); 3] = [(0, 0); 3];
+        let mut best_f: [(u32, usize); 3] = [(0, 0); 3];
         for &ss in f.zeroed_stack_slots() {
             let k = ss.index();
             let u = self.slot_uses[k];
             if u == u32::MAX || u < 4 || f.stack_slot_size(ss) != 8 {
                 continue;
             }
+            let b = match self.slot_ty[k] == Some(Type::F64) {
+                true => &mut best_f,
+                false => &mut best,
+            };
             // Keep the three with the most uses, most first.
-            if u > best[2].0 {
-                best[2] = (u, k);
-                best.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            if u > b[2].0 {
+                b[2] = (u, k);
+                b.sort_unstable_by(|a, b| b.0.cmp(&a.0));
             }
         }
         // `place_values`' registers 6, 5, 4.
@@ -1089,11 +1214,40 @@ impl Codegen {
                 self.var_mask |= 1 << (6 - n);
             }
         }
+        // `xmm15`, `xmm14`, `xmm13`, which values then leave alone.
+        for (n, &(u, k)) in best_f.iter().enumerate() {
+            if u > 0 {
+                self.var_xreg[k] = 15 - n as u8;
+                self.var_xmms += 1;
+            }
+        }
+    }
+
+    /// Doubles kept in `xmm` registers (`var_xreg`) to their slots (`store`)
+    /// or back: around a call, which clobbers every `xmm`.
+    fn sync_xvars(&mut self, f: &Function, store: bool) {
+        if self.var_xmms == 0 {
+            return;
+        }
+        for &ss in f.zeroed_stack_slots() {
+            let x = self.var_xreg[ss.index()];
+            if x != NO_REG {
+                let at = mem(RBP, self.slot_disp[ss.index()]);
+                if store {
+                    self.asm.movsd_store(at, Xmm(x));
+                } else {
+                    self.asm.movsd_load(Xmm(x), at);
+                }
+            }
+        }
     }
 
     /// Variables in registers to their slots (`store`), before a `try_call`,
     /// or back, at a landing stub, where registers are clobbered.
     fn sync_vars(&mut self, f: &Function, store: bool) {
+        if !store {
+            self.sync_xvars(f, false);
+        }
         if self.var_mask == 0 {
             return;
         }
@@ -1197,9 +1351,10 @@ impl Codegen {
                     }
                     self.done(result(), d, unread);
                     return Ok(());
-                } else {
-                    a.load64(RAX, slot!(self, arg));
+                } else if matches!(op, UnaryOp::Fneg | UnaryOp::Fabs) {
+                    self.ld(RAX, arg);
                 }
+                let src = self.fsrc(arg);
                 let a = &mut self.asm;
                 match op {
                     UnaryOp::Ineg => a.neg(w, RAX),
@@ -1207,8 +1362,8 @@ impl Codegen {
                     UnaryOp::Fneg => a.bit_clear_or_flip(true, RAX, 63),
                     UnaryOp::Fabs => a.bit_clear_or_flip(false, RAX, 63),
                     UnaryOp::Sqrt => {
-                        a.sse(0x51, XMM0, slot!(self, arg));
-                        a.movsd_store(slot!(self, result()), XMM0);
+                        a.sse(0x51, XMM0, src);
+                        self.fdef(result(), XMM0);
                         return Ok(());
                     }
                     UnaryOp::Trunc | UnaryOp::Nearest | UnaryOp::Floor | UnaryOp::Ceil => {
@@ -1228,8 +1383,8 @@ impl Codegen {
                             UnaryOp::Ceil => 2,
                             _ => 3,
                         };
-                        a.roundsd(XMM0, slot!(self, arg), 8 | mode);
-                        a.movsd_store(slot!(self, result()), XMM0);
+                        a.roundsd(XMM0, src, 8 | mode);
+                        self.fdef(result(), XMM0);
                         return Ok(());
                     }
                 }
@@ -1258,7 +1413,6 @@ impl Codegen {
             }
             InstData::Convert { op, ty, arg } => {
                 let from = f.value_type(arg);
-                let r = slot!(self, result());
                 match op {
                     ConvertOp::Uextend | ConvertOp::Sextend => {
                         let (d, unread) = self.target(f, result());
@@ -1273,10 +1427,11 @@ impl Codegen {
                     ConvertOp::FcvtFromSint => {
                         self.ld_ext(size_of(from), true, RAX, arg);
                         self.asm.cvtsi2sd(XMM0, RAX);
-                        self.asm.movsd_store(r, XMM0);
+                        self.fdef(result(), XMM0);
                     }
                     ConvertOp::FcvtToSint => {
-                        a.cvttsd2si(ty == Type::I64, RAX, slot!(self, arg));
+                        let src = self.fsrc(arg);
+                        self.asm.cvttsd2si(ty == Type::I64, RAX, src);
                         self.put(f, result());
                     }
                 }
@@ -1400,6 +1555,11 @@ impl Codegen {
                 slot: ss,
                 offset,
             } => {
+                if self.var_xreg[ss.index()] != NO_REG {
+                    self.fdef(result(), Xmm(self.var_xreg[ss.index()]));
+                    self.rax = self.avail;
+                    return Ok(());
+                }
                 let (d, unread) = self.target(f, result());
                 match self.var_reg[ss.index()] {
                     NO_REG => self.asm.movzx(
@@ -1422,6 +1582,11 @@ impl Codegen {
                     self.rax = self.avail;
                     return Ok(());
                 }
+                if self.var_xreg[ss.index()] != NO_REG {
+                    self.fload(Xmm(self.var_xreg[ss.index()]), value);
+                    self.rax = self.avail;
+                    return Ok(());
+                }
                 let at = mem(RBP, self.slot_disp[ss.index()] + offset);
                 let size = size_of(f.value_type(value));
                 if let Some(c) = self.konst[value.index()] {
@@ -1435,7 +1600,9 @@ impl Codegen {
             }
             InstData::Call { func, args } => {
                 let ext = f.func_ref(func);
+                self.sync_xvars(f, true);
                 self.call(f, Target::Func(ext.id), &ext.sig, f.list(args), out)?;
+                self.sync_xvars(f, false);
                 self.call_result(f, inst);
             }
             InstData::CallIndirect {
@@ -1444,11 +1611,14 @@ impl Codegen {
                 args,
             } => {
                 let s = f.sig_ref(sig);
+                self.sync_xvars(f, true);
                 self.call(f, Target::Value(target), s, f.list(args), out)?;
+                self.sync_xvars(f, false);
                 self.call_result(f, inst);
             }
             InstData::TryCall { func, args, dests } => {
                 self.sync_vars(f, true);
+                self.sync_xvars(f, true);
                 let ext = f.func_ref(func);
                 self.call(f, Target::Func(ext.id), &ext.sig, f.list(args), out)?;
                 let normal = f.try_dests(dests).normal;
@@ -1461,6 +1631,7 @@ impl Codegen {
                 dests,
             } => {
                 self.sync_vars(f, true);
+                self.sync_xvars(f, true);
                 let s = f.sig_ref(sig);
                 self.call(f, Target::Value(target), s, f.list(args), out)?;
                 let normal = f.try_dests(dests).normal;
@@ -1578,7 +1749,7 @@ impl Codegen {
             InstData::Return { args } => {
                 if let Some(&v) = f.list(args).first() {
                     if f.value_type(v) == Type::F64 {
-                        a.movsd_load(XMM0, slot!(self, v));
+                        self.fload(XMM0, v);
                     } else {
                         self.ld(RAX, v);
                     }
@@ -1596,20 +1767,30 @@ impl Codegen {
     }
 
     fn binary(&mut self, f: &Function, op: BinaryOp, x: Value, y: Value, r: Value) {
-        let a = &mut self.asm;
+        let opcode = match op {
+            BinaryOp::Fadd => Some(0x58),
+            BinaryOp::Fmul => Some(0x59),
+            BinaryOp::Fsub => Some(0x5c),
+            BinaryOp::Fdiv => Some(0x5e),
+            _ => None,
+        };
+        if let Some(opcode) = opcode {
+            // In the result's own register, which is neither operand's (their
+            // intervals meet here), else in `xmm0`.
+            let d = self.xreg_of(r).unwrap_or(XMM0);
+            self.fload(d, x);
+            let src = self.fsrc(y);
+            self.asm.sse(opcode, d, src);
+            self.fdef(r, d);
+            return;
+        }
         let ty = f.value_type(x);
         let w = ty == Type::I64;
         let narrow = ty.bits() < 32;
-        let float = |a: &mut Asm, opcode: u8| {
-            a.movsd_load(XMM0, slot!(self, x));
-            a.sse(opcode, XMM0, slot!(self, y));
-            a.movsd_store(slot!(self, r), XMM0);
-        };
         match op {
-            BinaryOp::Fadd => float(a, 0x58),
-            BinaryOp::Fmul => float(a, 0x59),
-            BinaryOp::Fsub => float(a, 0x5c),
-            BinaryOp::Fdiv => float(a, 0x5e),
+            BinaryOp::Fadd | BinaryOp::Fmul | BinaryOp::Fsub | BinaryOp::Fdiv => {
+                unreachable!("done above")
+            }
             BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => {
                 let alu = match op {
                     BinaryOp::Iadd => Alu::Add,
@@ -1946,8 +2127,15 @@ impl Codegen {
             FloatCC::Lt | FloatCC::Le => (y, x),
             _ => (x, y),
         };
-        self.asm.movsd_load(XMM0, slot!(self, first));
-        self.asm.ucomisd(XMM0, slot!(self, second));
+        let a = match self.xreg_of(first) {
+            Some(r) => r,
+            None => {
+                self.fload(XMM0, first);
+                XMM0
+            }
+        };
+        let b = self.fsrc(second);
+        self.asm.ucomisd(a, b);
     }
 
     /// Leaves `x cc y` in `al` (0 or 1, the rest of `rax` unspecified).
@@ -1998,9 +2186,10 @@ impl Codegen {
         } else {
             for (&x, &p) in args.iter().zip(params) {
                 if x != p {
-                    match self.reg_of(p) {
-                        Some(g) => self.ld(g, x),
-                        None => self.move_to(slot!(self, p), x),
+                    match (self.reg_of(p), self.xreg_of(p)) {
+                        (Some(g), _) => self.ld(g, x),
+                        (_, Some(r)) => self.fload(r, x),
+                        _ => self.move_to(slot!(self, p), x),
                     }
                 }
             }
@@ -2070,6 +2259,9 @@ impl Codegen {
         let stub = self.asm.new_label();
         self.pads.push((self.asm.pos() as u32, stub));
         self.pad_stubs.push((stub, inst));
+        // (The doubles in `xmm` registers come back after the return address,
+        // which the landing pad is found by.)
+        self.sync_xvars(f, false);
         let params = f.block_params(normal.block);
         let returns = sig.returns.len();
         if returns == 1 {
@@ -2173,7 +2365,7 @@ impl Codegen {
                 if floats == FLOAT_ARGS {
                     return Err(too_many_args(f, "arguments in a call"));
                 }
-                self.asm.movsd_load(Xmm(floats as u8), slot!(self, x));
+                self.fload(Xmm(floats as u8), x);
                 floats += 1;
             } else {
                 let Some(&r) = INT_ARGS.get(ints) else {
@@ -2189,7 +2381,7 @@ impl Codegen {
     fn call_result(&mut self, f: &Function, inst: Inst) {
         if let Some(&r) = f.inst_results(inst).first() {
             if f.value_type(r) == Type::F64 {
-                self.asm.movsd_store(slot!(self, r), XMM0);
+                self.fdef(r, XMM0);
             } else {
                 self.put(f, r);
             }

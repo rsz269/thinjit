@@ -28,8 +28,9 @@ One pass over the blocks in layout order, after a prepass over the instructions 
 - **Intervals** run from where a value is first met to where it is last met, in layout order. A branch back to an earlier block closes a loop, and a value used in more than one block is widened over the loops that start after it is first met: one defined inside a loop is not live around it. That holds when every block comes after its dominators in the layout, which one pass over the branches checks; otherwise values are widened over every loop they overlap. This avoids a dataflow pass, at the price of some values looking live longer than they are.
 - **Seven registers.** `rbx` and `r12`–`r15` hold values live across a call; the function saves those it uses. `r10` and `r11` hold the rest. `rax`, `rcx` and `rdx` are scratch, and the argument registers are left alone so that setting up a call never overwrites a value it still has to read.
 - **When none is free,** the value whose interval ends last goes to a stack slot for its whole life; nothing is split.
-- **Variables** (`declare_var`): the three used most live in `r13`–`r15` for the whole function. The others are stack slots.
-- **In memory:** floats, and values live across a `try_call`, whose landing pad is reached with registers clobbered.
+- **Floats in `xmm` registers.** A float whose interval contains no call lives in `xmm8`–`xmm15` (every `xmm` register is the caller's to save); float arithmetic computes straight into the result's register. `xmm0`–`xmm7` are scratch and carry arguments.
+- **Variables** (`declare_var`): the three integer ones used most live in `r13`–`r15` for the whole function, and the three float ones in `xmm15`–`xmm13`, written to their slots around each call and read back after it. The others are stack slots.
+- **In memory:** floats live across a call, and values live across a `try_call`, whose landing pad is reached with registers clobbered.
 
 ### Instruction selection
 
