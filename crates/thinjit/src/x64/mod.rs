@@ -19,8 +19,10 @@
 //!   So do overflow flags (`jo`), and `icmp eq/ne` of such a bool with 0.
 //!   Constants without a slot, which make no code, do not come between.
 //! - Integers, block parameters included, live in registers while one is
-//!   free: `r10` and `r11`, or a callee-saved one for values live across a
-//!   call. Floats live in `xmm8` up while no call comes inside their interval
+//!   free: `r10`, `r11`, and `rsi`, `rdi`, `r8`, `r9` where no call or atomic
+//!   meets them (`clobbers`), or a callee-saved one for values live across a
+//!   call. A pinned parameter (`Function::pin_param`) has `rbx` throughout,
+//!   read back from its slot at landing pads. Floats live in `xmm8` up while no call comes inside their interval
 //!   (`xreg`); the others, and values live across a `try_call`, have slots.
 //! - Up to three float variables live in `xmm15` down for the whole function,
 //!   written to their slots around each call and read back after it
