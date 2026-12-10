@@ -2,17 +2,17 @@
 
 A small and simple compiler backend in Rust, built for compilation speed rather than code quality. It compiles an explicit, low-level SSA IR to x86-64 machine code in executable memory. It is meant as a pluggable JIT backend for things like dynamic-language runtimes. For easy integration its API follows Cranelift.
 
-It compiles 8–20 times faster than Cranelift, and its code runs about as fast as Cranelift's optimized code on large functions and up to a quarter slower on small ones. thinjit performs only cheap optimizations (below).
+It compiles 10–20 times faster than Cranelift, and its code runs about as fast as Cranelift's optimized code on large functions and up to a fifth slower on smaller ones. thinjit performs only cheap optimizations (below).
 
-On random test functions (`compare`, 2026-12-09; compile times the best of 3 runs, run times the median of 6). Cranelift's times include translating thinjit's IR into Cranelift's, about 5% of them:
+On random test functions (`compare`, 2026-12-10, on a performance core; the median of 3 runs). Cranelift's times include translating thinjit's IR into Cranelift's, about 5% of them:
 
 | | 2000 small functions | 200 medium | 10 large |
 |---|---|---|---|
-| thinjit's compile time | 18.6 ms (75 ns per instruction) | 16.7 ms (97 ns) | 13.8 ms (113 ns) |
-| Cranelift's, unoptimized / optimized | 17× / 20× as long | 14× / 15× | 8.4× / 9.2× |
-| thinjit's code's run time, against Cranelift's optimized | 1.18× | 1.26× | 0.93× |
+| thinjit's compile time | 19.6 ms (79 ns per instruction) | 16.9 ms (98 ns) | 13.5 ms (111 ns) |
+| Cranelift's, unoptimized / optimized | 16× / 20× as long | 13× / 15× | 9.6× / 10.9× |
+| thinjit's code's run time, against Cranelift's optimized | 1.09× | 1.20× | 0.95× |
 
-On a bytecode VM's 64 benchmarks, thinjit's code takes about 3% more CPU cycles than Cranelift's optimized code (geometric mean): it is faster on half of them, and up to twice as slow on deep recursion, where calls dominate.
+A bytecode VM's 65 benchmarks take about 3% less time with thinjit than with Cranelift's optimized code (geometric mean, 2026-12-10; compiling included, in the background with Cranelift): 37 of them are faster, the slowest takes 1.3 times as long.
 
 **Status (2026-12-09):** compiles integer, float, memory, atomic, call, jump-table and exception-handling (`try_call`) instructions on x86-64 Linux.
 
