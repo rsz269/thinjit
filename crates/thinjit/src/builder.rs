@@ -114,6 +114,11 @@ impl<'f> FunctionBuilder<'f> {
         self.func.create_stack_slot(size)
     }
 
+    /// See `Function::pin_param`.
+    pub fn pin_param(&mut self, n: usize) {
+        self.func.pin_param(n);
+    }
+
     pub fn import_function(&mut self, id: FuncId, sig: Signature) -> FuncRef {
         self.func.import_function(id, sig)
     }

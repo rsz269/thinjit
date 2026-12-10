@@ -693,6 +693,8 @@ pub struct Function {
     pub(crate) sigs: Vec<Signature>,
     pub(crate) jump_tables: Vec<JumpTableData>,
     pub(crate) try_dests: Vec<TryDestsData>,
+    /// The parameter kept in a register for the whole function (`pin_param`).
+    pub(crate) pinned: Option<usize>,
 }
 
 /// Where a `try_call` goes: on a normal return, and when what it calls raises.
@@ -741,6 +743,18 @@ impl Function {
         self.sigs.clear();
         self.jump_tables.clear();
         self.try_dests.clear();
+        self.pinned = None;
+    }
+
+    /// Keeps the integer parameter numbered `n` in a callee-saved register
+    /// (`rbx`) for the whole function: for a pointer the code reads through
+    /// everywhere, such as a context, which would otherwise be evicted first,
+    /// its interval being the longest, and never gets a register in a function
+    /// with a `try_call`. It must not be written: the landing pads read it
+    /// back from a slot the prologue writes. The register is then not given
+    /// to other values.
+    pub fn pin_param(&mut self, n: usize) {
+        self.pinned = Some(n);
     }
 
     /// Makes a function of a module callable from this one.

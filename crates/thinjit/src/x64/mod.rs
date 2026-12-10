@@ -102,6 +102,10 @@ pub struct Codegen {
     scratch_disp: i32,
     /// Where a `try_call`'s result waits while the normal edge's arguments move.
     ret_disp: i32,
+    /// The pinned parameter (`Function::pin_param`), which lives in `rbx`, if
+    /// it is used, and its slot, which landing pads read it back from.
+    pinned: Option<Value>,
+    pinned_disp: i32,
     frame: i32,
     /// Where the callee-saved registers are kept, if the function has a
     /// `try_call` (`CALLEE_SAVED`).
@@ -143,6 +147,10 @@ pub struct Codegen {
     /// `last` numbers them), in order: a value live across one needs a
     /// register a callee keeps.
     calls: Vec<u32>,
+    /// Where the argument registers (`rsi`, `rdi`, `r8`, `r9`) are written
+    /// other than by values in them: calls and `try_call`s (their arguments),
+    /// and atomic read-modify-writes (`rsi`, scratch).
+    clobbers: Vec<u32>,
     /// The callee-saved registers the function saves in its prologue and
     /// restores before returning.
     saved: Vec<Gpr>,
@@ -329,6 +337,9 @@ impl Codegen {
                 ints += 1;
             }
         }
+        if self.pinned.is_some() {
+            self.asm.store64(mem(RBP, self.pinned_disp), RBX);
+        }
 
         let layout = func.layout();
         for (i, &block) in layout.iter().enumerate() {
@@ -368,6 +379,9 @@ impl Codegen {
             self.avail = None;
             self.asm.bind(label);
             self.asm.lea(true, RSP, mem(RBP, -self.frame));
+            if self.pinned.is_some() {
+                self.asm.load64(RBX, mem(RBP, self.pinned_disp));
+            }
             self.sync_vars(func, false);
             self.block_args(func, pad);
             self.asm.jmp(self.labels[pad.block.index()]);
@@ -420,6 +434,7 @@ impl Codegen {
         self.slot_only.resize(n, false);
         self.calls.clear();
         self.try_calls.clear();
+        self.clobbers.clear();
         self.loops.clear();
         self.block_start.clear();
         self.block_start.resize(f.num_blocks(), UNSEEN);
@@ -430,6 +445,7 @@ impl Codegen {
         let entered = &mut self.entered[..];
         self.order.clear();
         let order = &mut self.order;
+        let clobbers = &mut self.clobbers;
         let (calls, try_calls, loops, block_start, slot_only) = (
             &mut self.calls,
             &mut self.try_calls,
@@ -517,9 +533,14 @@ impl Codegen {
                         offset,
                     } => slot_use(slot, Some(f.value_type(value)), offset == 0),
                     InstData::StackAddr { slot, .. } => slot_use(slot, None, false),
-                    InstData::Call { .. } | InstData::CallIndirect { .. } => calls.push(ord),
+                    InstData::Call { .. } | InstData::CallIndirect { .. } => {
+                        calls.push(ord);
+                        clobbers.push(ord);
+                    }
+                    InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } => clobbers.push(ord),
                     InstData::TryCall { dests, .. } | InstData::TryCallIndirect { dests, .. } => {
                         try_calls.push(ord);
+                        clobbers.push(ord);
                         let TryDestsData { normal, pad } = f.try_dests(dests);
                         // Read after the call or at the landing pad, where no
                         // register is left.
@@ -683,18 +704,31 @@ impl Codegen {
             sorted
         };
         // Registers for values, and what holds each: (interval's end, value).
-        // The callee-saved ones are `REGS[2..]`.
-        const REGS: [Gpr; 7] = [R10, R11, RBX, R12, R13, R14, R15];
+        // The callee-saved ones are `REGS[2..7]`; `REGS[7..]` are argument
+        // registers, for values that no call or atomic meets (`clobbers`).
+        const REGS: [Gpr; 11] = [R10, R11, RBX, R12, R13, R14, R15, RSI, RDI, R8, R9];
+        const CALLEE_SAVED_BITS: u16 = 0x7c;
         // What each register holds: the end of its interval and its value.
         // `free` has a bit for each register that holds nothing and is not
         // kept for a variable; `held` for each that holds a value.
-        let mut end = [0u32; 7];
-        let mut owner = [Value::new(0); 7];
-        let mut free: u8 = 0x7f & !self.var_mask;
-        let mut held: u8 = 0;
+        let mut end = [0u32; 11];
+        let mut owner = [Value::new(0); 11];
+        let mut free: u16 = 0x7ff & !u16::from(self.var_mask);
+        let mut held: u16 = 0;
         // The end of the interval in `held` that ends first: none ends before.
         let mut soonest = u32::MAX;
-        let mut used = 0u8;
+        let mut used = 0u16;
+        let entry_params = f.block_params(f.layout()[0]);
+        // The pinned parameter has `rbx` (`REGS[2]`) to itself.
+        self.pinned = f
+            .pinned
+            .map(|n| f.block_params(f.layout()[0])[n])
+            .filter(|p| self.span[p.index()].first != UNSEEN);
+        if let Some(p) = self.pinned {
+            self.reg[p.index()] = RBX.0;
+            free &= !(1 << 2);
+            used |= 1 << 2;
+        }
         // The first call after the current value's start, as values come in
         // the order of their starts.
         let mut next_call = 0;
@@ -711,7 +745,7 @@ impl Codegen {
         let mut x_held: u8 = 0;
         for &v in &order {
             let v = Value::new(v as usize);
-            if self.konst[v.index()].is_some() {
+            if self.konst[v.index()].is_some() || Some(v) == self.pinned {
                 continue;
             }
             let Span { lo, hi, .. } = self.span[v.index()];
@@ -780,9 +814,25 @@ impl Codegen {
                 self.xreg[v.index()] = 8 + k as u8;
                 continue;
             }
-            // Callee-saved registers only (`REGS[2..]`) across a call.
-            let allowed: u8 = if crosses { 0x7c } else { 0x7f };
-            let r = if free & allowed != 0 {
+            // Callee-saved registers only (`REGS[2..7]`) across a call; the
+            // argument registers where nothing writes them over the whole
+            // interval, its end included (a call's arguments), and not for
+            // the parameters, which arrive in them.
+            let allowed: u16 = if crosses {
+                CALLEE_SAVED_BITS
+            } else if inside(&self.clobbers, lo, hi.saturating_add(1)) || entry_params.contains(&v)
+            {
+                0x7f
+            } else {
+                0x7ff
+            };
+            // Ones the prologue need not save first.
+            let cheap = free & allowed & !CALLEE_SAVED_BITS;
+            let r = if cheap != 0 {
+                let r = cheap.trailing_zeros() as usize;
+                free &= !(1 << r);
+                r
+            } else if free & allowed != 0 {
                 let r = (free & allowed).trailing_zeros() as usize;
                 free &= !(1 << r);
                 r
@@ -867,13 +917,10 @@ impl Codegen {
         } else {
             self.sorted = order;
         }
-        let used = used | self.var_mask;
+        let used = used | u16::from(self.var_mask);
         self.saved.clear();
-        self.saved.extend(
-            (2..REGS.len())
-                .filter(|r| used & (1 << r) != 0)
-                .map(|r| REGS[r]),
-        );
+        self.saved
+            .extend((2..7).filter(|r| used & (1 << r) != 0).map(|r| REGS[r]));
         8 * slots
     }
 
@@ -1284,6 +1331,10 @@ impl Codegen {
         self.scratch_disp = -size;
         size += 8;
         self.ret_disp = -size;
+        if self.pinned.is_some() {
+            size += 8;
+            self.pinned_disp = -size;
+        }
         let has_pads = func.layout().iter().any(|&b| {
             func.block_insts(b).last().is_some_and(|&i| {
                 matches!(

@@ -97,6 +97,10 @@ pub fn generate(
     let n = shape.blocks.max(1);
     let blocks: Vec<_> = (0..n).map(|_| b.create_block()).collect();
     b.append_block_params_for_function_params(blocks[0]);
+    // Half keep a parameter in a register throughout (`pin_param`).
+    if rng.below(2) == 0 {
+        b.pin_param(rng.below(2));
+    }
     for &blk in &blocks[1..] {
         for _ in 0..rng.below(4) {
             b.append_block_param(blk, rng.pick(&BLOCK_PARAM_TYPES));
