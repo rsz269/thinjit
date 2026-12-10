@@ -2135,3 +2135,138 @@ fn comparisons_of_selects_between_constants() {
         }
     }
 }
+
+/// A jump whose arguments end there, so that parameters take over their
+/// registers, with more parameters than registers: one parameter's register may
+/// not go to another while the jump still reads the argument from it.
+#[test]
+fn parameters_take_over_the_registers_of_arguments() {
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+        let next = b.create_block();
+        let ps: Vec<Value> = (0..15).map(|_| b.append_block_param(next, I64)).collect();
+        let xs: Vec<Value> = (0..14).map(|k| b.ins().imul_imm(p[0], k + 3)).collect();
+        let mut args = xs.clone();
+        args.push(xs[0]);
+        b.ins().jump(next, &args);
+        b.switch_to_block(next);
+        // The first is read last, so it is the first to lose its register.
+        let mut acc = ps[14];
+        for &q in ps[..14].iter().rev() {
+            let t = b.ins().imul_imm(acc, 31);
+            acc = b.ins().bxor(t, q);
+        }
+        b.ins().return_(&[acc]);
+    });
+    for x in [1i64, -7, 1 << 40] {
+        let mut want = x * 3;
+        for k in (0..14).rev() {
+            want = want.wrapping_mul(31) ^ x.wrapping_mul(k + 3);
+        }
+        assert_eq!((x, f(x)), (x, want));
+    }
+    let g = jit!(&mut m, fn(f64) -> f64, &[F64], &[F64], |b, p| {
+        let next = b.create_block();
+        let ps: Vec<Value> = (0..11).map(|_| b.append_block_param(next, F64)).collect();
+        let xs: Vec<Value> = (0..10)
+            .map(|k| {
+                let c = b.ins().f64const(f64::from(k) + 2.0);
+                b.ins().fmul(p[0], c)
+            })
+            .collect();
+        let mut args = xs.clone();
+        args.push(xs[0]);
+        b.ins().jump(next, &args);
+        b.switch_to_block(next);
+        let mut acc = ps[10];
+        for &q in ps[..10].iter().rev() {
+            let t = b.ins().fadd(acc, acc);
+            acc = b.ins().fadd(t, q);
+        }
+        b.ins().return_(&[acc]);
+    });
+    let mut want = 3.0 * 2.0;
+    for k in (0..10).rev() {
+        want = want + want + 3.0 * (f64::from(k) + 2.0);
+    }
+    assert_eq!(g(3.0), want);
+}
+
+/// A branch to one block both ways, its arguments ending there: what one way
+/// writes, the other still reads.
+#[test]
+fn a_branch_to_one_block_both_ways() {
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        let next = b.create_block();
+        let x = b.append_block_param(next, I64);
+        let y = b.append_block_param(next, I64);
+        let c = b.ins().icmp(IntCC::Slt, p[0], p[1]);
+        let u = b.ins().imul_imm(p[0], 3);
+        let v = b.ins().imul_imm(p[1], 5);
+        b.ins().brif(c, next, &[u, v], next, &[v, u]);
+        b.switch_to_block(next);
+        let t = b.ins().imul_imm(x, 1000);
+        let t = b.ins().iadd(t, y);
+        b.ins().return_(&[t]);
+    });
+    assert_eq!((f(2, 7), f(7, 2)), (6035, 10021));
+}
+
+/// A loaded variable is read where the variable lives until it is written, and
+/// keeps its old value after.
+#[test]
+fn a_loaded_variable_keeps_its_value() {
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64, f64) -> f64, &[I64, F64], &[F64], |b, p| {
+        let v = b.declare_var(I64);
+        let w = b.declare_var(F64);
+        b.def_var(v, p[0]);
+        b.def_var(w, p[1]);
+        let (old, old_w) = (b.use_var(v), b.use_var(w));
+        let more = b.ins().iadd_imm(old, 10);
+        let half = b.ins().fadd(old_w, old_w);
+        b.def_var(v, more);
+        b.def_var(w, half);
+        let (new, new_w) = (b.use_var(v), b.use_var(w));
+        let a = b.ins().imul_imm(old, 1000);
+        let sum = b.ins().iadd(a, new);
+        let sum = b.ins().fcvt_from_sint(F64, sum);
+        let d = b.ins().fsub(new_w, old_w);
+        let r = b.ins().fadd(sum, d);
+        let (again, again_w) = (b.use_var(v), b.use_var(w));
+        let again = b.ins().fcvt_from_sint(F64, again);
+        let again = b.ins().fadd(again, again_w);
+        let r = b.ins().fmul(r, again);
+        b.ins().return_(&[r]);
+    });
+    assert_eq!(f(4, 0.5), (4014.0 + 0.5) * 15.0);
+}
+
+/// `x & c` compared with 0, where `x` is a constant from a block laid out later.
+#[test]
+fn a_constant_tested_before_its_definition() {
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+        let make = b.create_block();
+        let uses = b.create_block();
+        let yes = b.create_block();
+        let no = b.create_block();
+        b.ins().jump(make, &[]);
+        b.switch_to_block(uses);
+        b.switch_to_block(make);
+        let c = b.ins().iconst(I64, 1);
+        b.switch_to_block(uses);
+        let t = b.ins().band_imm(c, 1);
+        let z = b.ins().icmp_imm(IntCC::Ne, t, 0);
+        b.ins().brif(z, yes, &[], no, &[]);
+        b.switch_to_block(make);
+        b.ins().jump(uses, &[]);
+        b.switch_to_block(yes);
+        b.ins().return_(&[p[0]]);
+        b.switch_to_block(no);
+        let n = b.ins().iconst(I64, -1);
+        b.ins().return_(&[n]);
+    });
+    assert_eq!(f(5), 5);
+}

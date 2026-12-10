@@ -28,9 +28,10 @@ One pass over the blocks in layout order, after a prepass over the instructions 
 - **Intervals** run from where a value is first met to where it is last met, in layout order. A branch back to an earlier block closes a loop, and a value used in more than one block is widened over the loops that start after it is first met: one defined inside a loop is not live around it. That holds when every block comes after its dominators in the layout, which one pass over the branches checks; otherwise values are widened over every loop they overlap. This avoids a dataflow pass, at the price of some values looking live longer than they are.
 - **Eleven registers.** `rbx` and `r12`–`r15` hold values live across a call; the function saves those it uses. `r10` and `r11` hold the rest, and so do `rsi`, `rdi`, `r8` and `r9` for values that no call or atomic meets, their end included (so setting up a call never overwrites one). `rax`, `rcx` and `rdx` are scratch.
 - **A pinned parameter** (`pin_param`): one the code reads through everywhere, such as a context pointer, lives in `rbx` for the whole function, even across `try_call`s; the prologue also writes it to a slot, which landing pads read it back from.
+- **Registers taken over.** A result takes the register of an operand whose interval ends there, so `t = x | y` is one `or`, with no move before it; a block parameter takes that of its argument. The other operand will do where the two may be swapped.
 - **When none is free,** the value whose interval ends last goes to a stack slot for its whole life; nothing is split.
 - **Floats in `xmm` registers.** A float whose interval contains no call lives in `xmm8`–`xmm15` (every `xmm` register is the caller's to save); float arithmetic computes straight into the result's register. `xmm0`–`xmm7` are scratch and carry arguments.
-- **Variables** (`declare_var`): the three integer ones used most live in `r13`–`r15` for the whole function, and the three float ones in `xmm15`–`xmm13`, written to their slots around each call and read back after it. The others are stack slots.
+- **Variables** (`declare_var`): the three integer ones used most live in `r13`–`r15` for the whole function, and the three float ones in `xmm15`–`xmm13`, written to their slots around each call and read back after it. The others are stack slots. Reading one that lives in a register makes no code: its register is used directly, until the variable is written.
 - **In memory:** floats live across a call, and values live across a `try_call`, whose landing pad is reached with registers clobbered.
 
 ### Instruction selection
@@ -53,7 +54,7 @@ One pass over the blocks in layout order, after a prepass over the instructions 
 
 - Exact liveness. It was tried: it ran no faster than the approximation above and cost up to a quarter of the compile time (see [docs/design.md](docs/design.md)).
 - More than three variables in registers, and the argument registers, `rcx` and `rdx` for values.
-- Splitting a value's interval, or saving a register around a call.
+- Splitting a value's interval, or saving a register around a call. Little would come of it: in a bytecode VM's 65 benchmarks, 1.3% of the instructions run read or write the frame (2026-12-10).
 - Instruction selection over longer patterns.
 - Placing cold blocks last. It was tried and made no difference, so Cranelift's `set_cold_block` has no counterpart.
 - Anything across blocks beyond register allocation: no common subexpressions, no loop optimizations, no inlining.

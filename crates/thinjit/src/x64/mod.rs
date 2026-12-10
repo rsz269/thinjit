@@ -217,6 +217,13 @@ pub struct Codegen {
     /// The registers kept for variables, as a mask over `place_values`'
     /// registers.
     var_mask: u8,
+    /// Every `stack_load` of a whole slot: the instruction, its result, the
+    /// slot and the position; and every `stack_store`'s slot and position.
+    slot_loads: Vec<(Inst, Value, u32, u32)>,
+    slot_stores: Vec<(u32, u32)>,
+    /// For each block parameter, the argument a branch to its block passes
+    /// (the first branch, in layout order), or `UNSEEN`.
+    hint: Vec<u32>,
 }
 
 /// What a call calls.
@@ -451,6 +458,12 @@ impl Codegen {
         self.try_calls.clear();
         self.clobbers.clear();
         self.loops.clear();
+        self.slot_loads.clear();
+        self.slot_stores.clear();
+        self.hint.clear();
+        self.hint.resize(n, UNSEEN);
+        let (slot_loads, slot_stores) = (&mut self.slot_loads, &mut self.slot_stores);
+        let hint = &mut self.hint[..];
         self.block_start.clear();
         self.block_start.resize(f.num_blocks(), UNSEEN);
         let (konst, span) = (&mut self.konst, &mut self.span[..]);
@@ -549,6 +562,7 @@ impl Codegen {
                     }
                     InstData::StackLoad { ty, slot, offset } => {
                         slot_use(slot, Some(ty), offset == 0);
+                        slot_loads.push((inst, f.inst_results(inst)[0], slot.index() as u32, ord));
                         slot_reads[slot.index()] += 1;
                         read_first[slot.index()] |= Some(b) == entry_block;
                     }
@@ -559,6 +573,7 @@ impl Codegen {
                     } => {
                         let ty = f.value_type(value);
                         slot_use(slot, Some(ty), offset == 0);
+                        slot_stores.push((ord, slot.index() as u32));
                         let whole = offset == 0 && ty.bytes() == f.stack_slot_size(slot);
                         if Some(b) == entry_block && whole && !read_first[slot.index()] {
                             set_first[slot.index()] = true;
@@ -597,9 +612,23 @@ impl Codegen {
             // is live anywhere in it may be live everywhere in it.
             if let Some(&inst) = f.block_insts(b).last() {
                 let ord = ord - 1;
+                // Not where both ways go to one block: they write the same
+                // parameters.
+                let hints = match *f.inst(inst) {
+                    InstData::Jump { .. } => true,
+                    InstData::Brif {
+                        then_dest,
+                        else_dest,
+                        ..
+                    } => then_dest.block != else_dest.block,
+                    _ => false,
+                };
                 for_each_target(f, inst, |c| {
-                    for &p in f.block_params(c.block) {
+                    for (n, &p) in f.block_params(c.block).iter().enumerate() {
                         at(p, ord, SHARED, false);
+                        if hints && hint[p.index()] == UNSEEN {
+                            hint[p.index()] = f.list(c.args)[n].index() as u32;
+                        }
                     }
                     let start = block_start[c.block.index()];
                     // Bit 1: reached from a block laid out before it; bit 2:
@@ -632,6 +661,85 @@ impl Codegen {
             }
         }
         loops.truncate(merged);
+    }
+
+    /// Puts the result of a load of a variable that lives in a register in that
+    /// same register, with no code, if it is used only in its block and nothing
+    /// writes the variable before its last use.
+    fn alias_variables(&mut self) {
+        if self.var_mask == 0 && self.var_xmms == 0 {
+            return;
+        }
+        for &(inst, v, slot, ord) in &self.slot_loads {
+            let (g, x) = (self.var_reg[slot as usize], self.var_xreg[slot as usize]);
+            let Span { last, home, .. } = self.span[v.index()];
+            if g == x || home >= SHARED || self.slot_only[v.index()] {
+                continue;
+            }
+            let after = self.slot_stores.partition_point(|&(at, _)| at <= ord);
+            let written = self.slot_stores[after..]
+                .iter()
+                .take_while(|&&(at, _)| at < last)
+                .any(|&(_, s)| s == slot);
+            if !written {
+                self.reg[v.index()] = g;
+                self.xreg[v.index()] = x;
+                self.no_code[inst.index()] = true;
+            }
+        }
+    }
+
+    /// The register `v` can take over, by `reg`, from a value whose interval
+    /// ends where `v`'s starts: an operand the instruction that makes `v` reads
+    /// before it writes `v`, or the argument a branch passes for `v`, a block
+    /// parameter. Then no move is needed.
+    fn dying<R>(&self, f: &Function, v: Value, reg: impl Fn(Value) -> Option<R>) -> Option<R> {
+        let inst = match f.value_def(v) {
+            ValueDef::Param(..) => {
+                let x = self.hint[v.index()];
+                return (x != UNSEEN).then(|| reg(Value::new(x as usize))).flatten();
+            }
+            ValueDef::Result(inst, 0) => inst,
+            ValueDef::Result(..) => return None,
+        };
+        match *f.inst(inst) {
+            InstData::Binary { op, args: [x, y] } => {
+                if op.is_float() {
+                    // `y` is read after `x` is in the result's register.
+                    return reg(x);
+                }
+                match op {
+                    BinaryOp::Sdiv | BinaryOp::Srem | BinaryOp::Udiv | BinaryOp::Urem => None,
+                    _ => reg(x).or_else(|| if commutes(op) { reg(y) } else { None }),
+                }
+            }
+            InstData::Overflow { op, args: [x, y] } => match op {
+                OverflowOp::Ssub => reg(x),
+                _ => reg(x).or_else(|| reg(y)),
+            },
+            InstData::Unary {
+                op: UnaryOp::Ineg | UnaryOp::Bnot,
+                arg: x,
+            }
+            | InstData::Convert {
+                op: ConvertOp::Uextend | ConvertOp::Sextend | ConvertOp::Ireduce,
+                arg: x,
+                ..
+            }
+            | InstData::Load { addr: x, .. }
+            | InstData::Select { args: [x, _], .. } => reg(x),
+            _ => None,
+        }
+    }
+
+    /// The operands of `x op y`, which may be swapped, in the order that puts
+    /// the one that has register `d` first.
+    fn ordered(&self, d: Gpr, x: Value, y: Value) -> (Value, Value) {
+        if x != y && self.reg_of(y) == Some(d) && self.konst[y.index()].is_none() {
+            (y, x)
+        } else {
+            (x, y)
+        }
     }
 
     /// Gives each value a place: none if it is a constant without one
@@ -671,6 +779,7 @@ impl Codegen {
         self.reg.resize(n, NO_REG);
         self.xreg.clear();
         self.xreg.resize(n, NO_REG);
+        self.alias_variables();
         // Intervals. A value met in one block only lives from its definition
         // to its last use there, and is not live across any branch.
         self.early.clear();
@@ -744,6 +853,8 @@ impl Codegen {
         // registers, for values that no call or atomic meets (`clobbers`).
         const REGS: [Gpr; 11] = [R10, R11, RBX, R12, R13, R14, R15, RSI, RDI, R8, R9];
         const CALLEE_SAVED_BITS: u16 = 0x7c;
+        // A register's place in `REGS`, by its number.
+        const REG_NUMBER: [usize; 16] = [0, 0, 0, 2, 0, 0, 7, 8, 9, 10, 0, 1, 3, 4, 5, 6];
         // What each register holds: the end of its interval and its value.
         // `free` has a bit for each register that holds nothing and is not
         // kept for a variable; `held` for each that holds a value.
@@ -779,9 +890,18 @@ impl Codegen {
         let mut x_owner = [Value::new(0); 8];
         let mut x_free: u8 = ((1u16 << xmms) - 1) as u8;
         let mut x_held: u8 = 0;
+        // Where each register's value took it over from an operand (`dying`),
+        // which is read there: it cannot be taken from it at that position.
+        let mut taken = [UNSEEN; 11];
+        let mut x_taken = [UNSEEN; 8];
         for &v in &order {
             let v = Value::new(v as usize);
-            if self.konst[v.index()].is_some() || Some(v) == self.pinned {
+            // A constant, or already in a register: the pinned parameter, and
+            // what `alias_variables` placed.
+            if self.konst[v.index()].is_some()
+                || self.reg[v.index()] != NO_REG
+                || self.xreg[v.index()] != NO_REG
+            {
                 continue;
             }
             let Span { lo, hi, .. } = self.span[v.index()];
@@ -821,7 +941,14 @@ impl Codegen {
                         x_free |= 1 << k;
                     }
                 }
-                let k = if x_free != 0 {
+                let k = if let Some(k) = self.dying(f, v, |x| {
+                    let k = usize::from(self.xreg[x.index()].wrapping_sub(8));
+                    (k < 8 && x_held & (1 << k) != 0 && x_owner[k] == x && x_end[k] == lo)
+                        .then_some(k)
+                }) {
+                    x_taken[k] = lo;
+                    k
+                } else if x_free != 0 {
                     let k = x_free.trailing_zeros() as usize;
                     x_free &= !(1 << k);
                     k
@@ -831,7 +958,7 @@ impl Codegen {
                     while h != 0 {
                         let j = h.trailing_zeros() as usize;
                         h &= h - 1;
-                        if x_end[j] >= last {
+                        if x_end[j] >= last && x_taken[j] != lo {
                             (k, last) = (j, x_end[j]);
                         }
                     }
@@ -864,7 +991,20 @@ impl Codegen {
             };
             // Ones the prologue need not save first.
             let cheap = free & allowed & !CALLEE_SAVED_BITS;
-            let r = if cheap != 0 {
+            let dying = if soonest == lo {
+                self.dying(f, v, |x| {
+                    // A register without a place in `REGS` is at 0, whose owner
+                    // it then is not.
+                    let r = REG_NUMBER[usize::from(self.reg[x.index()] & 15)];
+                    (owner[r] == x && end[r] == lo && allowed & held & (1 << r) != 0).then_some(r)
+                })
+            } else {
+                None
+            };
+            let r = if let Some(r) = dying {
+                taken[r] = lo;
+                r
+            } else if cheap != 0 {
                 let r = cheap.trailing_zeros() as usize;
                 free &= !(1 << r);
                 r
@@ -885,7 +1025,7 @@ impl Codegen {
                 while h != 0 {
                     let k = h.trailing_zeros() as usize;
                     h &= h - 1;
-                    if end[k] >= last {
+                    if end[k] >= last && taken[k] != lo {
                         (r, last) = (k, end[k]);
                     }
                 }
@@ -1230,11 +1370,21 @@ impl Codegen {
         }
     }
 
+    /// Where `v`, an integer that is not a constant, can be read now: `rax` if it
+    /// is there (perhaps only there, `unread`), else its place.
+    fn held(&self, v: Value) -> Rm {
+        if self.avail == Some(v) {
+            RAX.into()
+        } else {
+            self.place(v)
+        }
+    }
+
     /// `dst op= v`, with `v` as an immediate if it is a constant.
     fn alu_v(&mut self, w: bool, op: Alu, dst: Gpr, v: Value) {
         match self.konst[v.index()] {
             Some(c) => self.asm.alu_imm(w, op, dst, c),
-            None => self.asm.alu(w, op, dst, self.place(v)),
+            None => self.asm.alu(w, op, dst, self.held(v)),
         }
     }
 
@@ -1242,7 +1392,7 @@ impl Codegen {
     fn imul_v(&mut self, w: bool, dst: Gpr, v: Value) {
         match self.konst[v.index()] {
             Some(c) => self.asm.imul_imm(w, dst, dst, c),
-            None => self.asm.imul(w, dst, self.place(v)),
+            None => self.asm.imul(w, dst, self.held(v)),
         }
     }
 
@@ -1490,6 +1640,10 @@ impl Codegen {
                 let w = f.value_type(x) == Type::I64;
                 let rs = f.inst_results(inst);
                 let (d, unread) = self.target(f, rs[0]);
+                let (x, y) = match op {
+                    OverflowOp::Ssub => (x, y),
+                    _ => self.ordered(d, x, y),
+                };
                 self.ld(d, x);
                 match op {
                     OverflowOp::Sadd => self.alu_v(w, Alu::Add, d, y),
@@ -1903,6 +2057,8 @@ impl Codegen {
                 if op == BinaryOp::Band
                     && !narrow
                     && let Some(c) = self.konst[y.index()]
+                    // (A constant from a block laid out later is not folded.)
+                    && self.konst[x.index()].is_none()
                     && self.unread(f, r, false)
                     && let Some((next, _)) = self.next_code(f)
                     && let InstData::Icmp {
@@ -1923,6 +2079,11 @@ impl Codegen {
                     return;
                 }
                 let (d, unread) = self.target(f, r);
+                let (x, y) = if commutes(op) {
+                    self.ordered(d, x, y)
+                } else {
+                    (x, y)
+                };
                 match (op, self.konst[y.index()], self.reg_of(x)) {
                     // `lea d, [x + c]`: no move first.
                     (BinaryOp::Iadd, Some(c), Some(xr)) if d != RAX && self.avail != Some(x) => {
@@ -1937,6 +2098,7 @@ impl Codegen {
             }
             BinaryOp::Imul => {
                 let (d, unread) = self.target(f, r);
+                let (x, y) = self.ordered(d, x, y);
                 self.ld(d, x);
                 self.imul_v(w, d, y);
                 self.done(r, d, unread);
@@ -2508,6 +2670,14 @@ struct Span {
 fn inside(xs: &[u32], lo: u32, hi: u32) -> bool {
     let k = xs.partition_point(|&x| x <= lo);
     xs.get(k).is_some_and(|&x| x < hi)
+}
+
+/// Whether `x op y` is `y op x`, for an integer operation.
+fn commutes(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Iadd | BinaryOp::Imul | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor
+    )
 }
 
 /// The division that pairs with `op`: the quotient's remainder, or back.
