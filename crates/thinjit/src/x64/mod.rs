@@ -108,6 +108,9 @@ pub struct Codegen {
     /// it is used, and its slot, which landing pads read it back from.
     pinned: Option<Value>,
     pinned_disp: i32,
+    /// Whether the function has landing pads, and so the pinned parameter a
+    /// slot.
+    pinned_saved: bool,
     frame: i32,
     /// Where the callee-saved registers are kept, if the function has a
     /// `try_call` (`CALLEE_SAVED`).
@@ -197,6 +200,12 @@ pub struct Codegen {
     /// integer type and offset 0, or `u32::MAX` if used any other way; and
     /// that type. Variables used so get registers (`var_reg`).
     slot_uses: Vec<u32>,
+    /// For each stack slot, how often it is read whole (`StackLoad` at offset
+    /// 0), and whether the entry block writes it whole before reading it: a
+    /// zeroed slot read nowhere needs no code at all, and one the entry block
+    /// writes first needs no zeroing, as the entry block runs first.
+    slot_reads: Vec<u32>,
+    set_first: Vec<bool>,
     slot_ty: Vec<Option<Type>>,
     /// The register a stack slot (a variable) lives in, or `NO_REG`.
     var_reg: Vec<u8>,
@@ -304,6 +313,10 @@ impl Codegen {
             }
         }
         for &ss in func.zeroed_stack_slots() {
+            // Read nowhere, or written whole by the entry block first.
+            if self.write_only(ss) || self.set_first[ss.index()] {
+                continue;
+            }
             if self.var_reg[ss.index()] != NO_REG {
                 let g = Gpr(self.var_reg[ss.index()]);
                 self.asm.alu(false, Alu::Xor, g, g);
@@ -339,7 +352,7 @@ impl Codegen {
                 ints += 1;
             }
         }
-        if self.pinned.is_some() {
+        if self.pinned_saved {
             self.asm.store64(mem(RBP, self.pinned_disp), RBX);
         }
 
@@ -381,7 +394,7 @@ impl Codegen {
             self.avail = None;
             self.asm.bind(label);
             self.asm.lea(true, RSP, mem(RBP, -self.frame));
-            if self.pinned.is_some() {
+            if self.pinned_saved {
                 self.asm.load64(RBX, mem(RBP, self.pinned_disp));
             }
             self.sync_vars(func, false);
@@ -479,9 +492,17 @@ impl Codegen {
         };
         self.slot_uses.clear();
         self.slot_uses.resize(f.num_stack_slots(), 0);
+        self.slot_reads.clear();
+        self.slot_reads.resize(f.num_stack_slots(), 0);
+        self.set_first.clear();
+        self.set_first.resize(f.num_stack_slots(), false);
+        // In the entry block: slots read there so far, before any write.
+        let mut read_first = vec![false; f.num_stack_slots()];
+        let entry_block = f.layout().first().copied();
         self.slot_ty.clear();
         self.slot_ty.resize(f.num_stack_slots(), None);
         let (slot_uses, slot_ty) = (&mut self.slot_uses[..], &mut self.slot_ty[..]);
+        let (slot_reads, set_first) = (&mut self.slot_reads[..], &mut self.set_first[..]);
         let mut slot_use = |slot: StackSlot, ty: Option<Type>, whole: bool| {
             let k = slot.index();
             let same = ty.is_some() && slot_ty[k].is_none_or(|t| Some(t) == ty);
@@ -527,14 +548,27 @@ impl Codegen {
                         }
                     }
                     InstData::StackLoad { ty, slot, offset } => {
-                        slot_use(slot, Some(ty), offset == 0)
+                        slot_use(slot, Some(ty), offset == 0);
+                        slot_reads[slot.index()] += 1;
+                        read_first[slot.index()] |= Some(b) == entry_block;
                     }
                     InstData::StackStore {
                         value,
                         slot,
                         offset,
-                    } => slot_use(slot, Some(f.value_type(value)), offset == 0),
-                    InstData::StackAddr { slot, .. } => slot_use(slot, None, false),
+                    } => {
+                        let ty = f.value_type(value);
+                        slot_use(slot, Some(ty), offset == 0);
+                        let whole = offset == 0 && ty.bytes() == f.stack_slot_size(slot);
+                        if Some(b) == entry_block && whole && !read_first[slot.index()] {
+                            set_first[slot.index()] = true;
+                        }
+                    }
+                    InstData::StackAddr { slot, .. } => {
+                        slot_use(slot, None, false);
+                        slot_reads[slot.index()] += 1;
+                        read_first[slot.index()] |= Some(b) == entry_block;
+                    }
                     InstData::Call { .. } | InstData::CallIndirect { .. } => {
                         calls.push(ord);
                         clobbers.push(ord);
@@ -1230,6 +1264,12 @@ impl Codegen {
     /// Gives up to three of the most used variables (zeroed slots read and
     /// written only whole, at one integer type) callee-saved registers for
     /// the whole function: `r15`, `r14`, `r13`, kept from values.
+    /// Whether stack slot `ss` is used only whole and never read
+    /// (`slot_reads`): its stores make no code.
+    fn write_only(&self, ss: StackSlot) -> bool {
+        self.slot_reads[ss.index()] == 0 && self.slot_uses[ss.index()] != u32::MAX
+    }
+
     fn choose_var_regs(&mut self, f: &Function) {
         self.var_reg.clear();
         self.var_reg.resize(f.num_stack_slots(), NO_REG);
@@ -1243,7 +1283,7 @@ impl Codegen {
         for &ss in f.zeroed_stack_slots() {
             let k = ss.index();
             let u = self.slot_uses[k];
-            if u == u32::MAX || u < 4 || f.stack_slot_size(ss) != 8 {
+            if u == u32::MAX || u < 4 || f.stack_slot_size(ss) != 8 || self.slot_reads[k] == 0 {
                 continue;
             }
             let b = match self.slot_ty[k] == Some(Type::F64) {
@@ -1333,10 +1373,6 @@ impl Codegen {
         self.scratch_disp = -size;
         size += 8;
         self.ret_disp = -size;
-        if self.pinned.is_some() {
-            size += 8;
-            self.pinned_disp = -size;
-        }
         let has_pads = func.layout().iter().any(|&b| {
             func.block_insts(b).last().is_some_and(|&i| {
                 matches!(
@@ -1345,6 +1381,12 @@ impl Codegen {
                 )
             })
         });
+        // The pinned parameter's slot, which only landing pads read.
+        self.pinned_saved = self.pinned.is_some() && has_pads;
+        if self.pinned_saved {
+            size += 8;
+            self.pinned_disp = -size;
+        }
         // A landing pad is reached with every register clobbered: then all of
         // them are restored, as the caller expects.
         if has_pads {
@@ -1629,6 +1671,10 @@ impl Codegen {
                 slot: ss,
                 offset,
             } => {
+                if self.write_only(ss) {
+                    self.rax = self.avail;
+                    return Ok(());
+                }
                 if self.var_reg[ss.index()] != NO_REG {
                     let g = Gpr(self.var_reg[ss.index()]);
                     self.ld(g, value);
