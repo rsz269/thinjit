@@ -2659,18 +2659,29 @@ impl Codegen {
         self.sync_xvars(f, false);
         let params = f.block_params(normal.block);
         let returns = sig.returns.len();
-        if returns == 1 {
-            if sig.returns[0] == Type::F64 {
-                self.asm.movsd_store(mem(RBP, self.ret_disp), XMM0);
-            } else {
-                self.asm.store64(mem(RBP, self.ret_disp), RAX);
+        let args = f.list(normal.args);
+        if args.is_empty() {
+            if returns == 1 {
+                if sig.returns[0] == Type::F64 {
+                    self.fdef(params[0], XMM0);
+                } else {
+                    self.def(params[0], RAX);
+                }
             }
-        }
-        self.moves(f.list(normal.args), &params[returns..]);
-        if returns == 1 {
-            self.asm.load64(RAX, mem(RBP, self.ret_disp));
-            self.avail = None;
-            self.def(params[0], RAX);
+        } else {
+            if returns == 1 {
+                if sig.returns[0] == Type::F64 {
+                    self.asm.movsd_store(mem(RBP, self.ret_disp), XMM0);
+                } else {
+                    self.asm.store64(mem(RBP, self.ret_disp), RAX);
+                }
+            }
+            self.moves(args, &params[returns..]);
+            if returns == 1 {
+                self.asm.load64(RAX, mem(RBP, self.ret_disp));
+                self.avail = None;
+                self.def(params[0], RAX);
+            }
         }
         if Some(normal.block) != next {
             self.asm.jmp(self.labels[normal.block.index()]);
