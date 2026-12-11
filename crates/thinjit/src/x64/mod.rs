@@ -797,7 +797,7 @@ impl Codegen {
                 _ => reg(x).or_else(|| reg(y)),
             },
             InstData::Unary {
-                op: UnaryOp::Ineg | UnaryOp::Bnot,
+                op: UnaryOp::Ineg | UnaryOp::Bnot | UnaryOp::Fneg | UnaryOp::Fabs,
                 arg: x,
             }
             | InstData::Convert {
@@ -1659,6 +1659,21 @@ impl Codegen {
                     return Ok(());
                 }
                 if matches!(op, UnaryOp::Fneg | UnaryOp::Fabs) {
+                    if self.xreg_of(result()).is_some() || self.xreg_of(arg).is_some() {
+                        let fd = self.xreg_of(result()).unwrap_or(XMM0);
+                        self.fload(fd, arg);
+                        self.asm.pcmpeqd(XMM1, XMM1);
+                        if op == UnaryOp::Fneg {
+                            self.asm.pshiftq_imm(true, XMM1, 63);
+                            self.asm.xorps(fd, XMM1);
+                        } else {
+                            self.asm.pshiftq_imm(false, XMM1, 1);
+                            self.asm.andps(fd, XMM1);
+                        }
+                        self.fdef(result(), fd);
+                        self.rax = self.avail;
+                        return Ok(());
+                    }
                     self.ld(RAX, arg);
                     self.asm.bit_clear_or_flip(op == UnaryOp::Fneg, RAX, 63);
                     self.put(f, result());

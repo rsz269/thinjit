@@ -29,7 +29,6 @@ pub const R15: Gpr = Gpr(15);
 pub struct Xmm(pub u8);
 
 pub const XMM0: Xmm = Xmm(0);
-#[cfg(test)]
 pub const XMM1: Xmm = Xmm(1);
 
 /// A memory operand `[base + disp]`.
@@ -640,6 +639,29 @@ impl Asm {
         self.op(0, false, false, &[0x0f, 0x57], dst.0, src.into());
     }
 
+    /// `andps xmm, xmm`.
+    pub fn andps(&mut self, dst: Xmm, src: Xmm) {
+        self.op(0, false, false, &[0x0f, 0x54], dst.0, src.into());
+    }
+
+    /// `pcmpeqd xmm, xmm` (sets all bits to 1 when `dst == src`).
+    pub fn pcmpeqd(&mut self, dst: Xmm, src: Xmm) {
+        self.op(0x66, false, false, &[0x0f, 0x76], dst.0, src.into());
+    }
+
+    /// `psllq xmm, imm8` (`left`) or `psrlq xmm, imm8`.
+    pub fn pshiftq_imm(&mut self, left: bool, dst: Xmm, imm: u8) {
+        self.op(
+            0x66,
+            false,
+            false,
+            &[0x0f, 0x73],
+            if left { 6 } else { 2 },
+            dst.into(),
+        );
+        self.byte(imm);
+    }
+
     /// `movq xmm, r64`.
     pub fn movq_to_xmm(&mut self, dst: Xmm, src: Gpr) {
         self.op(0x66, true, false, &[0x0f, 0x6e], dst.0, src.into());
@@ -950,6 +972,16 @@ mod tests {
             [0x4f, 0x8d, 0x54, 0xf5, 0x00]
         ); // lea r10, [r13+r14*8+0]
         assert_eq!(enc(|a| a.xorps(XMM0, XMM1)), [0x0f, 0x57, 0xc1]);
+        assert_eq!(enc(|a| a.andps(XMM0, XMM1)), [0x0f, 0x54, 0xc1]);
+        assert_eq!(enc(|a| a.pcmpeqd(XMM1, XMM1)), [0x66, 0x0f, 0x76, 0xc9]);
+        assert_eq!(
+            enc(|a| a.pshiftq_imm(true, XMM1, 63)),
+            [0x66, 0x0f, 0x73, 0xf1, 63]
+        );
+        assert_eq!(
+            enc(|a| a.pshiftq_imm(false, XMM1, 1)),
+            [0x66, 0x0f, 0x73, 0xd1, 1]
+        );
         assert_eq!(enc(|a| a.jmp_reg(RAX)), [0xff, 0xe0]);
         assert_eq!(
             enc(|a| a.xchg(Size::S64, mem(RCX, 0), RAX)),
