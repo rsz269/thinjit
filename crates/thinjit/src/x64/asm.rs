@@ -423,6 +423,46 @@ impl Asm {
         self.i32(disp);
     }
 
+    /// `lea r, [base + index << scale + disp]` in 32 or 64 bits; `index != RSP`.
+    pub fn lea_sib(&mut self, w: bool, dst: Gpr, base: Gpr, index: Gpr, scale: u8, disp: i32) {
+        debug_assert!(index != RSP && scale < 4);
+        let mut t = [0u8; 16];
+        let mut n = 0;
+        let rex = 0x40
+            | (w as u8) << 3
+            | ((dst.0 >> 3) & 1) << 2
+            | ((index.0 >> 3) & 1) << 1
+            | ((base.0 >> 3) & 1);
+        if rex != 0x40 {
+            t[n] = rex;
+            n += 1;
+        }
+        t[n] = 0x8d;
+        n += 1;
+        let b = base.0 & 7;
+        let (md, dlen) = if disp == 0 && b != 5 {
+            (0x00, 0)
+        } else if i8::try_from(disp).is_ok() {
+            (0x40, 1)
+        } else {
+            (0x80, 4)
+        };
+        t[n] = md | (dst.0 & 7) << 3 | 4;
+        n += 1;
+        t[n] = scale << 6 | (index.0 & 7) << 3 | b;
+        n += 1;
+        if dlen == 1 {
+            t[n] = disp as i8 as u8;
+            n += 1;
+        } else if dlen == 4 {
+            t[n..n + 4].copy_from_slice(&disp.to_le_bytes());
+            n += 4;
+        }
+        let at = self.buf.len();
+        self.buf.extend_from_slice(&t);
+        self.buf.truncate(at + n);
+    }
+
     // ------------------------------------------------------------ integer arithmetic
 
     /// `op r, r/m` in 32 or 64 bits.
@@ -862,6 +902,14 @@ mod tests {
             enc(|a| a.lea_scaled(R10, R9, 3, 11)),
             [0x4e, 0x8d, 0x14, 0xcd, 0x0b, 0, 0, 0]
         ); // lea r10, [r9*8+11]
+        assert_eq!(
+            enc(|a| a.lea_sib(true, RAX, RBX, RCX, 0, 0)),
+            [0x48, 0x8d, 0x04, 0x0b]
+        ); // lea rax, [rbx+rcx]
+        assert_eq!(
+            enc(|a| a.lea_sib(true, R10, R13, R14, 3, 0)),
+            [0x4f, 0x8d, 0x54, 0xf5, 0x00]
+        ); // lea r10, [r13+r14*8+0]
         assert_eq!(enc(|a| a.xorps(XMM0, XMM1)), [0x0f, 0x57, 0xc1]);
         assert_eq!(enc(|a| a.jmp_reg(RAX)), [0xff, 0xe0]);
         assert_eq!(

@@ -2198,10 +2198,21 @@ impl Codegen {
                 } else {
                     (x, y)
                 };
-                match (op, self.konst[y.index()], self.reg_of(x)) {
+                match (op, self.konst[y.index()], self.reg_of(x), self.reg_of(y)) {
                     // `lea d, [x + c]`: no move first.
-                    (BinaryOp::Iadd, Some(c), Some(xr)) if d != RAX && self.avail != Some(x) => {
+                    (BinaryOp::Iadd, Some(c), Some(xr), _) if d != RAX && self.avail != Some(x) => {
                         self.asm.lea(w, d, mem(xr, c));
+                    }
+                    // `lea d, [x + y]`: 3-operand add of two registers without a move.
+                    (BinaryOp::Iadd, None, Some(xr), Some(yr))
+                        if d != RAX
+                            && d != xr
+                            && d != yr
+                            && self.konst[x.index()].is_none()
+                            && self.avail != Some(x)
+                            && self.avail != Some(y) =>
+                    {
+                        self.asm.lea_sib(w, d, xr, yr, 0, 0);
                     }
                     _ => {
                         self.ld(d, x);
@@ -2213,8 +2224,46 @@ impl Codegen {
             BinaryOp::Imul => {
                 let (d, unread) = self.target(f, r);
                 let (x, y) = self.ordered(d, x, y);
-                self.ld(d, x);
-                self.imul_v(w, d, y);
+                // Put any constant in `y` so the immediate fast paths below see it.
+                let (x, y) = if self.konst[x.index()].is_some() && self.konst[y.index()].is_none() {
+                    (y, x)
+                } else {
+                    (x, y)
+                };
+                if let Some(c) = self.konst[y.index()]
+                    && self.konst[x.index()].is_none()
+                {
+                    let xr = self.reg_of(x).filter(|_| self.avail != Some(x));
+                    match c {
+                        0 => self.asm.alu(false, Alu::Xor, d, d),
+                        1 => self.ld(d, x),
+                        2 if xr.is_some() => {
+                            let xr = xr.unwrap();
+                            self.asm.lea_sib(w, d, xr, xr, 0, 0);
+                        }
+                        3 | 5 | 9 if xr.is_some() => {
+                            let xr = xr.unwrap();
+                            let scale = match c {
+                                3 => 1,
+                                5 => 2,
+                                _ => 3,
+                            };
+                            self.asm.lea_sib(w, d, xr, xr, scale, 0);
+                        }
+                        c if c > 0 && (c as u32).is_power_of_two() => {
+                            self.ld(d, x);
+                            self.asm
+                                .shift_imm(w, Shift::Shl, d, c.trailing_zeros() as u8);
+                        }
+                        _ => {
+                            let src = self.held(x);
+                            self.asm.imul_imm(w, d, src, c);
+                        }
+                    }
+                } else {
+                    self.ld(d, x);
+                    self.imul_v(w, d, y);
+                }
                 self.done(r, d, unread);
             }
             BinaryOp::Sdiv | BinaryOp::Srem | BinaryOp::Udiv | BinaryOp::Urem => {
