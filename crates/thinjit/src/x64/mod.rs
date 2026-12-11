@@ -158,6 +158,9 @@ pub struct Codegen {
     /// other than by values in them: calls and `try_call`s (their arguments),
     /// and atomic read-modify-writes (`rsi`, scratch).
     clobbers: Vec<u32>,
+    /// Additional positions that use `rdx` as scratch (`div`/`rem`, `select`,
+    /// and SIB loads/stores).
+    rdx_clobbers: Vec<u32>,
     /// The callee-saved registers the function saves in its prologue and
     /// restores before returning.
     saved: Vec<Gpr>,
@@ -488,6 +491,7 @@ impl Codegen {
         self.calls.clear();
         self.try_calls.clear();
         self.clobbers.clear();
+        self.rdx_clobbers.clear();
         self.loops.clear();
         self.slot_loads.clear();
         self.slot_stores.clear();
@@ -510,6 +514,7 @@ impl Codegen {
         self.order.clear();
         let order = &mut self.order;
         let clobbers = &mut self.clobbers;
+        let rdx_clobbers = &mut self.rdx_clobbers;
         let (calls, try_calls, loops, block_start, slot_only) = (
             &mut self.calls,
             &mut self.try_calls,
@@ -585,12 +590,19 @@ impl Codegen {
                         }
                     }
                     InstData::Binary { op, args: [x, y] } => {
+                        if matches!(
+                            op,
+                            BinaryOp::Sdiv | BinaryOp::Srem | BinaryOp::Udiv | BinaryOp::Urem
+                        ) {
+                            rdx_clobbers.push(ord);
+                        }
                         if let (Some(a), Some(b)) = (konst[x.index()], konst[y.index()]) {
                             let r = f.inst_results(inst)[0];
                             konst[r.index()] = fold_binary(op, f.value_type(x), a, b);
                             no_code[inst.index()] = konst[r.index()].is_some();
                         }
                     }
+                    InstData::Select { .. } => rdx_clobbers.push(ord),
                     InstData::Icmp { cc, args: [x, y] } => {
                         if let (Some(a), Some(b)) = (konst[x.index()], konst[y.index()]) {
                             let r = f.inst_results(inst)[0];
@@ -670,6 +682,7 @@ impl Codegen {
                         }
                         if is_iadd(f, addr) {
                             addr_insts.push((inst, ord));
+                            rdx_clobbers.push(ord);
                         }
                     }
                     InstData::Store {
@@ -686,6 +699,7 @@ impl Codegen {
                         }
                         if value != addr && is_iadd(f, addr) {
                             addr_insts.push((inst, ord));
+                            rdx_clobbers.push(ord);
                         }
                     }
                     _ => {}
@@ -1078,18 +1092,19 @@ impl Codegen {
             sorted
         };
         // Registers for values, and what holds each: (interval's end, value).
-        // The callee-saved ones are `REGS[2..7]`; `REGS[7..]` are argument
-        // registers, for values that no call or atomic meets (`clobbers`).
-        const REGS: [Gpr; 11] = [R10, R11, RBX, R12, R13, R14, R15, RSI, RDI, R8, R9];
+        // The callee-saved ones are `REGS[2..7]`; `REGS[7..11]` are argument
+        // registers, for values that no call or atomic meets (`clobbers`);
+        // `REGS[11]` is `rdx`, also excluded across `rdx_clobbers`.
+        const REGS: [Gpr; 12] = [R10, R11, RBX, R12, R13, R14, R15, RSI, RDI, R8, R9, RDX];
         const CALLEE_SAVED_BITS: u16 = 0x7c;
         // A register's place in `REGS`, by its number.
-        const REG_NUMBER: [usize; 16] = [0, 0, 0, 2, 0, 0, 7, 8, 9, 10, 0, 1, 3, 4, 5, 6];
+        const REG_NUMBER: [usize; 16] = [0, 0, 11, 2, 0, 0, 7, 8, 9, 10, 0, 1, 3, 4, 5, 6];
         // What each register holds: the end of its interval and its value.
         // `free` has a bit for each register that holds nothing and is not
         // kept for a variable; `held` for each that holds a value.
-        let mut end = [0u32; 11];
-        let mut owner = [Value::new(0); 11];
-        let mut free: u16 = 0x7ff & !u16::from(self.var_mask);
+        let mut end = [0u32; 12];
+        let mut owner = [Value::new(0); 12];
+        let mut free: u16 = 0xfff & !u16::from(self.var_mask);
         let mut held: u16 = 0;
         // The end of the interval in `held` that ends first: none ends before.
         let mut soonest = u32::MAX;
@@ -1121,7 +1136,7 @@ impl Codegen {
         let mut x_held: u8 = 0;
         // Where each register's value took it over from an operand (`dying`),
         // which is read there: it cannot be taken from it at that position.
-        let mut taken = [UNSEEN; 11];
+        let mut taken = [UNSEEN; 12];
         let mut x_taken = [UNSEEN; 8];
         for &v in &order {
             let v = Value::new(v as usize);
@@ -1210,14 +1225,17 @@ impl Codegen {
             // Callee-saved registers only (`REGS[2..7]`) across a call; the
             // argument registers where nothing writes them over the whole
             // interval, its end included (a call's arguments), and not for
-            // the parameters, which arrive in them.
+            // the parameters, which arrive in them. `rdx` is also kept out
+            // where `rdx_clobbers` meets the interval.
             let allowed: u16 = if crosses {
                 CALLEE_SAVED_BITS
             } else if inside(&self.clobbers, lo, hi.saturating_add(1)) || entry_params.contains(&v)
             {
                 0x7f
-            } else {
+            } else if meets(&self.rdx_clobbers, lo, hi) {
                 0x7ff
+            } else {
+                0xfff
             };
             // Ones the prologue need not save first.
             let cheap = free & allowed & !CALLEE_SAVED_BITS;
@@ -1236,6 +1254,7 @@ impl Codegen {
                 && hint_ord == hi
                 && !crosses
                 && !inside(&self.clobbers, lo, hi)
+                && (hint_r != 11 || !meets(&self.rdx_clobbers, lo, hi))
                 && !entry_params.contains(&v)
                 && free & (1 << hint_r) != 0
             {
@@ -3245,10 +3264,11 @@ fn record_arg_hints(
         if f.value_type(v) == Type::F64 {
             continue;
         }
-        // `REGS` indices: RDI=8, RSI=7, R8=9, R9=10.
+        // `REGS` indices: RDI=8, RSI=7, RDX=11, R8=9, R9=10.
         let r = match ints {
             0 => 8,
             1 => 7,
+            2 => 11,
             4 => 9,
             5 => 10,
             _ => NO_REG,
@@ -3278,6 +3298,12 @@ fn stack_addr_fold(f: &Function, addr: Value, offset: i32) -> Option<(StackSlot,
 fn inside(xs: &[u32], lo: u32, hi: u32) -> bool {
     let k = xs.partition_point(|&x| x <= lo);
     xs.get(k).is_some_and(|&x| x < hi)
+}
+
+/// Whether a sorted list of positions has one in [lo, hi].
+fn meets(xs: &[u32], lo: u32, hi: u32) -> bool {
+    let k = xs.partition_point(|&x| x < lo);
+    xs.get(k).is_some_and(|&x| x <= hi)
 }
 
 /// Whether `x op y` is `y op x`, for an integer operation.
