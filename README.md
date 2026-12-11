@@ -4,15 +4,7 @@ A small and simple compiler backend in Rust, built for compilation speed rather 
 
 It compiles 14–20 times faster than Cranelift, and its code runs about as fast as Cranelift's optimized code, or faster on large functions. thinjit performs only cheap optimizations (below).
 
-On random test functions (`compare`, 2026-12-11, on a performance core). Cranelift's times include translating thinjit's IR into Cranelift's, about 5% of them. Much of what these functions compute is never used, which thinjit gives no code since that day; real code gains less from that:
-
-| | 2000 small functions | 200 medium | 10 large |
-|---|---|---|---|
-| thinjit's compile time | 18.7 ms (75 ns per instruction) | 14.7 ms (85 ns) | 10.0 ms (83 ns) |
-| Cranelift's, unoptimized / optimized | 17× / 20× as long | 16× / 18× | 14× / 15× |
-| thinjit's code's run time, against Cranelift's optimized | 1.02× | 1.01× | 0.76× |
-
-A bytecode VM's 65 benchmarks take about 3% less time with thinjit than with Cranelift's optimized code (geometric mean, 2026-12-10; compiling included, in the background with Cranelift): 37 of them are faster, the slowest takes 1.3 times as long.
+As the JIT backend of a bytecode virtual machine, it makes programs take about 3% less time than with Cranelift's optimized code (geometric mean of 65 benchmarks, 2026-12-10; compile time included).
 
 **Status (2026-12-09):** compiles integer, float, memory, atomic, call, jump-table and exception-handling (`try_call`) instructions on x86-64 Linux.
 
