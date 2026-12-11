@@ -1853,9 +1853,14 @@ impl Codegen {
                 offset,
             } => {
                 let base = self.reg_for(addr, RCX);
+                let m = mem(base, offset);
+                if let Some(x) = self.xreg_of(result()) {
+                    self.asm.movsd_load(x, m);
+                    self.rax = self.avail;
+                    return Ok(());
+                }
                 let (d, unread) = self.target(f, result());
                 let a = &mut self.asm;
-                let m = mem(base, offset);
                 if access == ty || !signed {
                     a.movzx(size_of(access), d, m);
                 } else {
@@ -1869,6 +1874,12 @@ impl Codegen {
                 addr,
                 offset,
             } => {
+                if let Some(x) = self.xreg_of(value) {
+                    let base = self.reg_for(addr, RCX);
+                    self.asm.movsd_store(mem(base, offset), x);
+                    self.rax = self.avail;
+                    return Ok(());
+                }
                 let k = self.konst[value.index()];
                 // Not `rax` for the address if the value goes there.
                 let value_in_rax =
@@ -1905,13 +1916,15 @@ impl Codegen {
                     self.rax = self.avail;
                     return Ok(());
                 }
+                let at = mem(RBP, self.slot_disp[ss.index()] + offset);
+                if let Some(x) = self.xreg_of(result()) {
+                    self.asm.movsd_load(x, at);
+                    self.rax = self.avail;
+                    return Ok(());
+                }
                 let (d, unread) = self.target(f, result());
                 match self.var_reg[ss.index()] {
-                    NO_REG => self.asm.movzx(
-                        size_of(ty),
-                        d,
-                        mem(RBP, self.slot_disp[ss.index()] + offset),
-                    ),
+                    NO_REG => self.asm.movzx(size_of(ty), d, at),
                     g => self.asm.mov_load(Size::S64, d, Gpr(g)),
                 }
                 self.done(result(), d, unread);
@@ -1937,6 +1950,11 @@ impl Codegen {
                     return Ok(());
                 }
                 let at = mem(RBP, self.slot_disp[ss.index()] + offset);
+                if let Some(x) = self.xreg_of(value) {
+                    self.asm.movsd_store(at, x);
+                    self.rax = self.avail;
+                    return Ok(());
+                }
                 let size = size_of(f.value_type(value));
                 if let Some(c) = self.konst[value.index()] {
                     self.asm.mov_imm_sized(size, at, c);
