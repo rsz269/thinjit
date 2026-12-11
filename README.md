@@ -87,3 +87,9 @@ cargo test                                              # all tests, including 4
 THINJIT_DIFF_CASES=20000 cargo test --release -p thinjit-ref   # a longer differential run
 cargo run --release -p thinjit-ref --bin compare        # compile time, code size and run time against Cranelift
 ```
+
+## License
+
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+
+Unless you state otherwise, any contribution you submit for inclusion in thinjit, as defined in the Apache-2.0 license, is licensed as above, without any additional terms or conditions.
