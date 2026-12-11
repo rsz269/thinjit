@@ -135,10 +135,13 @@ fn redefinition_while_other_threads_call() {
     let f: extern "C" fn(i64) -> i64 =
         unsafe { std::mem::transmute(m.get_function(caller).unwrap()) };
     let done = AtomicBool::new(false);
+    let ready = std::sync::Barrier::new(5);
     std::thread::scope(|s| {
         let readers: Vec<_> = (0..4)
             .map(|_| {
-                s.spawn(|| {
+                let (ready, done) = (&ready, &done);
+                s.spawn(move || {
+                    ready.wait();
                     let (mut last, mut calls) = (1, 0u64);
                     while !done.load(Ordering::Relaxed) {
                         // f(1000) = 1000 * k + 1000
@@ -153,6 +156,7 @@ fn redefinition_while_other_threads_call() {
                 })
             })
             .collect();
+        ready.wait();
         for k in 2..=200 {
             m.define_function(callee, &scaled("callee", k, None))
                 .unwrap();
