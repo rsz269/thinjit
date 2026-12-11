@@ -215,6 +215,9 @@ pub struct Codegen {
     /// Scratch for `br_table`: argument stubs and target labels.
     jt_stubs: Vec<(Label, BlockCall)>,
     jt_targets: Vec<Label>,
+    /// `Load` and `Store` instructions whose address is an `iadd`, candidates
+    /// for folding into `[base + index*scale + disp]`.
+    addr_insts: Vec<(Inst, u32)>,
     /// The register a stack slot (a variable) lives in, or `NO_REG`.
     var_reg: Vec<u8>,
     /// The `xmm` register a stack slot holding a double lives in, or
@@ -485,6 +488,8 @@ impl Codegen {
         self.loops.clear();
         self.slot_loads.clear();
         self.slot_stores.clear();
+        self.addr_insts.clear();
+        let addr_insts = &mut self.addr_insts;
         self.hint.clear();
         self.hint.resize(n, UNSEEN);
         let (slot_loads, slot_stores) = (&mut self.slot_loads, &mut self.slot_stores);
@@ -627,8 +632,7 @@ impl Codegen {
                         }
                     }
                     InstData::Load { addr, offset, .. } => {
-                        if let Some((slot, off)) = stack_addr_fold(f, addr, offset) {
-                            let _ = (slot, off);
+                        if stack_addr_fold(f, addr, offset).is_some() {
                             // Folded directly into `[rbp + disp]` at emission;
                             // `addr` is not read by this load.
                             for &r in f.inst_results(inst) {
@@ -636,6 +640,9 @@ impl Codegen {
                             }
                             ord += 1;
                             continue;
+                        }
+                        if is_iadd(f, addr) {
+                            addr_insts.push((inst, ord));
                         }
                     }
                     InstData::Store {
@@ -649,6 +656,9 @@ impl Codegen {
                             uses[value.index()] += 1;
                             ord += 1;
                             continue;
+                        }
+                        if value != addr && is_iadd(f, addr) {
+                            addr_insts.push((inst, ord));
                         }
                     }
                     _ => {}
@@ -722,7 +732,92 @@ impl Codegen {
             }
         }
         loops.truncate(merged);
+        self.fold_addrs(f);
         self.drop_unused(f);
+    }
+
+    /// Folds single-use `iadd` (and optional `ishl`/`imul` by 2, 4, or 8)
+    /// into a `Load` or `Store` in the same block, marking the address
+    /// instructions `no_code` and extending their operands' lifetimes to the
+    /// memory instruction.
+    fn fold_addrs(&mut self, f: &Function) {
+        for n in 0..self.addr_insts.len() {
+            let (mem_inst, mem_ord) = self.addr_insts[n];
+            let (addr, offset) = match *f.inst(mem_inst) {
+                InstData::Load { addr, offset, .. } | InstData::Store { addr, offset, .. } => {
+                    (addr, offset)
+                }
+                _ => continue,
+            };
+            if self.uses[addr.index()] != 1
+                || self.span[addr.index()].home >= SHARED
+                || self.span[addr.index()].first >= mem_ord
+                || self.konst[addr.index()].is_some()
+            {
+                continue;
+            }
+            let ValueDef::Result(ai, 0) = f.value_def(addr) else {
+                continue;
+            };
+            if self.no_code[ai.index()] {
+                continue;
+            }
+            let InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [a, b],
+            } = *f.inst(ai)
+            else {
+                continue;
+            };
+            // Case 1: `base + const` folded into `[base + (c + offset)]`.
+            if let Some((base, c)) = match (self.konst[a.index()], self.konst[b.index()]) {
+                (None, Some(c)) => Some((a, c)),
+                (Some(c), None) => Some((b, c)),
+                _ => None,
+            } {
+                if c.checked_add(offset).is_some() {
+                    self.no_code[ai.index()] = true;
+                    self.uses[addr.index()] = 0;
+                    self.span[base.index()].last = self.span[base.index()].last.max(mem_ord);
+                }
+                continue;
+            }
+            if self.konst[a.index()].is_some() || self.konst[b.index()].is_some() {
+                continue;
+            }
+            // Case 2: `base + (idx << 1|2|3)` or `base + idx` into `[base + idx*scale + offset]`.
+            let scaled = |v: Value| -> Option<(Inst, Value)> {
+                if self.uses[v.index()] != 1
+                    || self.span[v.index()].home >= SHARED
+                    || self.konst[v.index()].is_some()
+                {
+                    return None;
+                }
+                let ValueDef::Result(si, 0) = f.value_def(v) else {
+                    return None;
+                };
+                if self.no_code[si.index()] {
+                    return None;
+                }
+                let (idx, _) = scale_of(f, &self.konst, si)?;
+                Some((si, idx))
+            };
+            let (base, idx, scale_inst) = if let Some((si, idx)) = scaled(b) {
+                (a, idx, Some((b, si)))
+            } else if let Some((si, idx)) = scaled(a) {
+                (b, idx, Some((a, si)))
+            } else {
+                (a, b, None)
+            };
+            self.no_code[ai.index()] = true;
+            self.uses[addr.index()] = 0;
+            if let Some((sv, si)) = scale_inst {
+                self.no_code[si.index()] = true;
+                self.uses[sv.index()] = 0;
+            }
+            self.span[base.index()].last = self.span[base.index()].last.max(mem_ord);
+            self.span[idx.index()].last = self.span[idx.index()].last.max(mem_ord);
+        }
     }
 
     /// Marks the instructions whose results nothing uses, and which do nothing
@@ -736,6 +831,9 @@ impl Codegen {
             let ValueDef::Result(inst, 0) = f.value_def(Value::new(v as usize)) else {
                 continue;
             };
+            if self.no_code[inst.index()] {
+                continue;
+            }
             let pure = match *f.inst(inst) {
                 InstData::Iconst { .. }
                 | InstData::F64const { .. }
@@ -1892,24 +1990,55 @@ impl Codegen {
                 addr,
                 offset,
             } => {
-                let m = if let Some((slot, off)) = stack_addr_fold(f, addr, offset) {
-                    mem(RBP, self.slot_disp[slot.index()] + off)
-                } else {
-                    mem(self.reg_for(addr, RCX), offset)
-                };
-                if let Some(x) = self.xreg_of(result()) {
-                    self.asm.movsd_load(x, m);
-                    self.rax = self.avail;
+                if let Some((slot, off)) = stack_addr_fold(f, addr, offset) {
+                    let m = mem(RBP, self.slot_disp[slot.index()] + off);
+                    if let Some(x) = self.xreg_of(result()) {
+                        self.asm.movsd_load(x, m);
+                        self.rax = self.avail;
+                        return Ok(());
+                    }
+                    let (d, unread) = self.target(f, result());
+                    if access == ty || !signed {
+                        self.asm.movzx(size_of(access), d, m);
+                    } else {
+                        self.asm.movsx(size_of(access), d, m);
+                    }
+                    self.done(result(), d, unread);
                     return Ok(());
                 }
-                let (d, unread) = self.target(f, result());
-                let a = &mut self.asm;
-                if access == ty || !signed {
-                    a.movzx(size_of(access), d, m);
-                } else {
-                    a.movsx(size_of(access), d, m);
+                match self.folded_addr(f, addr, offset) {
+                    FoldedAddr::Base(base, disp) => {
+                        let m = mem(self.reg_for(base, RCX), disp);
+                        if let Some(x) = self.xreg_of(result()) {
+                            self.asm.movsd_load(x, m);
+                            self.rax = self.avail;
+                            return Ok(());
+                        }
+                        let (d, unread) = self.target(f, result());
+                        if access == ty || !signed {
+                            self.asm.movzx(size_of(access), d, m);
+                        } else {
+                            self.asm.movsx(size_of(access), d, m);
+                        }
+                        self.done(result(), d, unread);
+                    }
+                    FoldedAddr::Sib(base, idx, scale, disp) => {
+                        let b = self.reg_for(base, RCX);
+                        let i = self.reg_for(idx, RDX);
+                        if let Some(x) = self.xreg_of(result()) {
+                            self.asm.movsd_load_sib(x, b, i, scale, disp);
+                            self.rax = self.avail;
+                            return Ok(());
+                        }
+                        let (d, unread) = self.target(f, result());
+                        if access == ty || !signed {
+                            self.asm.movzx_sib(size_of(access), d, b, i, scale, disp);
+                        } else {
+                            self.asm.movsx_sib(size_of(access), d, b, i, scale, disp);
+                        }
+                        self.done(result(), d, unread);
+                    }
                 }
-                self.done(result(), d, unread);
             }
             InstData::Store {
                 access,
@@ -1932,30 +2061,69 @@ impl Codegen {
                     }
                     return Ok(());
                 }
-                if let Some(x) = self.xreg_of(value) {
-                    let base = self.reg_for(addr, RCX);
-                    self.asm.movsd_store(mem(base, offset), x);
-                    self.rax = self.avail;
-                    return Ok(());
-                }
-                let k = self.konst[value.index()];
-                // Not `rax` for the address if the value goes there.
-                let value_in_rax =
-                    k.is_none() && self.reg_of(value).is_none() && self.avail != Some(value);
-                let base = if self.avail == Some(addr) && value_in_rax {
-                    self.ld(RCX, addr);
-                    RCX
-                } else {
-                    self.reg_for(addr, RCX)
-                };
-                if let Some(c) = k {
-                    self.asm
-                        .mov_imm_sized(size_of(access), mem(base, offset), c);
-                    self.rax = self.avail;
-                } else {
-                    let src = self.reg_for(value, RAX);
-                    self.asm.mov_store(size_of(access), mem(base, offset), src);
-                    self.rax = if src == RAX { Some(value) } else { self.avail };
+                match self.folded_addr(f, addr, offset) {
+                    FoldedAddr::Base(base, disp) => {
+                        if let Some(x) = self.xreg_of(value) {
+                            let b = self.reg_for(base, RCX);
+                            self.asm.movsd_store(mem(b, disp), x);
+                            self.rax = self.avail;
+                            return Ok(());
+                        }
+                        let k = self.konst[value.index()];
+                        // Not `rax` for the address if the value goes there.
+                        let value_in_rax = k.is_none()
+                            && self.reg_of(value).is_none()
+                            && self.avail != Some(value);
+                        let b = if self.avail == Some(base) && value_in_rax {
+                            self.ld(RCX, base);
+                            RCX
+                        } else {
+                            self.reg_for(base, RCX)
+                        };
+                        if let Some(c) = k {
+                            self.asm.mov_imm_sized(size_of(access), mem(b, disp), c);
+                            self.rax = self.avail;
+                        } else {
+                            let src = self.reg_for(value, RAX);
+                            self.asm.mov_store(size_of(access), mem(b, disp), src);
+                            self.rax = if src == RAX { Some(value) } else { self.avail };
+                        }
+                    }
+                    FoldedAddr::Sib(base, idx, scale, disp) => {
+                        if let Some(x) = self.xreg_of(value) {
+                            let b = self.reg_for(base, RCX);
+                            let i = self.reg_for(idx, RDX);
+                            self.asm.movsd_store_sib(b, i, scale, disp, x);
+                            self.rax = self.avail;
+                            return Ok(());
+                        }
+                        let k = self.konst[value.index()];
+                        let value_in_rax = k.is_none()
+                            && self.reg_of(value).is_none()
+                            && self.avail != Some(value);
+                        let b = if self.avail == Some(base) && value_in_rax {
+                            self.ld(RCX, base);
+                            RCX
+                        } else {
+                            self.reg_for(base, RCX)
+                        };
+                        let i = if self.avail == Some(idx) && value_in_rax {
+                            self.ld(RDX, idx);
+                            RDX
+                        } else {
+                            self.reg_for(idx, RDX)
+                        };
+                        if let Some(c) = k {
+                            self.asm
+                                .mov_imm_sized_sib(size_of(access), b, i, scale, disp, c);
+                            self.rax = self.avail;
+                        } else {
+                            let src = self.reg_for(value, RAX);
+                            self.asm
+                                .mov_store_sib(size_of(access), b, i, scale, disp, src);
+                            self.rax = if src == RAX { Some(value) } else { self.avail };
+                        }
+                    }
                 }
             }
             InstData::StackAddr { slot: ss, offset } => {
@@ -2917,9 +3085,95 @@ impl Codegen {
             }
         }
     }
+    /// How a `Load`/`Store` addresses memory, after `fold_addrs`.
+    fn folded_addr(&self, f: &Function, addr: Value, offset: i32) -> FoldedAddr {
+        if self.konst[addr.index()].is_some() {
+            return FoldedAddr::Base(addr, offset);
+        }
+        let ValueDef::Result(ai, 0) = f.value_def(addr) else {
+            return FoldedAddr::Base(addr, offset);
+        };
+        if !self.no_code[ai.index()] {
+            return FoldedAddr::Base(addr, offset);
+        }
+        let InstData::Binary {
+            op: BinaryOp::Iadd,
+            args: [a, b],
+        } = *f.inst(ai)
+        else {
+            return FoldedAddr::Base(addr, offset);
+        };
+        if let Some((base, c)) = match (self.konst[a.index()], self.konst[b.index()]) {
+            (None, Some(c)) => Some((a, c)),
+            (Some(c), None) => Some((b, c)),
+            _ => None,
+        } {
+            return FoldedAddr::Base(base, offset + c);
+        }
+        let scaled = |v: Value| -> Option<(Value, u8)> {
+            if self.konst[v.index()].is_some() {
+                return None;
+            }
+            let ValueDef::Result(si, 0) = f.value_def(v) else {
+                return None;
+            };
+            if !self.no_code[si.index()] {
+                return None;
+            }
+            scale_of(f, &self.konst, si)
+        };
+        if let Some((idx, scale)) = scaled(b) {
+            FoldedAddr::Sib(a, idx, scale, offset)
+        } else if let Some((idx, scale)) = scaled(a) {
+            FoldedAddr::Sib(b, idx, scale, offset)
+        } else {
+            FoldedAddr::Sib(a, b, 0, offset)
+        }
+    }
 }
 
-/// Where a value is met, and its interval (`Codegen::span`).
+enum FoldedAddr {
+    Base(Value, i32),
+    Sib(Value, Value, u8, i32),
+}
+
+fn is_iadd(f: &Function, v: Value) -> bool {
+    matches!(
+        f.value_def(v),
+        ValueDef::Result(i, 0) if matches!(f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. })
+    )
+}
+
+/// If `inst` is `idx << 1|2|3` or `idx * 2|4|8` (with `idx` not a constant),
+/// returns `(idx, scale)` where `scale` is 1, 2, or 3.
+fn scale_of(f: &Function, konst: &[Option<i32>], inst: Inst) -> Option<(Value, u8)> {
+    let InstData::Binary { op, args: [x, y] } = *f.inst(inst) else {
+        return None;
+    };
+    match op {
+        BinaryOp::Ishl => {
+            if konst[x.index()].is_some() {
+                return None;
+            }
+            let c = konst[y.index()]? as u32 & 63;
+            matches!(c, 1..=3).then_some((x, c as u8))
+        }
+        BinaryOp::Imul => {
+            let (idx, c) = match (konst[x.index()], konst[y.index()]) {
+                (None, Some(c)) => (x, c),
+                (Some(c), None) => (y, c),
+                _ => return None,
+            };
+            match c {
+                2 => Some((idx, 1)),
+                4 => Some((idx, 2)),
+                8 => Some((idx, 3)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
 #[derive(Clone, Copy, Default)]
 struct Span {
     /// Where it is first met in layout order.

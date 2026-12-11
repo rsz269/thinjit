@@ -422,22 +422,42 @@ impl Asm {
         self.i32(disp);
     }
 
-    /// `lea r, [base + index << scale + disp]` in 32 or 64 bits; `index != RSP`.
-    pub fn lea_sib(&mut self, w: bool, dst: Gpr, base: Gpr, index: Gpr, scale: u8, disp: i32) {
+    /// One instruction with a SIB memory operand `[base + index << scale + disp]`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn op_sib(
+        &mut self,
+        prefix: u8,
+        w: bool,
+        byte_regs: bool,
+        opcode: &[u8],
+        reg: u8,
+        base: Gpr,
+        index: Gpr,
+        scale: u8,
+        disp: i32,
+    ) {
         debug_assert!(index != RSP && scale < 4);
         let mut t = [0u8; 16];
         let mut n = 0;
+        if prefix != 0 {
+            t[0] = prefix;
+            n = 1;
+        }
         let rex = 0x40
             | (w as u8) << 3
-            | ((dst.0 >> 3) & 1) << 2
+            | ((reg >> 3) & 1) << 2
             | ((index.0 >> 3) & 1) << 1
             | ((base.0 >> 3) & 1);
-        if rex != 0x40 {
+        let needs_byte_rex = byte_regs && (4..8).contains(&reg);
+        if rex != 0x40 || needs_byte_rex {
             t[n] = rex;
             n += 1;
         }
-        t[n] = 0x8d;
-        n += 1;
+        for &o in opcode {
+            t[n] = o;
+            n += 1;
+        }
         let b = base.0 & 7;
         let (md, dlen) = if disp == 0 && b != 5 {
             (0x00, 0)
@@ -446,7 +466,7 @@ impl Asm {
         } else {
             (0x80, 4)
         };
-        t[n] = md | (dst.0 & 7) << 3 | 4;
+        t[n] = md | (reg & 7) << 3 | 4;
         n += 1;
         t[n] = scale << 6 | (index.0 & 7) << 3 | b;
         n += 1;
@@ -460,6 +480,149 @@ impl Asm {
         let at = self.buf.len();
         self.buf.extend_from_slice(&t);
         self.buf.truncate(at + n);
+    }
+
+    /// `lea r, [base + index << scale + disp]` in 32 or 64 bits; `index != RSP`.
+    pub fn lea_sib(&mut self, w: bool, dst: Gpr, base: Gpr, index: Gpr, scale: u8, disp: i32) {
+        self.op_sib(0, w, false, &[0x8d], dst.0, base, index, scale, disp);
+    }
+
+    /// `movzx` from `[base + index << scale + disp]`.
+    pub fn movzx_sib(&mut self, from: Size, dst: Gpr, base: Gpr, index: Gpr, scale: u8, disp: i32) {
+        match from {
+            Size::S8 => self.op_sib(
+                0,
+                false,
+                false,
+                &[0x0f, 0xb6],
+                dst.0,
+                base,
+                index,
+                scale,
+                disp,
+            ),
+            Size::S16 => self.op_sib(
+                0,
+                false,
+                false,
+                &[0x0f, 0xb7],
+                dst.0,
+                base,
+                index,
+                scale,
+                disp,
+            ),
+            Size::S32 => self.op_sib(0, false, false, &[0x8b], dst.0, base, index, scale, disp),
+            Size::S64 => self.op_sib(0, true, false, &[0x8b], dst.0, base, index, scale, disp),
+        }
+    }
+
+    /// `movsx` from `[base + index << scale + disp]`.
+    pub fn movsx_sib(&mut self, from: Size, dst: Gpr, base: Gpr, index: Gpr, scale: u8, disp: i32) {
+        match from {
+            Size::S8 => self.op_sib(
+                0,
+                true,
+                false,
+                &[0x0f, 0xbe],
+                dst.0,
+                base,
+                index,
+                scale,
+                disp,
+            ),
+            Size::S16 => self.op_sib(
+                0,
+                true,
+                false,
+                &[0x0f, 0xbf],
+                dst.0,
+                base,
+                index,
+                scale,
+                disp,
+            ),
+            Size::S32 => self.op_sib(0, true, false, &[0x63], dst.0, base, index, scale, disp),
+            Size::S64 => self.op_sib(0, true, false, &[0x8b], dst.0, base, index, scale, disp),
+        }
+    }
+
+    /// `mov [base + index << scale + disp], src` of the size.
+    pub fn mov_store_sib(
+        &mut self,
+        size: Size,
+        base: Gpr,
+        index: Gpr,
+        scale: u8,
+        disp: i32,
+        src: Gpr,
+    ) {
+        match size {
+            Size::S8 => self.op_sib(0, false, true, &[0x88], src.0, base, index, scale, disp),
+            Size::S16 => self.op_sib(0x66, false, false, &[0x89], src.0, base, index, scale, disp),
+            Size::S32 => self.op_sib(0, false, false, &[0x89], src.0, base, index, scale, disp),
+            Size::S64 => self.op_sib(0, true, false, &[0x89], src.0, base, index, scale, disp),
+        }
+    }
+
+    /// `mov [base + index << scale + disp], imm` of the size.
+    pub fn mov_imm_sized_sib(
+        &mut self,
+        size: Size,
+        base: Gpr,
+        index: Gpr,
+        scale: u8,
+        disp: i32,
+        imm: i32,
+    ) {
+        match size {
+            Size::S8 => {
+                self.op_sib(0, false, false, &[0xc6], 0, base, index, scale, disp);
+                self.byte(imm as u8);
+            }
+            Size::S16 => {
+                self.op_sib(0x66, false, false, &[0xc7], 0, base, index, scale, disp);
+                self.buf.extend_from_slice(&(imm as u16).to_le_bytes());
+            }
+            Size::S32 => {
+                self.op_sib(0, false, false, &[0xc7], 0, base, index, scale, disp);
+                self.i32(imm);
+            }
+            Size::S64 => {
+                self.op_sib(0, true, false, &[0xc7], 0, base, index, scale, disp);
+                self.i32(imm);
+            }
+        }
+    }
+
+    /// `movsd xmm, [base + index << scale + disp]`.
+    pub fn movsd_load_sib(&mut self, dst: Xmm, base: Gpr, index: Gpr, scale: u8, disp: i32) {
+        self.op_sib(
+            0xf2,
+            false,
+            false,
+            &[0x0f, 0x10],
+            dst.0,
+            base,
+            index,
+            scale,
+            disp,
+        );
+    }
+
+    /// `movsd [base + index << scale + disp], xmm`.
+    pub fn movsd_store_sib(&mut self, base: Gpr, index: Gpr, scale: u8, disp: i32, src: Xmm) {
+        self.op_sib(
+            0xf2,
+            false,
+            false,
+            &[0x0f, 0x11],
+            src.0,
+            base,
+            index,
+            scale,
+            disp,
+        );
     }
 
     // ------------------------------------------------------------ integer arithmetic

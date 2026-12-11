@@ -2279,6 +2279,32 @@ fn max_register_arguments_int_and_float() {
     assert_eq!(got, want);
 }
 
+#[test]
+fn scaled_index_and_offset_address_folding() {
+    let mut m = Module::new();
+    // arr[i] = arr[i - 1] + arr[i + 1] via `ishl 3` + `iadd` + `load`/`store`.
+    let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        let off = b.ins().ishl_imm(p[1], 3);
+        let addr1 = b.ins().iadd(p[0], off);
+        let a = b.ins().load(I64, addr1, -8);
+        let off2 = b.ins().imul_imm(p[1], 8);
+        let addr2 = b.ins().iadd(p[0], off2);
+        let c = b.ins().load(I64, addr2, 8);
+        let sum = b.ins().iadd(a, c);
+        let off3 = b.ins().ishl_imm(p[1], 3);
+        let addr3 = b.ins().iadd(p[0], off3);
+        b.ins().store(sum, addr3, 0);
+        // Constant offset folding: `(p[0] + 16) + 8` -> `p[0] + 24`.
+        let p16 = b.ins().iadd_imm(p[0], 16);
+        let v = b.ins().load(I64, p16, 8);
+        b.ins().return_(&[v]);
+    });
+    let mut arr = [10i64, 20, 30, 40, 50];
+    let got = f(arr.as_mut_ptr() as i64, 3);
+    assert_eq!(arr[3], 80);
+    assert_eq!(got, 80);
+}
+
 /// A select between two constants compared with one of them, or with
 /// neither, or between equal constants: the comparison is the condition
 /// only in the first case.
