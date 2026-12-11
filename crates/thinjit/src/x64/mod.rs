@@ -106,9 +106,12 @@ pub struct Codegen {
     /// it is used, and its slot, which landing pads read it back from.
     pinned: Option<Value>,
     pinned_disp: i32,
-    /// Whether the function has landing pads, and so the pinned parameter a
-    /// slot.
+    /// Whether the function has landing pads or internal calls, and so the
+    /// pinned parameter needs a slot.
     pinned_saved: bool,
+    /// Whether the function calls any `CallConv::Internal` callee (which
+    /// clobbers callee-saved registers).
+    has_internal_calls: bool,
     frame: i32,
     /// Where the callee-saved registers are kept, if the function has a
     /// `try_call` (`CALLEE_SAVED`).
@@ -490,6 +493,8 @@ impl Codegen {
         let uses = &mut self.uses[..];
         self.calls.clear();
         self.try_calls.clear();
+        self.has_internal_calls = false;
+        let mut has_internal_calls = false;
         self.clobbers.clear();
         self.rdx_clobbers.clear();
         self.loops.clear();
@@ -634,20 +639,31 @@ impl Codegen {
                         slot_reads[slot.index()] += 1;
                         read_first[slot.index()] |= Some(b) == entry_block;
                     }
-                    InstData::Call { args, .. } => {
+                    InstData::Call { func, args } => {
                         calls.push(ord);
                         clobbers.push(ord);
+                        if f.func_ref(func).sig.call_conv == CallConv::Internal {
+                            try_calls.push(ord);
+                            has_internal_calls = true;
+                        }
                         record_arg_hints(f, args, None, ord, arg_hint);
                     }
-                    InstData::CallIndirect { callee, args, .. } => {
+                    InstData::CallIndirect { sig, callee, args } => {
                         calls.push(ord);
                         clobbers.push(ord);
+                        if f.sig_ref(sig).call_conv == CallConv::Internal {
+                            try_calls.push(ord);
+                            has_internal_calls = true;
+                        }
                         record_arg_hints(f, args, Some(callee), ord, arg_hint);
                     }
                     InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } => clobbers.push(ord),
-                    InstData::TryCall { args, dests, .. } => {
+                    InstData::TryCall { func, args, dests } => {
                         try_calls.push(ord);
                         clobbers.push(ord);
+                        if f.func_ref(func).sig.call_conv == CallConv::Internal {
+                            has_internal_calls = true;
+                        }
                         record_arg_hints(f, args, None, ord, arg_hint);
                         let TryDestsData { normal, pad } = f.try_dests(dests);
                         // Read after the call or at the landing pad, where no
@@ -657,13 +673,16 @@ impl Codegen {
                         }
                     }
                     InstData::TryCallIndirect {
+                        sig,
                         callee,
                         args,
                         dests,
-                        ..
                     } => {
                         try_calls.push(ord);
                         clobbers.push(ord);
+                        if f.sig_ref(sig).call_conv == CallConv::Internal {
+                            has_internal_calls = true;
+                        }
                         record_arg_hints(f, args, Some(callee), ord, arg_hint);
                         let TryDestsData { normal, pad } = f.try_dests(dests);
                         for &v in f.list(normal.args).iter().chain(f.list(pad.args)) {
@@ -773,6 +792,7 @@ impl Codegen {
             }
         }
         loops.truncate(merged);
+        self.has_internal_calls = has_internal_calls;
         self.fold_addrs(f);
         self.drop_unused(f);
     }
@@ -1770,16 +1790,20 @@ impl Codegen {
                 )
             })
         });
-        // The pinned parameter's slot, which only landing pads read.
-        self.pinned_saved = self.pinned.is_some() && has_pads;
+        // The pinned parameter's slot, read back at landing pads and after
+        // internal calls (which clobber callee-saved registers).
+        self.pinned_saved = self.pinned.is_some() && (has_pads || self.has_internal_calls);
         if self.pinned_saved {
             size += 8;
             check(size)?;
             self.pinned_disp = -size as i32;
         }
-        // A landing pad is reached with every register clobbered: then all of
-        // them are restored, as the caller expects.
-        if has_pads {
+        // `CallConv::Internal` saves no callee-saved registers. A `SystemV`
+        // function with a landing pad or an internal call must save all five,
+        // since either can clobber every register before returning to its caller.
+        if func.signature.call_conv == CallConv::Internal {
+            self.saved.clear();
+        } else if has_pads || self.has_internal_calls {
             self.saved.clear();
             self.saved.extend_from_slice(&CALLEE_SAVED);
         }
@@ -2254,9 +2278,20 @@ impl Codegen {
             }
             InstData::Call { func, args } => {
                 let ext = f.func_ref(func);
+                let internal = ext.sig.call_conv == CallConv::Internal;
+                if internal {
+                    self.sync_vars(f, true);
+                }
                 self.sync_xvars(f, true);
                 self.call(f, Target::Func(ext.id), &ext.sig, f.list(args), out)?;
-                self.sync_xvars(f, false);
+                if internal {
+                    if self.pinned_saved {
+                        self.asm.load64(RBX, mem(RBP, self.pinned_disp));
+                    }
+                    self.sync_vars(f, false);
+                } else {
+                    self.sync_xvars(f, false);
+                }
                 self.call_result(f, inst);
             }
             InstData::CallIndirect {
@@ -2265,9 +2300,20 @@ impl Codegen {
                 args,
             } => {
                 let s = f.sig_ref(sig);
+                let internal = s.call_conv == CallConv::Internal;
+                if internal {
+                    self.sync_vars(f, true);
+                }
                 self.sync_xvars(f, true);
                 self.call(f, Target::Value(target), s, f.list(args), out)?;
-                self.sync_xvars(f, false);
+                if internal {
+                    if self.pinned_saved {
+                        self.asm.load64(RBX, mem(RBP, self.pinned_disp));
+                    }
+                    self.sync_vars(f, false);
+                } else {
+                    self.sync_xvars(f, false);
+                }
                 self.call_result(f, inst);
             }
             InstData::TryCall { func, args, dests } => {
@@ -3002,9 +3048,16 @@ impl Codegen {
         let stub = self.asm.new_label();
         self.pads.push((self.asm.pos() as u32, stub));
         self.pad_stubs.push((stub, inst));
-        // (The doubles in `xmm` registers come back after the return address,
-        // which the landing pad is found by.)
-        self.sync_xvars(f, false);
+        // (Registers come back after the return address, which the landing pad
+        // is found by.)
+        if sig.call_conv == CallConv::Internal {
+            if self.pinned_saved {
+                self.asm.load64(RBX, mem(RBP, self.pinned_disp));
+            }
+            self.sync_vars(f, false);
+        } else {
+            self.sync_xvars(f, false);
+        }
         let params = f.block_params(normal.block);
         let returns = sig.returns.len();
         let args = f.list(normal.args);

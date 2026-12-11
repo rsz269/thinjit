@@ -2305,6 +2305,87 @@ fn scaled_index_and_offset_address_folding() {
     assert_eq!(got, 80);
 }
 
+#[test]
+fn internal_calling_convention() {
+    use thinjit::CallConv;
+    let mut m = Module::new();
+    let internal_sig = Signature::new(&[I64, I64], &[I64]).with_call_conv(CallConv::Internal);
+    let fib_id = m.declare_function("fib_internal", internal_sig.clone());
+
+    // Recursive `fib_internal(ctx, n) = fib(n) + ctx` with `pin_param(0)` and
+    // a hot variable (promoted to `r15`), called with `CallConv::Internal`.
+    let mut fib_fn = Function::new("fib_internal", internal_sig.clone());
+    {
+        let mut b = FunctionBuilder::new(&mut fib_fn);
+        let entry = b.create_block();
+        let base = b.create_block();
+        let rec = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.pin_param(0);
+        b.switch_to_block(entry);
+        let (ctx, n) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+        let v = b.declare_var(I64);
+        b.def_var(v, n);
+        let v1 = b.use_var(v);
+        let v2 = b.use_var(v);
+        let _ = b.ins().iadd(v1, v2);
+        let v3 = b.use_var(v);
+        let two = b.ins().iconst(I64, 2);
+        let is_base = b.ins().icmp(IntCC::Slt, v3, two);
+        b.ins().brif(is_base, base, &[], rec, &[]);
+
+        b.switch_to_block(base);
+        let r = b.ins().iadd(n, ctx);
+        b.ins().return_(&[r]);
+
+        b.switch_to_block(rec);
+        let self_ref = b.import_function(fib_id, internal_sig.clone());
+        let n1 = b.ins().iadd_imm(n, -1);
+        let c1 = b.ins().call(self_ref, &[ctx, n1]);
+        let r1 = b.inst_results(c1)[0];
+        let vn = b.use_var(v);
+        let n2 = b.ins().iadd_imm(vn, -2);
+        let c2 = b.ins().call(self_ref, &[ctx, n2]);
+        let r2 = b.inst_results(c2)[0];
+        let sum = b.ins().iadd(r1, r2);
+        let out = b.ins().isub(sum, ctx);
+        b.ins().return_(&[out]);
+    }
+    m.define_function(fib_id, &fib_fn).unwrap();
+
+    // SystemV wrapper called from Rust, calling `fib_internal`.
+    let wrapper_sig = Signature::new(&[I64, I64], &[I64]);
+    let wrap_id = m.declare_function("wrap", wrapper_sig.clone());
+    let mut wrap_fn = Function::new("wrap", wrapper_sig);
+    {
+        let mut b = FunctionBuilder::new(&mut wrap_fn);
+        let e = b.create_block();
+        b.append_block_params_for_function_params(e);
+        b.pin_param(0);
+        b.switch_to_block(e);
+        let (ctx, n) = (b.block_params(e)[0], b.block_params(e)[1]);
+        let fref = b.import_function(fib_id, internal_sig);
+        let c = b.ins().call(fref, &[ctx, n]);
+        let r = b.inst_results(c)[0];
+        // Also check `ctx` (pinned in `rbx`) survived the internal call.
+        let total = b.ins().iadd(r, ctx);
+        b.ins().return_(&[total]);
+    }
+    m.define_function(wrap_id, &wrap_fn).unwrap();
+    m.finalize().unwrap();
+
+    // SAFETY: `wrap` is SystemV `(i64, i64) -> i64` and `m` outlives the call.
+    let wrap: extern "C" fn(i64, i64) -> i64 =
+        unsafe { std::mem::transmute(m.get_function(wrap_id).unwrap()) };
+    fn fib(n: i64) -> i64 {
+        if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+    }
+    for (ctx, n) in [(7, 0), (7, 1), (10, 5), (-3, 10), (42, 12)] {
+        // fib_internal(ctx, n) = fib(n) + ctx; wrap adds ctx again.
+        assert_eq!((ctx, n, wrap(ctx, n)), (ctx, n, fib(n) + 2 * ctx));
+    }
+}
+
 /// A select between two constants compared with one of them, or with
 /// neither, or between equal constants: the comparison is the condition
 /// only in the first case.

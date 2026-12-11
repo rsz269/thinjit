@@ -186,12 +186,26 @@ impl fmt::Display for Type {
     }
 }
 
-/// The types of a function's parameters and results. The calling convention is
-/// the platform's C convention (System V on x86-64 Linux).
+/// The calling convention of a function.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum CallConv {
+    /// The platform's C convention (System V on x86-64 Linux): `rbx` and
+    /// `r12`–`r15` are callee-saved.
+    #[default]
+    SystemV,
+    /// An internal convention for functions called only from thinjit code:
+    /// no register is callee-saved, so callees save nothing in their prologue
+    /// or epilogue (even with `try_call`), while callers treat the call as
+    /// clobbering every register.
+    Internal,
+}
+
+/// The types of a function's parameters and results, and its calling convention.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Signature {
     pub params: Vec<Type>,
     pub returns: Vec<Type>,
+    pub call_conv: CallConv,
 }
 
 impl Signature {
@@ -199,7 +213,13 @@ impl Signature {
         Signature {
             params: params.to_vec(),
             returns: returns.to_vec(),
+            call_conv: CallConv::SystemV,
         }
+    }
+
+    pub fn with_call_conv(mut self, call_conv: CallConv) -> Signature {
+        self.call_conv = call_conv;
+        self
     }
 }
 

@@ -42,7 +42,7 @@ mod x64;
 pub use builder::{FunctionBuilder, InstBuilder, Variable};
 pub use compiled::{CompiledFunction, Compiler, Reloc, SrcSpan};
 pub use ir::{
-    Block, FloatCC, FuncId, FuncRef, Function, Inst, IntCC, SigRef, Signature, SourceLoc,
+    Block, CallConv, FloatCC, FuncId, FuncRef, Function, Inst, IntCC, SigRef, Signature, SourceLoc,
     StackSlot, Type, Value,
 };
 pub use module::Module;
