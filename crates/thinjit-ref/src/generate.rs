@@ -123,6 +123,13 @@ pub fn generate(
         // defined after it in the layout, so it does not put dominators first.
         let detour = (i > 0 && i < n - 1 && g.rng.below(6) == 0).then(|| {
             let x = b.create_block();
+            // Sometimes an unreachable block laid out before the detour,
+            // jumping to it, to exercise dominance-order checks.
+            if g.rng.below(4) == 0 {
+                let dead = b.create_block();
+                b.switch_to_block(dead);
+                b.ins().jump(x, &[]);
+            }
             b.switch_to_block(x);
             x
         });
@@ -667,8 +674,7 @@ impl Gen<'_> {
                 }
             }
             12 | 13 => {
-                // A store into the stack slot, or a load from it.
-                let base = b.ins().stack_addr(self.slot, 0);
+                // A store into the stack slot, or a load from it (via address or directly).
                 if self.rng.below(2) == 0 {
                     let t = self
                         .rng
@@ -681,27 +687,42 @@ impl Gen<'_> {
                         t
                     };
                     let off = self.rng.below(65 - access.bytes() as usize) as i32;
-                    match access {
-                        _ if access == t => b.ins().store(x, base, off),
-                        Type::I8 => b.ins().istore8(x, base, off),
-                        Type::I16 => b.ins().istore16(x, base, off),
-                        _ => b.ins().istore32(x, base, off),
-                    };
+                    if access == t && self.rng.below(4) == 0 {
+                        b.ins().stack_store(x, self.slot, off);
+                    } else {
+                        let base = b.ins().stack_addr(self.slot, 0);
+                        match access {
+                            _ if access == t => b.ins().store(x, base, off),
+                            Type::I8 => b.ins().istore8(x, base, off),
+                            Type::I16 => b.ins().istore16(x, base, off),
+                            _ => b.ins().istore32(x, base, off),
+                        };
+                    }
                 } else {
-                    let t = self.rng.pick(&[Type::I8, Type::I16, Type::I32, Type::I64]);
-                    let access = self
+                    let t = self
                         .rng
-                        .pick(&INTS[..=INTS.iter().position(|&i| i == t).unwrap()]);
+                        .pick(&[Type::I8, Type::I16, Type::I32, Type::I64, Type::F64]);
+                    let access = if t.is_int() {
+                        self.rng
+                            .pick(&INTS[..=INTS.iter().position(|&i| i == t).unwrap()])
+                    } else {
+                        t
+                    };
                     let off = self.rng.below(65 - access.bytes() as usize) as i32;
-                    let signed = self.rng.below(2) == 0;
-                    let r = match (access, signed) {
-                        _ if access == t => b.ins().load(t, base, off),
-                        (Type::I8, false) => b.ins().uload8(t, base, off),
-                        (Type::I8, true) => b.ins().sload8(t, base, off),
-                        (Type::I16, false) => b.ins().uload16(t, base, off),
-                        (Type::I16, true) => b.ins().sload16(t, base, off),
-                        (_, false) => b.ins().uload32(t, base, off),
-                        (_, true) => b.ins().sload32(t, base, off),
+                    let r = if access == t && self.rng.below(4) == 0 {
+                        b.ins().stack_load(t, self.slot, off)
+                    } else {
+                        let base = b.ins().stack_addr(self.slot, 0);
+                        let signed = self.rng.below(2) == 0;
+                        match (access, signed) {
+                            _ if access == t => b.ins().load(t, base, off),
+                            (Type::I8, false) => b.ins().uload8(t, base, off),
+                            (Type::I8, true) => b.ins().sload8(t, base, off),
+                            (Type::I16, false) => b.ins().uload16(t, base, off),
+                            (Type::I16, true) => b.ins().sload16(t, base, off),
+                            (_, false) => b.ins().uload32(t, base, off),
+                            (_, true) => b.ins().sload32(t, base, off),
+                        }
                     };
                     self.push(r);
                 }
