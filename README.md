@@ -2,15 +2,15 @@
 
 A small and simple compiler backend in Rust, built for compilation speed rather than code quality. It compiles an explicit, low-level SSA IR to x86-64 machine code in executable memory. It is meant as a pluggable JIT backend for things like dynamic-language runtimes. For easy integration its API follows Cranelift.
 
-It compiles 10–20 times faster than Cranelift, and its code runs about as fast as Cranelift's optimized code on large functions and up to a fifth slower on smaller ones. thinjit performs only cheap optimizations (below).
+It compiles 14–20 times faster than Cranelift, and its code runs about as fast as Cranelift's optimized code, or faster on large functions. thinjit performs only cheap optimizations (below).
 
-On random test functions (`compare`, 2026-12-10, on a performance core; the median of 3 runs). Cranelift's times include translating thinjit's IR into Cranelift's, about 5% of them:
+On random test functions (`compare`, 2026-12-11, on a performance core). Cranelift's times include translating thinjit's IR into Cranelift's, about 5% of them. Much of what these functions compute is never used, which thinjit gives no code since that day; real code gains less from that:
 
 | | 2000 small functions | 200 medium | 10 large |
 |---|---|---|---|
-| thinjit's compile time | 19.6 ms (79 ns per instruction) | 16.9 ms (98 ns) | 13.5 ms (111 ns) |
-| Cranelift's, unoptimized / optimized | 16× / 20× as long | 13× / 15× | 9.6× / 10.9× |
-| thinjit's code's run time, against Cranelift's optimized | 1.09× | 1.20× | 0.95× |
+| thinjit's compile time | 18.7 ms (75 ns per instruction) | 14.7 ms (85 ns) | 10.0 ms (83 ns) |
+| Cranelift's, unoptimized / optimized | 17× / 20× as long | 16× / 18× | 14× / 15× |
+| thinjit's code's run time, against Cranelift's optimized | 1.02× | 1.01× | 0.76× |
 
 A bytecode VM's 65 benchmarks take about 3% less time with thinjit than with Cranelift's optimized code (geometric mean, 2026-12-10; compiling included, in the background with Cranelift): 37 of them are faster, the slowest takes 1.3 times as long.
 
@@ -38,11 +38,12 @@ One pass over the blocks in layout order, after a prepass over the instructions 
 
 - **Computing in place.** A result is computed in its own register: `mov r13, r12; add r13, rbx`, or `lea r13, [r12 + 8]`. Operands are read straight from their registers, and loads and stores use the address's register as the base.
 - **Constants as immediates.** An `iconst` that fits in 32 bits makes no code; its uses take it as an immediate (`add r10, 31`, `cmp rbx, 7`, `mov qword ptr [rbp-16], 5`).
-- **Values in slots go through `rax`,** and the last result stays there: the next instruction takes it from `rax` instead of reloading it. A result read only by the next instruction, once, from `rax` or the flags, is never stored; nor is a result nothing reads.
-- **Flags reused.** A `brif` or `select` right after a comparison or an overflowing add, subtract or multiply uses the flags it left (`jl`, `jo`, `cmovo`); so does comparing such a bool with 0. A bool that only branches and selects read needs no `movzx`.
+- **Values in slots go through `rax`,** and the last result stays there: the next instruction takes it from `rax` instead of reloading it. A result read only by the next instruction, once, from `rax` or the flags, is never stored.
+- **Unused results.** An instruction whose result nothing reads, and which does nothing else, makes no code, nor does what is computed only for it.
+- **Flags reused.** A `brif` or `select` after a comparison or an overflowing add, subtract or multiply, with only loads, stores and constants between, uses the flags it left (`jl`, `jo`, `cmovo`); so does comparing such a bool with 0. A bool that only branches and selects read needs no `movzx`.
 - **Constants folded.** An add, compare or the like of two constants makes no code; its result is a constant too.
 - **Division by constants** is a shift, or a multiply by a magic number, never `idiv`. A quotient and a remainder of the same operands, side by side, share one division.
-- **Two-instruction patterns.** `x & c` compared with 0 is `test`. A constant is stored as an immediate. A jump table with one entry is a compare.
+- **Two-instruction patterns.** `x & c` compared with 0 is `test`. A constant is stored as an immediate. A jump table with one entry is a compare. A `select` by a bool of two constants 1, 2, 4 or 8 apart is a `lea`.
 
 ### Control flow and frames
 

@@ -389,6 +389,16 @@ impl Asm {
         self.op(0, w, false, &[0x8d], dst.0, Rm::M(src));
     }
 
+    /// `lea r64, [index << scale + disp]`.
+    pub fn lea_scaled(&mut self, dst: Gpr, index: Gpr, scale: u8, disp: i32) {
+        debug_assert!(index != RSP && scale < 4);
+        self.byte(0x48 | ((dst.0 >> 3) & 1) << 2 | ((index.0 >> 3) & 1) << 1);
+        self.byte(0x8d);
+        self.byte((dst.0 & 7) << 3 | 4);
+        self.byte(scale << 6 | (index.0 & 7) << 3 | 5); // SIB: no base
+        self.i32(disp);
+    }
+
     // ------------------------------------------------------------ integer arithmetic
 
     /// `op r, r/m` in 32 or 64 bits.
@@ -536,6 +546,11 @@ impl Asm {
     /// `movaps xmm, xmm`: a whole register, for a double that lives in one.
     pub fn movaps(&mut self, dst: Xmm, src: Xmm) {
         self.op(0, false, false, &[0x0f, 0x28], dst.0, src.into());
+    }
+
+    /// `xorps xmm, xmm`.
+    pub fn xorps(&mut self, dst: Xmm, src: Xmm) {
+        self.op(0, false, false, &[0x0f, 0x57], dst.0, src.into());
     }
 
     /// `movq xmm, r64`.
@@ -801,6 +816,11 @@ mod tests {
             enc(|a| a.movsxd_index4(RDX, R8, R9)),
             [0x4b, 0x63, 0x14, 0x88]
         ); // movsxd rdx, [r8+r9*4]
+        assert_eq!(
+            enc(|a| a.lea_scaled(R10, R9, 3, 11)),
+            [0x4e, 0x8d, 0x14, 0xcd, 0x0b, 0, 0, 0]
+        ); // lea r10, [r9*8+11]
+        assert_eq!(enc(|a| a.xorps(XMM0, XMM1)), [0x0f, 0x57, 0xc1]);
         assert_eq!(enc(|a| a.jmp_reg(RAX)), [0xff, 0xe0]);
         assert_eq!(
             enc(|a| a.xchg(Size::S64, mem(RCX, 0), RAX)),

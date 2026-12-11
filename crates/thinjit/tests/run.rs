@@ -2270,3 +2270,177 @@ fn a_constant_tested_before_its_definition() {
     });
     assert_eq!(f(5), 5);
 }
+
+/// A bool choosing between two constants 1, 2, 4 or 8 apart, and others: read
+/// again after, as a bool and as a number; from the flags alone; and made by
+/// comparing floats.
+#[test]
+fn selects_between_constants() {
+    let mut m = Module::new();
+    for (k1, k2) in [
+        (19i64, 11i64),
+        (1, 0),
+        (-1, -3),
+        (104, 100),
+        (11, 19),
+        (12, 3),
+        (i32::MAX as i64, i32::MIN as i64),
+    ] {
+        let f = jit!(
+            &mut m,
+            fn(i64, i64, f64) -> i64,
+            &[I64, I64, F64],
+            &[I64],
+            |b, p| {
+                let (a, z) = (b.ins().iconst(I64, k1), b.ins().iconst(I64, k2));
+                // A register with every bit in use, free again by the bool.
+                let slot = b.create_stack_slot(8);
+                let big = b.ins().imul_imm(p[0], 0x0123_4567_89ab_cdef);
+                let big = b.ins().bnot(big);
+                b.ins().stack_store(big, slot, 0);
+                // Read again as a bool by the branch, and as a number.
+                let c = b.ins().icmp(IntCC::Slt, p[0], p[1]);
+                let s = b.ins().select(c, a, z);
+                let n = b.ins().uextend(I64, c);
+                let (yes, no, done) = (b.create_block(), b.create_block(), b.create_block());
+                let r = b.append_block_param(done, I64);
+                b.ins().brif(c, yes, &[], no, &[]);
+                b.switch_to_block(yes);
+                let t = b.ins().imul_imm(n, 1000);
+                b.ins().jump(done, &[t]);
+                b.switch_to_block(no);
+                b.ins().jump(done, &[n]);
+                b.switch_to_block(done);
+                // Only in the flags.
+                let d = b.ins().icmp(IntCC::Eq, p[0], p[1]);
+                let u = b.ins().select(d, a, z);
+                // Of floats, where one half of the test is elsewhere in the bool.
+                let zero = b.ins().f64const(0.0);
+                let e = b.ins().fcmp(FloatCC::Ne, p[2], zero);
+                let w = b.ins().select(e, a, z);
+                let x = b.ins().uextend(I64, e);
+                let mut sum = r;
+                for v in [s, u, w, x] {
+                    sum = b.ins().imul_imm(sum, 31);
+                    sum = b.ins().iadd(sum, v);
+                }
+                b.ins().return_(&[sum]);
+            }
+        );
+        for (x, y, z) in [(1i64, 2i64, 0.0f64), (2, 1, 1.5), (3, 3, f64::NAN)] {
+            let pick = |c: bool| if c { k1 } else { k2 };
+            let mut want = if x < y { 1000 } else { 0i64 };
+            for v in [pick(x < y), pick(x == y), pick(z != 0.0), (z != 0.0) as i64] {
+                want = want.wrapping_mul(31).wrapping_add(v);
+            }
+            assert_eq!((k1, k2, x, f(x, y, z)), (k1, k2, x, want));
+        }
+    }
+}
+
+/// Results and parameters nothing reads, of every kind, among others that are
+/// read; and a comparison read after stores and loads, and after arithmetic,
+/// which changes the flags.
+#[test]
+fn unused_values() {
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64, f64) -> i64, &[I64, F64], &[I64], |b, p| {
+        let slot = b.create_stack_slot(8);
+        let next = b.create_block();
+        let ps: Vec<Value> = (0..6)
+            .map(|k| b.append_block_param(next, if k % 2 == 0 { I64 } else { F64 }))
+            .collect();
+        // A chain that ends in nothing, a pair of which half is read, a
+        // division of which the quotient is not.
+        let a = b.ins().imul_imm(p[0], 3);
+        let c = b.ins().iadd_imm(a, 1 << 40);
+        let c = b.ins().icmp_imm(IntCC::Slt, c, 9);
+        b.ins().select(c, a, p[0]);
+        let g = b.ins().fadd(p[1], p[1]);
+        b.ins().sqrt(g);
+        b.ins().stack_addr(slot, 0);
+        let (_, over) = b.ins().sadd_overflow(a, a);
+        let (sum, _) = b.ins().sadd_overflow(p[0], a);
+        let seven = b.ins().iconst(I64, 7);
+        b.ins().sdiv(sum, p[0]);
+        let rem = b.ins().srem(sum, seven);
+        let over = b.ins().uextend(I64, over);
+        b.ins().jump(next, &[sum, g, rem, p[1], over, g]);
+        b.switch_to_block(next);
+        // Only these two of the six are read.
+        let t = b.ins().imul_imm(ps[2], 100);
+        let d = b.ins().icmp_imm(IntCC::Sgt, t, 200);
+        b.ins().stack_store(t, slot, 0);
+        let back = b.ins().stack_load(I64, slot, 0);
+        let (yes, no) = (b.create_block(), b.create_block());
+        b.ins().brif(d, yes, &[], no, &[]);
+        b.switch_to_block(yes);
+        let e = b.ins().icmp_imm(IntCC::Eq, ps[4], 0);
+        let t = b.ins().iadd(back, ps[4]);
+        let (one, two) = (b.create_block(), b.create_block());
+        b.ins().brif(e, one, &[], two, &[]);
+        b.switch_to_block(one);
+        b.ins().return_(&[t]);
+        b.switch_to_block(two);
+        let t = b.ins().ineg(t);
+        b.ins().return_(&[t]);
+        b.switch_to_block(no);
+        let n = b.ins().iconst(I64, -1);
+        b.ins().return_(&[n]);
+    });
+    // 4x mod 7, times 100, where above 2; the sign from the overflow of 6x.
+    assert_eq!(
+        (f(5, 0.5), f(2, 0.5), f(4, 0.5), f(1 << 61, 0.5)),
+        (600, -1, -1, f(1 << 61, 9.5))
+    );
+}
+
+/// A call's result whose bits are a float, a call of an address in a register,
+/// and one of an address computed just before.
+#[test]
+fn calls_of_addresses_and_float_bits() {
+    extern "C" fn bits(x: i64) -> i64 {
+        (x as f64).to_bits() as i64
+    }
+    let mut m = Module::new();
+    let at = bits as *const () as i64;
+    let f = jit!(&mut m, fn(i64, i64) -> f64, &[I64, I64], &[F64], |b, p| {
+        let sig = b.import_signature(Signature::new(&[I64], &[I64]));
+        let call = b.ins().call_indirect(sig, p[1], &[p[0]]);
+        let r = b.inst_results(call)[0];
+        let x = b.ins().bitcast(F64, r);
+        let near = b.ins().iadd_imm(p[1], 0);
+        let call = b.ins().call_indirect(sig, near, &[r]);
+        let s = b.inst_results(call)[0];
+        let y = b.ins().bitcast(F64, s);
+        // The bits again, in a register by now.
+        let z = b.ins().bitcast(F64, s);
+        let t = b.ins().fadd(y, z);
+        let t = b.ins().fsub(t, x);
+        let i = b.ins().fcvt_to_sint(I64, x);
+        let i = b.ins().fcvt_from_sint(F64, i);
+        let t = b.ins().fadd(t, i);
+        // Read only as a float.
+        let call = b.ins().call_indirect(sig, p[1], &[p[0]]);
+        let r = b.inst_results(call)[0];
+        let x = b.ins().bitcast(F64, r);
+        let t = b.ins().fadd(t, x);
+        b.ins().return_(&[t]);
+    });
+    let want = 2.0 * (f64::to_bits(3.0) as f64) - 3.0 + 3.0 + 3.0;
+    assert_eq!(f(3, at), want);
+    // A float loaded into a variable.
+    let g = jit!(&mut m, fn(*const f64) -> f64, &[I64], &[F64], |b, p| {
+        let v = b.declare_var(F64);
+        let first = b.ins().load(F64, p[0], 0);
+        b.def_var(v, first);
+        let one = b.use_var(v);
+        let second = b.ins().load(F64, p[0], 8);
+        b.def_var(v, second);
+        let two = b.use_var(v);
+        let three = b.ins().fmul(one, two);
+        let three = b.ins().fadd(three, one);
+        b.ins().return_(&[three]);
+    });
+    assert_eq!(g([3.0, 5.0].as_ptr()), 18.0);
+}

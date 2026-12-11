@@ -130,6 +130,10 @@ pub struct Codegen {
     /// Each value's positions and interval, together so that a value's are
     /// in one cache line.
     span: Vec<Span>,
+    /// How many operands each value is, not counting those of instructions
+    /// that make no code because nothing uses their result (`drop_unused`).
+    /// A value with no uses has no place.
+    uses: Vec<u32>,
     /// Values whose place must be a slot: arguments of a `try_call`'s edges.
     slot_only: Vec<bool>,
     /// The position of each block's first instruction.
@@ -162,7 +166,9 @@ pub struct Codegen {
     /// The value `rax` holds (all 64 bits, as in its slot) at the end of the
     /// instruction just emitted, if known.
     rax: Option<Value>,
-    /// The same, during an instruction: what `rax` held when it started, until
+    /// The last value left only in `rax`, its register not written (`put`).
+    only_rax: Option<Value>,
+    /// The same as `rax`, during an instruction: what `rax` held when it started, until
     /// the instruction writes `rax` (an `ld` into it, or a call).
     avail: Option<Value>,
     /// The comparison just emitted and the condition its flags still hold.
@@ -292,6 +298,7 @@ impl Codegen {
             )));
         }
         self.skip = None;
+        self.only_rax = None;
         self.asm.clear();
         self.labels.clear();
         self.pads.clear();
@@ -383,7 +390,17 @@ impl Codegen {
                 if self.skip == Some(inst) {
                     self.skip = None;
                 } else {
+                    let flags = self.flags;
                     self.inst(func, inst, next, out)?;
+                    // Moves leave the flags alone.
+                    if let InstData::Load { .. }
+                    | InstData::Store { .. }
+                    | InstData::StackLoad { .. }
+                    | InstData::StackStore { .. }
+                    | InstData::Iconst { .. } = func.inst(inst)
+                    {
+                        self.flags = flags;
+                    }
                 }
                 self.ord += 1;
             }
@@ -454,6 +471,9 @@ impl Codegen {
         );
         self.slot_only.clear();
         self.slot_only.resize(n, false);
+        self.uses.clear();
+        self.uses.resize(n, 0);
+        let uses = &mut self.uses[..];
         self.calls.clear();
         self.try_calls.clear();
         self.clobbers.clear();
@@ -601,7 +621,10 @@ impl Codegen {
                     }
                     _ => {}
                 }
-                for_each_operand(f, inst, |v| at(v, ord, here, false));
+                for_each_operand(f, inst, |v| {
+                    at(v, ord, here, false);
+                    uses[v.index()] += 1;
+                });
                 for &r in f.inst_results(inst) {
                     at(r, ord, here, konst[r.index()].is_some());
                 }
@@ -661,6 +684,44 @@ impl Codegen {
             }
         }
         loops.truncate(merged);
+        self.drop_unused(f);
+    }
+
+    /// Marks the instructions whose results nothing uses, and which do nothing
+    /// else, as making no code. The last first, as one may leave an earlier
+    /// one's result unused.
+    fn drop_unused(&mut self, f: &Function) {
+        for &v in self.order.iter().rev() {
+            if self.uses[v as usize] != 0 {
+                continue;
+            }
+            let ValueDef::Result(inst, 0) = f.value_def(Value::new(v as usize)) else {
+                continue;
+            };
+            let pure = match *f.inst(inst) {
+                InstData::Iconst { .. }
+                | InstData::F64const { .. }
+                | InstData::Unary { .. }
+                | InstData::Convert { .. }
+                | InstData::Icmp { .. }
+                | InstData::Fcmp { .. }
+                | InstData::Select { .. }
+                | InstData::StackAddr { .. }
+                | InstData::StackLoad { .. } => true,
+                // A division may trap.
+                InstData::Binary { op, .. } => !matches!(
+                    op,
+                    BinaryOp::Sdiv | BinaryOp::Srem | BinaryOp::Udiv | BinaryOp::Urem
+                ),
+                InstData::Overflow { .. } => self.uses[f.inst_results(inst)[1].index()] == 0,
+                _ => false,
+            };
+            if pure {
+                self.no_code[inst.index()] = true;
+                let uses = &mut self.uses;
+                for_each_operand(f, inst, |x| uses[x.index()] -= 1);
+            }
+        }
     }
 
     /// Puts the result of a load of a variable that lives in a register in that
@@ -896,9 +957,10 @@ impl Codegen {
         let mut x_taken = [UNSEEN; 8];
         for &v in &order {
             let v = Value::new(v as usize);
-            // A constant, or already in a register: the pinned parameter, and
-            // what `alias_variables` placed.
-            if self.konst[v.index()].is_some()
+            // Never used, a constant, or already in a register: the pinned
+            // parameter, and what `alias_variables` placed.
+            if self.uses[v.index()] == 0
+                || self.konst[v.index()].is_some()
                 || self.reg[v.index()] != NO_REG
                 || self.xreg[v.index()] != NO_REG
             {
@@ -1114,14 +1176,12 @@ impl Codegen {
 
     /// `x` = double `v`.
     fn fload(&mut self, x: Xmm, v: Value) {
-        // In `rax` first: a value the next instruction takes from there is not
-        // written to its place at all (`unread`).
-        if self.avail == Some(v) {
-            return self.asm.movq_to_xmm(x, RAX);
-        }
         match self.xreg_of(v) {
             Some(r) if r != x => self.asm.movaps(x, r),
             Some(_) => {}
+            // In `rax` first: a value the next instruction takes from there
+            // is not written to its slot (`unread`).
+            None if self.avail == Some(v) => self.asm.movq_to_xmm(x, RAX),
             None => self.asm.movsd_load(x, slot!(self, v)),
         }
     }
@@ -1139,6 +1199,7 @@ impl Codegen {
         match self.xreg_of(v) {
             Some(r) if r != x => self.asm.movaps(r, x),
             Some(_) => {}
+            None if self.uses[v.index()] == 0 => {}
             None => self.asm.movsd_store(slot!(self, v), x),
         }
     }
@@ -1150,6 +1211,7 @@ impl Codegen {
             Some(g) => self.asm.mov_load(Size::S64, g, src),
             None => match self.xreg_of(v) {
                 Some(x) => self.asm.movq_to_xmm(x, src),
+                None if self.uses[v.index()] == 0 => {}
                 None => self.asm.store64(slot!(self, v), src),
             },
         }
@@ -1165,23 +1227,25 @@ impl Codegen {
     }
 
     /// Takes `r`, just computed in `rax`, as what `rax` holds; stores it to its
-    /// slot unless nothing will read the slot (`unread`).
+    /// place unless nothing will read that (`unread`).
     fn put(&mut self, f: &Function, r: Value) {
-        if !self.unread(f, r, false) {
+        if self.xreg_of(r).is_some() || !self.unread(f, r, false) {
             self.def(r, RAX);
+        } else {
+            self.only_rax = Some(r);
         }
         self.rax = Some(r);
     }
 
     /// Where to compute `r`, a result of the instruction being emitted: in its
-    /// register, unless the next instruction takes it from `rax` (`unread`)
-    /// or it has none; and whether it goes unread. A result's register is
-    /// never an operand's: their intervals meet at this instruction.
+    /// register if it has one, else in `rax`; and whether the next instruction
+    /// takes it from there (`unread`), so that it needs no slot written. A
+    /// result's register is never an operand's that is read after the result
+    /// is written (`dying`).
     fn target(&self, f: &Function, r: Value) -> (Gpr, bool) {
-        let unread = self.unread(f, r, false);
         match self.reg_of(r) {
-            Some(g) if !unread => (g, false),
-            _ => (RAX, unread),
+            Some(g) => (g, false),
+            None => (RAX, self.xreg_of(r).is_none() && self.unread(f, r, false)),
         }
     }
 
@@ -1327,7 +1391,8 @@ impl Codegen {
         match self.konst[v.index()] {
             Some(c) => self.asm.mov_imm32(true, reg, c),
             None if self.avail == Some(v) => {
-                if reg != RAX {
+                let there = self.reg_of(v) == Some(reg) && self.only_rax != Some(v);
+                if reg != RAX && !there {
                     self.asm.mov_load(Size::S64, reg, RAX);
                 }
             }
@@ -1559,10 +1624,10 @@ impl Codegen {
     ) -> Result<(), Error> {
         // `rax` stays as the last instruction left it until something writes it.
         self.avail = self.rax.take();
-        // Flags from a comparison just before, for this instruction only.
+        // Flags from a comparison before, if nothing has changed them since.
         let flags = self.flags.take();
-        if self.no_code[inst.index()] && !matches!(f.inst(inst), InstData::Iconst { .. }) {
-            // Folded: a constant now, with no code, as an `iconst`.
+        if self.no_code[inst.index()] {
+            // A constant that needs no code (`konst`), or nothing uses it.
             self.rax = self.avail;
             self.flags = flags;
             return Ok(());
@@ -1571,18 +1636,19 @@ impl Codegen {
         let result = || f.inst_results(inst)[0];
         match *f.inst(inst) {
             InstData::Iconst { ty, imm } => {
-                // Constants that fit in 32 bits have no slot (`konst`) and no
-                // code, so `rax` and the flags are unchanged.
-                self.rax = self.avail;
-                self.flags = flags;
-                if self.konst[result().index()].is_none() {
-                    let (d, unread) = self.target(f, result());
-                    self.asm.movabs(d, stored_const(ty, imm) as u64);
-                    self.done(result(), d, unread);
-                }
+                let (d, unread) = self.target(f, result());
+                self.asm.movabs(d, stored_const(ty, imm) as u64);
+                self.done(result(), d, unread);
             }
             InstData::F64const { bits } => {
-                a.movabs(RAX, bits);
+                if bits == 0
+                    && let Some(x) = self.xreg_of(result())
+                {
+                    self.asm.xorps(x, x);
+                    self.rax = self.avail;
+                    return Ok(());
+                }
+                self.asm.movabs(RAX, bits);
                 self.put(f, result());
             }
             InstData::Unary { op, arg } => {
@@ -1600,6 +1666,7 @@ impl Codegen {
                     self.ld(RAX, arg);
                 }
                 let src = self.fsrc(arg);
+                let fd = self.xreg_of(result()).unwrap_or(XMM0);
                 let a = &mut self.asm;
                 match op {
                     UnaryOp::Ineg => a.neg(w, RAX),
@@ -1607,8 +1674,8 @@ impl Codegen {
                     UnaryOp::Fneg => a.bit_clear_or_flip(true, RAX, 63),
                     UnaryOp::Fabs => a.bit_clear_or_flip(false, RAX, 63),
                     UnaryOp::Sqrt => {
-                        a.sse(0x51, XMM0, src);
-                        self.fdef(result(), XMM0);
+                        a.sse(0x51, fd, src);
+                        self.fdef(result(), fd);
                         return Ok(());
                     }
                     UnaryOp::Trunc | UnaryOp::Nearest | UnaryOp::Floor | UnaryOp::Ceil => {
@@ -1628,8 +1695,8 @@ impl Codegen {
                             UnaryOp::Ceil => 2,
                             _ => 3,
                         };
-                        a.roundsd(XMM0, src, 8 | mode);
-                        self.fdef(result(), XMM0);
+                        a.roundsd(fd, src, 8 | mode);
+                        self.fdef(result(), fd);
                         return Ok(());
                     }
                 }
@@ -1670,18 +1737,37 @@ impl Codegen {
                     }
                     ConvertOp::Ireduce | ConvertOp::Bitcast => {
                         let (d, unread) = self.target(f, result());
+                        if let Some(x) = self.xreg_of(result())
+                            && self.avail != Some(arg)
+                            && let Some(g) = self.reg_of(arg)
+                        {
+                            self.asm.movq_to_xmm(x, g);
+                            self.rax = self.avail;
+                            return Ok(());
+                        }
                         self.ld(d, arg);
                         self.done(result(), d, unread);
                     }
                     ConvertOp::FcvtFromSint => {
-                        self.ld_ext(size_of(from), true, RAX, arg);
-                        self.asm.cvtsi2sd(XMM0, RAX);
-                        self.fdef(result(), XMM0);
+                        let src = match from {
+                            Type::I64 => self.reg_for(arg, RAX),
+                            _ => {
+                                self.ld_ext(size_of(from), true, RAX, arg);
+                                RAX
+                            }
+                        };
+                        let x = self.xreg_of(result()).unwrap_or(XMM0);
+                        // The conversion leaves the register's other half, and
+                        // so waits for whoever wrote it last.
+                        self.asm.xorps(x, x);
+                        self.asm.cvtsi2sd(x, src);
+                        self.fdef(result(), x);
                     }
                     ConvertOp::FcvtToSint => {
                         let src = self.fsrc(arg);
-                        self.asm.cvttsd2si(ty == Type::I64, RAX, src);
-                        self.put(f, result());
+                        let (d, unread) = self.target(f, result());
+                        self.asm.cvttsd2si(ty == Type::I64, d, src);
+                        self.done(result(), d, unread);
                     }
                 }
             }
@@ -1724,14 +1810,37 @@ impl Codegen {
                 self.put(f, result());
             }
             InstData::Select { cond, args: [x, y] } => {
-                // `mov`s leave the flags alone.
                 let (d, unread) = self.target(f, result());
-                if let Some((v, c)) = flags
+                let on_flags = flags.is_some_and(|(v, _)| v == cond);
+                // Whether the bool is in its place, not only in the flags.
+                let Span { home, last, .. } = self.span[cond.index()];
+                let placed = !on_flags || home >= SHARED || last > self.ord;
+                if placed
+                    && let (Some(kx), Some(ky)) = (self.konst[x.index()], self.konst[y.index()])
+                    && let Some(scale) = [1, 2, 4, 8]
+                        .iter()
+                        .position(|&by| kx.checked_sub(ky) == Some(by))
+                    && let ValueDef::Result(by, 0) = f.value_def(cond)
+                    && matches!(f.inst(by), InstData::Icmp { .. } | InstData::Fcmp { .. })
+                    && self.konst[cond.index()].is_none()
+                {
+                    // One of two constants, by a bool: `c * scale + y`. Only
+                    // the bool's low byte may be set (`low_byte_only`).
+                    let at = self.held(cond);
+                    self.asm.movzx(Size::S8, d, at);
+                    self.asm.lea_scaled(d, d, scale as u8, ky);
+                    if d == RAX {
+                        self.avail = None;
+                    }
+                    self.flags = flags;
+                } else if let Some((v, c)) = flags
                     && v == cond
                 {
+                    // (`mov`s leave the flags alone.)
                     self.ld(d, x);
                     let y = self.rm(y, RCX);
                     self.asm.cmov(c.invert(), d, y);
+                    self.flags = flags;
                 } else {
                     let size = size_of(f.value_type(cond));
                     // Not `rax` for the condition if the result goes there.
@@ -2450,6 +2559,7 @@ impl Codegen {
                     match (self.reg_of(p), self.xreg_of(p)) {
                         (Some(g), _) => self.ld(g, x),
                         (_, Some(r)) => self.fload(r, x),
+                        _ if self.uses[p.index()] == 0 => {}
                         _ => self.move_to(slot!(self, p), x),
                     }
                 }
@@ -2493,8 +2603,20 @@ impl Codegen {
         match target {
             Target::Value(v) => {
                 self.avail = callee_in_rax;
-                self.ld(RAX, v);
-                self.asm.call(RAX);
+                let g = match self.reg_of(v) {
+                    // Not one an argument has taken: values live up to a call
+                    // keep out of those (`clobbers`).
+                    Some(g) if self.avail != Some(v) => {
+                        debug_assert!(!INT_ARGS.contains(&g));
+                        g
+                    }
+                    _ => {
+                        self.ld(RAX, v);
+                        RAX
+                    }
+                };
+                self.avail = None;
+                self.asm.call(g);
             }
             Target::Func(func) => {
                 let a = &mut self.asm;
