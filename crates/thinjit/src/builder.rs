@@ -401,16 +401,34 @@ impl InstBuilder<'_, '_> {
     }
 
     pub fn call(self, func: FuncRef, args: &[Value]) -> Inst {
-        let returns = self.b.func.func_ref(func).sig.returns.clone();
         let args = self.b.func.make_list(args);
-        self.b.append(InstData::Call { func, args }, &returns)
+        let ret = &self.b.func.func_ref(func).sig.returns;
+        if let [ty] = ret.as_slice() {
+            let ty = *ty;
+            self.b.append(InstData::Call { func, args }, &[ty])
+        } else if ret.is_empty() {
+            self.b.append(InstData::Call { func, args }, &[])
+        } else {
+            let returns = ret.clone();
+            self.b.append(InstData::Call { func, args }, &returns)
+        }
     }
 
     pub fn call_indirect(self, sig: SigRef, callee: Value, args: &[Value]) -> Inst {
-        let returns = self.b.func.sig_ref(sig).returns.clone();
         let args = self.b.func.make_list(args);
-        self.b
-            .append(InstData::CallIndirect { sig, callee, args }, &returns)
+        let ret = &self.b.func.sig_ref(sig).returns;
+        if let [ty] = ret.as_slice() {
+            let ty = *ty;
+            self.b
+                .append(InstData::CallIndirect { sig, callee, args }, &[ty])
+        } else if ret.is_empty() {
+            self.b
+                .append(InstData::CallIndirect { sig, callee, args }, &[])
+        } else {
+            let returns = ret.clone();
+            self.b
+                .append(InstData::CallIndirect { sig, callee, args }, &returns)
+        }
     }
 
     pub fn jump(self, block: Block, args: &[Value]) -> Inst {

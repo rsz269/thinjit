@@ -209,8 +209,12 @@ pub struct Codegen {
     /// zeroed slot read nowhere needs no code at all, and one the entry block
     /// writes first needs no zeroing, as the entry block runs first.
     slot_reads: Vec<u32>,
+    read_first: Vec<bool>,
     set_first: Vec<bool>,
     slot_ty: Vec<Option<Type>>,
+    /// Scratch for `br_table`: argument stubs and target labels.
+    jt_stubs: Vec<(Label, BlockCall)>,
+    jt_targets: Vec<Label>,
     /// The register a stack slot (a variable) lives in, or `NO_REG`.
     var_reg: Vec<u8>,
     /// The `xmm` register a stack slot holding a double lives in, or
@@ -531,7 +535,9 @@ impl Codegen {
         self.set_first.clear();
         self.set_first.resize(f.num_stack_slots(), false);
         // In the entry block: slots read there so far, before any write.
-        let mut read_first = vec![false; f.num_stack_slots()];
+        self.read_first.clear();
+        self.read_first.resize(f.num_stack_slots(), false);
+        let read_first = &mut self.read_first[..];
         let entry_block = f.layout().first().copied();
         self.slot_ty.clear();
         self.slot_ty.resize(f.num_stack_slots(), None);
@@ -2667,13 +2673,14 @@ impl Codegen {
                 l
             }
         };
-        let mut stubs = Vec::new();
+        let mut stubs = std::mem::take(&mut self.jt_stubs);
+        stubs.clear();
+        let mut targets = std::mem::take(&mut self.jt_targets);
+        targets.clear();
         let default = edge(self, jt.default, &mut stubs);
-        let targets: Vec<Label> = jt
-            .targets
-            .iter()
-            .map(|&c| edge(self, c, &mut stubs))
-            .collect();
+        for &c in &jt.targets {
+            targets.push(edge(self, c, &mut stubs));
+        }
         self.ld_ext(size_of(f.value_type(index)), false, RAX, index);
         if n <= 1 {
             // No table: the default, or a compare with 0.
@@ -2684,11 +2691,13 @@ impl Codegen {
             }
             a.jmp(default);
             self.avail = None;
-            for (l, c) in stubs {
+            for &(l, c) in &stubs {
                 self.asm.bind(l);
                 self.block_args(f, c);
                 self.asm.jmp(self.labels[c.block.index()]);
             }
+            self.jt_stubs = stubs;
+            self.jt_targets = targets;
             return Ok(());
         }
         let a = &mut self.asm;
@@ -2700,7 +2709,7 @@ impl Codegen {
         a.alu(true, Alu::Add, RAX, RCX);
         a.jmp_reg(RAX);
         self.avail = None;
-        for (l, c) in stubs {
+        for &(l, c) in &stubs {
             self.asm.bind(l);
             self.block_args(f, c);
             self.asm.jmp(self.labels[c.block.index()]);
@@ -2709,12 +2718,14 @@ impl Codegen {
         a.align(4);
         a.bind(start);
         let data_start = a.pos() as u32;
-        for t in targets {
+        for &t in &targets {
             a.table_entry(start, t);
         }
         if a.pos() as u32 > data_start {
             out.data.push((data_start, a.pos() as u32));
         }
+        self.jt_stubs = stubs;
+        self.jt_targets = targets;
         Ok(())
     }
 
