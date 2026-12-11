@@ -720,7 +720,9 @@ impl Codegen {
                 | InstData::Fcmp { .. }
                 | InstData::Select { .. }
                 | InstData::StackAddr { .. }
-                | InstData::StackLoad { .. } => true,
+                | InstData::StackLoad { .. }
+                | InstData::GetFramePointer
+                | InstData::GetStackPointer => true,
                 // A division may trap.
                 InstData::Binary { op, .. } => !matches!(
                     op,
@@ -731,6 +733,9 @@ impl Codegen {
             };
             if pure {
                 self.no_code[inst.index()] = true;
+                if let InstData::StackLoad { slot, .. } = *f.inst(inst) {
+                    self.slot_reads[slot.index()] -= 1;
+                }
                 let uses = &mut self.uses;
                 for_each_operand(f, inst, |x| uses[x.index()] -= 1);
             }
@@ -1665,6 +1670,7 @@ impl Codegen {
                     UnaryOp::Sqrt => {
                         self.asm.sse(0x51, fd, src);
                         self.fdef(result(), fd);
+                        self.rax = self.avail;
                     }
                     UnaryOp::Trunc | UnaryOp::Nearest | UnaryOp::Floor | UnaryOp::Ceil => {
                         if !self.sse41 {
@@ -1685,6 +1691,7 @@ impl Codegen {
                         };
                         self.asm.roundsd(fd, src, 8 | mode);
                         self.fdef(result(), fd);
+                        self.rax = self.avail;
                     }
                     UnaryOp::Ineg | UnaryOp::Bnot | UnaryOp::Fneg | UnaryOp::Fabs => {
                         unreachable!("handled above")
@@ -2524,14 +2531,18 @@ impl Codegen {
             .zip(params)
             .any(|(&x, &p)| x != p && params.contains(&x));
         if overlap {
-            for (n, &x) in args.iter().enumerate() {
-                self.move_to(mem(RBP, self.scratch_disp + 8 * n as i32), x);
+            for (n, (&x, &p)) in args.iter().zip(params).enumerate() {
+                if self.uses[p.index()] != 0 {
+                    self.move_to(mem(RBP, self.scratch_disp + 8 * n as i32), x);
+                }
             }
             for (n, &p) in params.iter().enumerate() {
-                self.asm
-                    .load64(RAX, mem(RBP, self.scratch_disp + 8 * n as i32));
-                self.avail = None;
-                self.def(p, RAX);
+                if self.uses[p.index()] != 0 {
+                    self.asm
+                        .load64(RAX, mem(RBP, self.scratch_disp + 8 * n as i32));
+                    self.avail = None;
+                    self.def(p, RAX);
+                }
             }
         } else {
             for (&x, &p) in args.iter().zip(params) {
