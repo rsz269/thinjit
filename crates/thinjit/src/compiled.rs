@@ -41,6 +41,7 @@ pub struct CompiledFunction {
     pub(crate) signature: Signature,
     pub(crate) code: Vec<u8>,
     pub(crate) relocs: Vec<Reloc>,
+    pub(crate) callees: Vec<(FuncId, Signature)>,
     pub(crate) srclocs: Vec<SrcSpan>,
     pub(crate) data: Vec<(u32, u32)>,
     pub(crate) landing_pads: Vec<(u32, u32)>,
@@ -52,6 +53,7 @@ impl CompiledFunction {
         self.name.clear();
         self.code.clear();
         self.relocs.clear();
+        self.callees.clear();
         self.srclocs.clear();
         self.data.clear();
         self.landing_pads.clear();

@@ -183,6 +183,20 @@ impl Module {
                 )));
             }
         }
+        for (callee, sig) in &compiled.callees {
+            let Some(cdecl) = self.decls.get(callee.index()) else {
+                return Err(Error::Define(format!(
+                    "%{} calls {callee}, which was not declared in this module",
+                    compiled.name
+                )));
+            };
+            if cdecl.sig != *sig {
+                return Err(Error::Define(format!(
+                    "%{} calls {} with signature {sig:?}, which differs from its declaration {:?}",
+                    compiled.name, cdecl.name, cdecl.sig
+                )));
+            }
+        }
         // Functions start 16-byte aligned.
         while !self.pending.len().is_multiple_of(16) {
             self.pending.push(0xcc);

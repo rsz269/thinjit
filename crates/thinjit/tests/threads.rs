@@ -193,4 +193,8 @@ fn install_checks_what_it_is_given() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("has no code"), "{err}");
+    // Code that calls a declared function with the wrong signature is rejected.
+    let wrong_callee = Compiler::new().compile(&scaled("a", 2, Some(b))).unwrap();
+    let err = m.install(a, &wrong_callee).unwrap_err().to_string();
+    assert!(err.contains("calls b with signature"), "{err}");
 }

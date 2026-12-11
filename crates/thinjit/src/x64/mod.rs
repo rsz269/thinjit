@@ -2648,6 +2648,9 @@ impl Codegen {
                 a.movabs(RAX, 0);
                 let offset = a.pos() as u32 - 8;
                 out.relocs.push(Reloc { offset, func });
+                if !out.callees.iter().any(|(id, s)| *id == func && s == sig) {
+                    out.callees.push((func, sig.clone()));
+                }
                 a.call_through_rax();
             }
         }
