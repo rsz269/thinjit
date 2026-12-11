@@ -239,8 +239,6 @@ impl Module {
         Ok(())
     }
 
-    /// The address of a finalized function, or of an external one; `None` if
-    /// it has not been finalized.
     /// The code of `compiled` as `install` writes it: each call of a function
     /// of the module through its cell (`call [rax]`), each of an external
     /// function direct (`call rax`). For listings. Panics if a callee is not
@@ -268,6 +266,8 @@ impl Module {
         }
     }
 
+    /// The address of a finalized function, or of an external one; `None` if
+    /// it has not been finalized.
     pub fn get_function(&self, id: FuncId) -> Option<*const u8> {
         let addr = self.decls[id.index()].cell.load(Ordering::Acquire);
         (addr != unresolved as *const () as usize).then_some(addr as *const u8)

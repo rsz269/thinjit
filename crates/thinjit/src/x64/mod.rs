@@ -91,8 +91,6 @@ const CALLEE_SAVED: [Gpr; 5] = [RBX, R12, R13, R14, R15];
 const NO_REG: u8 = u8::MAX;
 const FLOAT_ARGS: usize = 8;
 
-/// Temporary switches, to measure each improvement on its own:
-/// `THINJIT_OFF=fold,divconst` turns those off. Read once per process.
 /// A code generator, kept between functions to reuse its allocations.
 #[derive(Default)]
 pub struct Codegen {
@@ -336,14 +334,17 @@ impl Codegen {
                 self.asm.alu(false, Alu::Xor, g, g);
                 continue;
             }
+            if self.var_xreg[ss.index()] != NO_REG {
+                let x = Xmm(self.var_xreg[ss.index()]);
+                self.asm.xorps(x, x);
+                continue;
+            }
             let size = func.stack_slot_size(ss) as i32;
             for k in (0..size).step_by(8) {
                 self.asm
                     .mov_imm32(true, mem(RBP, self.slot_disp[ss.index()] + k), 0);
             }
         }
-        // Zeroed above: the doubles in `xmm` registers from their slots.
-        self.sync_xvars(func, false);
         let entry = func.layout()[0];
         let (mut ints, mut floats) = (0, 0);
         for &p in func.block_params(entry) {
@@ -1061,8 +1062,8 @@ impl Codegen {
             let cheap = free & allowed & !CALLEE_SAVED_BITS;
             let dying = if soonest == lo {
                 self.dying(f, v, |x| {
-                    // A register without a place in `REGS` is at 0, whose owner
-                    // it then is not.
+                    // Any register outside `REGS` (or `NO_REG`) maps to a slot
+                    // in `REG_NUMBER` whose `owner` cannot be `x`.
                     let r = REG_NUMBER[usize::from(self.reg[x.index()] & 15)];
                     (owner[r] == x && end[r] == lo && allowed & held & (1 << r) != 0).then_some(r)
                 })
@@ -1687,21 +1688,19 @@ impl Codegen {
                     }
                     self.done(result(), d, unread);
                     return Ok(());
-                } else if matches!(op, UnaryOp::Fneg | UnaryOp::Fabs) {
+                }
+                if matches!(op, UnaryOp::Fneg | UnaryOp::Fabs) {
                     self.ld(RAX, arg);
+                    self.asm.bit_clear_or_flip(op == UnaryOp::Fneg, RAX, 63);
+                    self.put(f, result());
+                    return Ok(());
                 }
                 let src = self.fsrc(arg);
                 let fd = self.xreg_of(result()).unwrap_or(XMM0);
-                let a = &mut self.asm;
                 match op {
-                    UnaryOp::Ineg => a.neg(w, RAX),
-                    UnaryOp::Bnot => a.not(w, RAX),
-                    UnaryOp::Fneg => a.bit_clear_or_flip(true, RAX, 63),
-                    UnaryOp::Fabs => a.bit_clear_or_flip(false, RAX, 63),
                     UnaryOp::Sqrt => {
-                        a.sse(0x51, fd, src);
+                        self.asm.sse(0x51, fd, src);
                         self.fdef(result(), fd);
-                        return Ok(());
                     }
                     UnaryOp::Trunc | UnaryOp::Nearest | UnaryOp::Floor | UnaryOp::Ceil => {
                         if !self.sse41 {
@@ -1720,12 +1719,13 @@ impl Codegen {
                             UnaryOp::Ceil => 2,
                             _ => 3,
                         };
-                        a.roundsd(fd, src, 8 | mode);
+                        self.asm.roundsd(fd, src, 8 | mode);
                         self.fdef(result(), fd);
-                        return Ok(());
+                    }
+                    UnaryOp::Ineg | UnaryOp::Bnot | UnaryOp::Fneg | UnaryOp::Fabs => {
+                        unreachable!("handled above")
                     }
                 }
-                self.put(f, result());
             }
             InstData::Binary { op, args: [x, y] } => self.binary(f, op, x, y, result()),
             InstData::Overflow { op, args: [x, y] } => {

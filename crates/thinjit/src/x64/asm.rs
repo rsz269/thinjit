@@ -473,13 +473,13 @@ impl Asm {
         self.op(0, w, false, &[0xd3], op as u8, r.into());
     }
 
-    /// `test r, r` of the size.
     /// `shl`, `shr` or `sar` `r, imm8` in 32 or 64 bits.
     pub fn shift_imm(&mut self, w: bool, op: Shift, r: Gpr, imm: u8) {
         self.op(0, w, false, &[0xc1], op as u8, r.into());
         self.byte(imm);
     }
 
+    /// `test r, r` of the size.
     pub fn test(&mut self, size: Size, a: Gpr, b: Gpr) {
         self.sized(size, &[0x84], &[0x85], b.0, a.into());
     }
