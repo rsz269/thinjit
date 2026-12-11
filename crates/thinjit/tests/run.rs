@@ -2202,6 +2202,83 @@ fn oversized_stack_frame_returns_unsupported() {
     assert!(matches!(err, thinjit::Error::Unsupported(_)), "{err}");
 }
 
+#[test]
+fn max_register_arguments_int_and_float() {
+    extern "C" fn combine(
+        i0: i64,
+        i1: i64,
+        i2: i64,
+        i3: i64,
+        i4: i64,
+        i5: i64,
+        f0: f64,
+        f1: f64,
+        f2: f64,
+        f3: f64,
+        f4: f64,
+        f5: f64,
+        f6: f64,
+        f7: f64,
+    ) -> f64 {
+        (i0 + i1 * 2 + i2 * 3 + i3 * 4 + i4 * 5 + i5 * 6) as f64
+            + f0
+            + f1 * 2.0
+            + f2 * 3.0
+            + f3 * 4.0
+            + f4 * 5.0
+            + f5 * 6.0
+            + f6 * 7.0
+            + f7 * 8.0
+    }
+    let sig = Signature::new(
+        &[
+            I64, I64, I64, I64, I64, I64, F64, F64, F64, F64, F64, F64, F64, F64,
+        ],
+        &[F64],
+    );
+    let mut m = Module::new();
+    let ext = m.declare_extern("combine", sig.clone(), combine as *const u8);
+    let id = m.declare_function("call_combine", sig.clone());
+    let mut func = Function::new("call_combine", sig.clone());
+    let mut b = FunctionBuilder::new(&mut func);
+    let e = b.create_block();
+    b.append_block_params_for_function_params(e);
+    b.switch_to_block(e);
+    let p: Vec<Value> = b.block_params(e).to_vec();
+    let fref = b.import_function(ext, sig);
+    // Rotate integer and float arguments to exercise parameter & call_args moves.
+    let c = b.ins().call(
+        fref,
+        &[
+            p[1], p[2], p[3], p[4], p[5], p[0], p[7], p[8], p[9], p[10], p[11], p[12], p[13], p[6],
+        ],
+    );
+    let r = b.inst_results(c)[0];
+    b.ins().return_(&[r]);
+    m.define_function(id, &func).unwrap();
+    m.finalize().unwrap();
+    // SAFETY: `call_combine` was finalized with this signature and `m` outlives the call.
+    let f: extern "C" fn(
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+    ) -> f64 = unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
+    let got = f(1, 2, 3, 4, 5, 6, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5);
+    let want = combine(2, 3, 4, 5, 6, 1, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 1.5);
+    assert_eq!(got, want);
+}
+
 /// A select between two constants compared with one of them, or with
 /// neither, or between equal constants: the comparison is the condition
 /// only in the first case.
