@@ -50,12 +50,15 @@ impl Verifier<'_> {
             self.error(None, format_args!("the function has no blocks"));
             return;
         };
-        let params: Vec<Type> = f
-            .block_params(entry)
-            .iter()
-            .map(|&v| f.value_type(v))
-            .collect();
-        if params != f.signature.params {
+        let entry_params = f.block_params(entry);
+        let sig_params = &f.signature.params;
+        if entry_params.len() != sig_params.len()
+            || entry_params
+                .iter()
+                .zip(sig_params)
+                .any(|(&v, &t)| f.value_type(v) != t)
+        {
+            let params: Vec<Type> = entry_params.iter().map(|&v| f.value_type(v)).collect();
             self.error(
                 None,
                 format_args!(
@@ -144,7 +147,13 @@ impl Verifier<'_> {
         }
     }
 
-    fn expect_args(&mut self, inst: Inst, what: &str, args: &[Value], types: &[Type]) {
+    fn expect_args(
+        &mut self,
+        inst: Inst,
+        what: impl std::fmt::Display,
+        args: &[Value],
+        types: &[Type],
+    ) {
         let mut all_valid = true;
         for &v in args {
             all_valid &= self.valid_value(inst, v);
@@ -152,8 +161,8 @@ impl Verifier<'_> {
         if !all_valid {
             return;
         }
-        let got: Vec<Type> = args.iter().map(|&v| self.ty(v)).collect();
-        if got != types {
+        if args.len() != types.len() || args.iter().zip(types).any(|(&v, &t)| self.ty(v) != t) {
+            let got: Vec<Type> = args.iter().map(|&v| self.ty(v)).collect();
             self.error(
                 Some(inst),
                 format_args!("{what} takes {types:?}, given {got:?}"),
@@ -188,12 +197,14 @@ impl Verifier<'_> {
         if f.layout()[0] == call.block {
             self.error(Some(inst), format_args!("branch to the entry block"));
         }
-        let types: Vec<Type> = f
-            .block_params(call.block)
-            .iter()
-            .map(|&v| f.value_type(v))
-            .collect();
-        if !types.starts_with(results) {
+        let bparams = f.block_params(call.block);
+        if bparams.len() < results.len()
+            || bparams
+                .iter()
+                .zip(results)
+                .any(|(&v, &t)| f.value_type(v) != t)
+        {
+            let types: Vec<Type> = bparams.iter().map(|&v| f.value_type(v)).collect();
             self.error(
                 Some(inst),
                 format_args!(
@@ -203,8 +214,28 @@ impl Verifier<'_> {
             );
             return;
         }
-        let what = call.block.to_string();
-        self.expect_args(inst, &what, f.list(call.args), &types[results.len()..]);
+        let args = f.list(call.args);
+        let rest = &bparams[results.len()..];
+        let mut all_valid = true;
+        for &v in args {
+            all_valid &= self.valid_value(inst, v);
+        }
+        if !all_valid {
+            return;
+        }
+        if args.len() != rest.len()
+            || args
+                .iter()
+                .zip(rest)
+                .any(|(&a, &p)| f.value_type(a) != f.value_type(p))
+        {
+            let types: Vec<Type> = rest.iter().map(|&v| f.value_type(v)).collect();
+            let got: Vec<Type> = args.iter().map(|&v| f.value_type(v)).collect();
+            self.error(
+                Some(inst),
+                format_args!("{} takes {types:?}, given {got:?}", call.block),
+            );
+        }
     }
 
     fn check_slot_access(&mut self, inst: Inst, slot: StackSlot, offset: i32, ty: Type) {
@@ -366,7 +397,7 @@ impl Verifier<'_> {
                     self.error(Some(inst), format_args!("{func} was not imported"));
                 } else {
                     let params = &f.func_ref(func).sig.params;
-                    self.expect_args(inst, &func.to_string(), f.list(args), params);
+                    self.expect_args(inst, func, f.list(args), params);
                 }
             }
             InstData::CallIndirect { sig, callee, args } => {
@@ -374,7 +405,7 @@ impl Verifier<'_> {
                 if sig.index() >= f.sigs.len() {
                     self.error(Some(inst), format_args!("{sig} was not imported"));
                 } else {
-                    self.expect_args(inst, &sig.to_string(), f.list(args), &f.sig_ref(sig).params);
+                    self.expect_args(inst, sig, f.list(args), &f.sig_ref(sig).params);
                 }
             }
             InstData::Jump { dest } => self.check_block_call(inst, dest),
@@ -398,7 +429,7 @@ impl Verifier<'_> {
                     self.error(Some(inst), format_args!("{func} was not imported"));
                 } else {
                     let sig = &f.func_ref(func).sig;
-                    self.expect_args(inst, &func.to_string(), f.list(args), &sig.params);
+                    self.expect_args(inst, func, f.list(args), &sig.params);
                     self.check_block_call_after(inst, normal, &sig.returns);
                 }
                 self.check_block_call(inst, pad);
@@ -417,7 +448,7 @@ impl Verifier<'_> {
                     self.error(Some(inst), format_args!("{sig} was not imported"));
                 } else {
                     let s = f.sig_ref(sig);
-                    self.expect_args(inst, &sig.to_string(), f.list(args), &s.params);
+                    self.expect_args(inst, sig, f.list(args), &s.params);
                     self.check_block_call_after(inst, normal, &s.returns);
                 }
                 self.check_block_call(inst, pad);
@@ -504,10 +535,14 @@ impl Verifier<'_> {
         for (n, &b) in rpo.iter().enumerate() {
             rpo_num[b] = n;
         }
+        let mut dests = Vec::new();
         let mut preds = vec![Vec::new(); nb];
         for &b in &rpo {
-            for s in succs(b) {
-                preds[s].push(b);
+            dests.clear();
+            let last = *f.block_insts(f.layout()[b]).last().unwrap();
+            f.branch_destinations(last, &mut dests);
+            for c in &dests {
+                preds[layout_index[c.block.index()]].push(b);
             }
         }
         let mut idom = vec![usize::MAX; nb];
@@ -552,15 +587,12 @@ impl Verifier<'_> {
             }
             b = idom[b];
         };
-        let mut uses = Vec::new();
         for (bi, &block) in f.layout().iter().enumerate() {
             if !visited[bi] {
                 continue; // unreachable code is not checked
             }
             for (n, &inst) in f.block_insts(block).iter().enumerate() {
-                uses.clear();
-                operands(f, inst, &mut uses);
-                for &v in &uses {
+                for_each_operand(f, inst, |v| {
                     let ok = match f.value_def(v) {
                         ValueDef::Param(b, _) => {
                             let db = layout_index[b.index()];
@@ -584,7 +616,7 @@ impl Verifier<'_> {
                             format_args!("{v} is used where its definition does not dominate"),
                         );
                     }
-                }
+                });
             }
         }
     }
