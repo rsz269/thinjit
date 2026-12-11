@@ -1339,48 +1339,6 @@ impl Codegen {
         uses == 1
     }
 
-    /// Whether every reader of the bool `v`, defined at `at` in the block
-    /// being emitted and used only there, looks at its low byte alone: a
-    /// branch or `select` on it, a narrow comparison or extension, or an
-    /// `and`, `or` or `xor` of bools whose result is read the same way (two
-    /// levels deep). Then `setcc` needs no `movzx`.
-    fn low_byte_only(&self, f: &Function, v: Value, at: usize, depth: u32) -> bool {
-        if self.span[v.index()].home >= SHARED || f.value_type(v) != Type::I8 {
-            return false;
-        }
-        let insts = f.block_insts(self.block.expect("in a block"));
-        // Positions count as `ord` does: `at` is `self.pos` at `self.ord`.
-        let last = self.span[v.index()].last;
-        let base = self.ord as i64 - self.pos as i64;
-        for (k, &i) in insts.iter().enumerate().skip(at + 1) {
-            if (base + k as i64) as u32 > last {
-                break;
-            }
-            let mut reads = false;
-            for_each_operand(f, i, |x| reads |= x == v);
-            if !reads {
-                continue;
-            }
-            let ok = match *f.inst(i) {
-                InstData::Brif { .. } | InstData::Icmp { .. } => true,
-                InstData::Select { cond, args: [x, y] } => cond == v && x != v && y != v,
-                InstData::Convert {
-                    op: ConvertOp::Uextend | ConvertOp::Sextend,
-                    ..
-                } => true,
-                InstData::Binary {
-                    op: BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor,
-                    ..
-                } if depth < 2 => self.low_byte_only(f, f.inst_results(i)[0], k, depth + 1),
-                _ => false,
-            };
-            if !ok {
-                return false;
-            }
-        }
-        true
-    }
-
     /// The next instruction in the block that makes code, and its place.
     fn next_code(&self, f: &Function) -> Option<(Inst, usize)> {
         let insts = f.block_insts(self.block.expect("in a block"));
@@ -1743,12 +1701,10 @@ impl Codegen {
                     OverflowOp::Smul => self.imul_v(w, d, y),
                 }
                 if !self.unread(f, rs[1], true) {
-                    let a = &mut self.asm;
-                    a.setcc(Cond::O, RCX);
-                    a.movzx(Size::S8, RCX, RCX);
+                    self.asm.setcc(Cond::O, RCX);
                     self.def(rs[1], RCX);
                 }
-                // `setcc`, `movzx` and `mov` leave the flags alone.
+                // `setcc` and `mov` leave the flags alone.
                 self.flags = Some((rs[1], Cond::O));
                 self.done(rs[0], d, unread);
             }
@@ -1817,12 +1773,7 @@ impl Codegen {
                     return Ok(());
                 }
                 let (d, unread) = self.target(f, result());
-                let low_byte = self.low_byte_only(f, result(), self.pos, 0);
-                let a = &mut self.asm;
-                a.setcc(c, d);
-                if !low_byte {
-                    a.movzx(Size::S8, d, d);
-                }
+                self.asm.setcc(c, d);
                 self.done(result(), d, unread);
             }
             InstData::Fcmp { cc, args: [x, y] } => {
@@ -1830,8 +1781,6 @@ impl Codegen {
                 // `eq` and `ne` combine two flags into the bool, then the flags
                 // are those of the combining `and` or `or`.
                 self.flags = float_cond(cc).map(|c| (result(), c));
-                let a = &mut self.asm;
-                a.movzx(Size::S8, RAX, RAX);
                 self.put(f, result());
             }
             InstData::Select { cond, args: [x, y] } => {
