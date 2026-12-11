@@ -488,6 +488,29 @@ impl Asm {
         }
     }
 
+    /// `op r/m, imm` of any size.
+    pub fn alu_imm_sized(&mut self, size: Size, op: Alu, dst: impl Into<Rm>, imm: i32) {
+        let rm = dst.into();
+        match size {
+            Size::S8 => {
+                let byte_rm = matches!(rm, Rm::R(r) if (4..8).contains(&r));
+                self.op(0, false, byte_rm, &[0x80], op.digit(), rm);
+                self.byte(imm as u8);
+            }
+            Size::S16 => {
+                if let Ok(imm8) = i8::try_from(imm as i16) {
+                    self.op(0x66, false, false, &[0x83], op.digit(), rm);
+                    self.byte(imm8 as u8);
+                } else {
+                    self.op(0x66, false, false, &[0x81], op.digit(), rm);
+                    self.buf.extend_from_slice(&(imm as u16).to_le_bytes());
+                }
+            }
+            Size::S32 => self.alu_imm(false, op, rm, imm),
+            Size::S64 => self.alu_imm(true, op, rm, imm),
+        }
+    }
+
     /// `imul r, r/m` in 32 or 64 bits.
     pub fn imul(&mut self, w: bool, dst: Gpr, src: impl Into<Rm>) {
         self.op(0, w, false, &[0x0f, 0xaf], dst.0, src.into());
@@ -803,6 +826,22 @@ mod tests {
             enc(|a| a.alu_imm(false, Alu::And, RCX, 7)),
             [0x83, 0xe1, 0x07]
         ); // and ecx, 7
+        assert_eq!(
+            enc(|a| a.alu_imm_sized(Size::S8, Alu::Cmp, RAX, 5)),
+            [0x80, 0xf8, 5]
+        ); // cmp al, 5
+        assert_eq!(
+            enc(|a| a.alu_imm_sized(Size::S8, Alu::Cmp, RSI, 5)),
+            [0x40, 0x80, 0xfe, 5]
+        ); // cmp sil, 5
+        assert_eq!(
+            enc(|a| a.alu_imm_sized(Size::S16, Alu::Cmp, RAX, 5)),
+            [0x66, 0x83, 0xf8, 5]
+        ); // cmp ax, 5
+        assert_eq!(
+            enc(|a| a.alu_imm_sized(Size::S16, Alu::Cmp, RAX, 1000)),
+            [0x66, 0x81, 0xf8, 0xe8, 0x03]
+        ); // cmp ax, 1000
         assert_eq!(
             enc(|a| a.alu_imm(true, Alu::Sub, Gpr(4), 4096)),
             [0x48, 0x81, 0xec, 0x00, 0x10, 0x00, 0x00]

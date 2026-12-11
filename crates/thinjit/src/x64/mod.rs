@@ -2541,23 +2541,16 @@ impl Codegen {
     }
 
     /// Sets the flags for `x cc y`.
-    fn int_compare(&mut self, f: &Function, cc: IntCC, x: Value, y: Value) {
+    fn int_compare(&mut self, f: &Function, _cc: IntCC, x: Value, y: Value) {
         let ty = f.value_type(x);
+        let xr = self.reg_for(x, RAX);
         if ty.bits() < 32 {
             let size = size_of(ty);
-            self.ld_ext(size, cc.is_signed(), RAX, x);
             match self.konst[y.index()] {
-                Some(c) => {
-                    let c = extend(c as i64, size, cc.is_signed()) as i32;
-                    self.asm.alu_imm(false, Alu::Cmp, RAX, c);
-                }
-                None => {
-                    self.ld_ext(size, cc.is_signed(), RCX, y);
-                    self.asm.alu(false, Alu::Cmp, RAX, RCX);
-                }
+                Some(c) => self.asm.alu_imm_sized(size, Alu::Cmp, xr, c),
+                None => self.asm.alu_sized(size, Alu::Cmp, xr, self.held(y)),
             }
         } else {
-            let xr = self.reg_for(x, RAX);
             self.alu_v(ty == Type::I64, Alu::Cmp, xr, y);
         }
     }
