@@ -2155,6 +2155,57 @@ fn unreachable_block_does_not_break_dom_order() {
     }
 }
 
+/// An unreachable block does not make the allocator widen every value over
+/// every loop: a loop through twelve blocks, each defining a value the next
+/// one reads, needs no more frame with an unreachable block than without.
+/// (Widened over the loop, the twelve values would all be live at once, and
+/// some would go to the frame.)
+#[test]
+fn an_unreachable_block_costs_no_registers() {
+    use thinjit::Compiler;
+    fn build(dead: bool) -> Function {
+        let sig = Signature::new(&[I64], &[I64]);
+        let mut func = Function::new("f", sig);
+        let mut b = FunctionBuilder::new(&mut func);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        let head = b.create_block();
+        let i = b.append_block_param(head, I64);
+        let blocks: Vec<_> = (0..12).map(|_| b.create_block()).collect();
+        let out = b.create_block();
+        b.switch_to_block(entry);
+        let x = b.block_params(entry)[0];
+        b.ins().jump(head, &[x]);
+        if dead {
+            let d = b.create_block();
+            b.switch_to_block(d);
+            b.ins().jump(blocks[3], &[]);
+        }
+        b.switch_to_block(head);
+        let mut t = b.ins().iadd_imm(i, 1);
+        b.ins().jump(blocks[0], &[]);
+        for (k, &blk) in blocks.iter().enumerate() {
+            b.switch_to_block(blk);
+            t = b.ins().imul_imm(t, 3 + k as i64);
+            if k + 1 < blocks.len() {
+                b.ins().jump(blocks[k + 1], &[]);
+            }
+        }
+        let next = b.ins().iadd_imm(i, -1);
+        let more = b.ins().icmp_imm(IntCC::Sgt, next, 0);
+        b.ins().brif(more, head, &[next], out, &[]);
+        b.switch_to_block(out);
+        let r = b.ins().iadd(t, i);
+        b.ins().return_(&[r]);
+        func
+    }
+    let frames = [false, true].map(|dead| {
+        let code = Compiler::new().compile(&build(dead)).unwrap();
+        code.frame_size()
+    });
+    assert_eq!(frames[1], frames[0]);
+}
+
 #[test]
 fn pin_param_validation_and_unused() {
     // Out-of-bounds pinned parameter fails verification.

@@ -748,6 +748,9 @@ impl Codegen {
                     } => then_dest.block != else_dest.block,
                     _ => false,
                 };
+                // A block reached only from blocks it dominates, or not at
+                // all, marks nothing (`dom_order`).
+                let reached = Some(b) == entry_block || entered[b.index()] & 1 != 0;
                 for_each_target(f, inst, |c| {
                     for (n, &p) in f.block_params(c.block).iter().enumerate() {
                         at(p, ord, SHARED, false);
@@ -760,23 +763,28 @@ impl Codegen {
                     // from one at or after it.
                     if start != UNSEEN {
                         loops.push((start, ord));
-                        entered[c.block.index()] |= 2;
-                    } else {
+                        if reached {
+                            entered[c.block.index()] |= 2;
+                        }
+                    } else if reached {
                         entered[c.block.index()] |= 1;
                     }
                 });
             }
         }
-        // Dominators come first in the layout if every block after the entry
-        // is entered from a block laid out before it (by induction over the
-        // layout: a block's dominator also dominates its earlier predecessor,
-        // and every block is reachable). An unreachable block (`e == 0`) would
-        // break the induction by marking a later block as entered from before.
+        // Dominators come first in the layout if every reachable block after
+        // the entry is entered from a reachable block laid out before it (by
+        // induction over the layout: a block's dominator also dominates its
+        // earlier predecessor). Only blocks entered from the entry, through
+        // blocks laid out in order, mark the blocks they branch to; one
+        // marked by none (`e == 0`) is unreachable, and does not count. One
+        // marked only from after it (`e == 2`) may be reachable, and fails
+        // the test.
         self.dom_order = f
             .layout()
             .iter()
             .skip(1)
-            .all(|b| self.entered[b.index()] & 1 != 0);
+            .all(|b| self.entered[b.index()] != 2);
         // Overlapping loops merged, in order.
         loops.sort_unstable();
         self.back_edges.clear();
