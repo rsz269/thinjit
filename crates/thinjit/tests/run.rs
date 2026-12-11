@@ -2155,6 +2155,41 @@ fn unreachable_block_does_not_break_dom_order() {
     }
 }
 
+#[test]
+fn pin_param_validation_and_unused() {
+    // Out-of-bounds pinned parameter fails verification.
+    let mut f = Function::new("oob", Signature::new(&[I64], &[I64]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let e = b.create_block();
+    b.append_block_params_for_function_params(e);
+    b.pin_param(1);
+    b.switch_to_block(e);
+    let x = b.block_params(e)[0];
+    b.ins().return_(&[x]);
+    let err = thinjit::verify(&f).unwrap_err();
+    assert!(err.contains("pinned parameter 1 is out of range"), "{err}");
+
+    // Float pinned parameter fails verification.
+    let mut f = Function::new("flt", Signature::new(&[F64], &[F64]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let e = b.create_block();
+    b.append_block_params_for_function_params(e);
+    b.pin_param(0);
+    b.switch_to_block(e);
+    let x = b.block_params(e)[0];
+    b.ins().return_(&[x]);
+    let err = thinjit::verify(&f).unwrap_err();
+    assert!(err.contains("expected an integer"), "{err}");
+
+    // Unused pinned integer parameter compiles and runs cleanly.
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        b.pin_param(0);
+        b.ins().return_(&[p[1]]);
+    });
+    assert_eq!(f(10, 42), 42);
+}
+
 /// A select between two constants compared with one of them, or with
 /// neither, or between equal constants: the comparison is the condition
 /// only in the first case.

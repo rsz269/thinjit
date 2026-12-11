@@ -64,6 +64,22 @@ impl Verifier<'_> {
                 ),
             );
         }
+        if let Some(n) = f.pinned {
+            match f.signature.params.get(n) {
+                None => self.error(
+                    None,
+                    format_args!(
+                        "pinned parameter {n} is out of range ({} parameters)",
+                        f.signature.params.len()
+                    ),
+                ),
+                Some(ty) if !ty.is_int() => self.error(
+                    None,
+                    format_args!("pinned parameter {n} is {ty}, expected an integer"),
+                ),
+                _ => {}
+            }
+        }
         for (bi, &block) in f.layout().iter().enumerate() {
             let insts = f.block_insts(block);
             match insts.last() {

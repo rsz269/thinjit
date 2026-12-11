@@ -936,8 +936,8 @@ impl Codegen {
         // The pinned parameter has `rbx` (`REGS[2]`) to itself.
         self.pinned = f
             .pinned
-            .map(|n| f.block_params(f.layout()[0])[n])
-            .filter(|p| self.span[p.index()].first != UNSEEN);
+            .and_then(|n| entry_params.get(n).copied())
+            .filter(|&p| f.value_type(p).is_int() && self.uses[p.index()] > 0);
         if let Some(p) = self.pinned {
             self.reg[p.index()] = RBX.0;
             free &= !(1 << 2);
