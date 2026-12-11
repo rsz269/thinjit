@@ -117,8 +117,17 @@ impl Verifier<'_> {
         self.func.value_type(v)
     }
 
+    fn valid_value(&mut self, inst: Inst, v: Value) -> bool {
+        if v.index() >= self.func.num_values() {
+            self.error(Some(inst), format_args!("{v} does not exist"));
+            false
+        } else {
+            true
+        }
+    }
+
     fn expect(&mut self, inst: Inst, v: Value, ty: Type) {
-        if self.ty(v) != ty {
+        if self.valid_value(inst, v) && self.ty(v) != ty {
             self.error(
                 Some(inst),
                 format_args!("{v} is {}, expected {ty}", self.ty(v)),
@@ -127,7 +136,7 @@ impl Verifier<'_> {
     }
 
     fn expect_int(&mut self, inst: Inst, v: Value) {
-        if !self.ty(v).is_int() {
+        if self.valid_value(inst, v) && !self.ty(v).is_int() {
             self.error(
                 Some(inst),
                 format_args!("{v} is {}, expected an integer", self.ty(v)),
@@ -136,6 +145,13 @@ impl Verifier<'_> {
     }
 
     fn expect_args(&mut self, inst: Inst, what: &str, args: &[Value], types: &[Type]) {
+        let mut all_valid = true;
+        for &v in args {
+            all_valid &= self.valid_value(inst, v);
+        }
+        if !all_valid {
+            return;
+        }
         let got: Vec<Type> = args.iter().map(|&v| self.ty(v)).collect();
         if got != types {
             self.error(
@@ -229,6 +245,10 @@ impl Verifier<'_> {
                 }
             }
             InstData::Binary { op, args: [a, b] } => {
+                if !self.valid_value(inst, a) {
+                    self.valid_value(inst, b);
+                    return;
+                }
                 if op.is_float() {
                     self.expect(inst, a, Type::F64);
                 } else {
@@ -237,6 +257,10 @@ impl Verifier<'_> {
                 self.expect(inst, b, self.ty(a));
             }
             InstData::Overflow { args: [a, b], .. } => {
+                if !self.valid_value(inst, a) {
+                    self.valid_value(inst, b);
+                    return;
+                }
                 if !matches!(self.ty(a), Type::I32 | Type::I64) {
                     self.error(
                         Some(inst),
@@ -246,6 +270,9 @@ impl Verifier<'_> {
                 self.expect(inst, b, self.ty(a));
             }
             InstData::Convert { op, ty, arg } => {
+                if !self.valid_value(inst, arg) {
+                    return;
+                }
                 let from = self.ty(arg);
                 let ok = match op {
                     ConvertOp::Uextend | ConvertOp::Sextend => {
@@ -266,6 +293,10 @@ impl Verifier<'_> {
                 }
             }
             InstData::Icmp { args: [a, b], .. } => {
+                if !self.valid_value(inst, a) {
+                    self.valid_value(inst, b);
+                    return;
+                }
                 self.expect_int(inst, a);
                 self.expect(inst, b, self.ty(a));
             }
@@ -275,6 +306,10 @@ impl Verifier<'_> {
             }
             InstData::Select { cond, args: [a, b] } => {
                 self.expect_int(inst, cond);
+                if !self.valid_value(inst, a) {
+                    self.valid_value(inst, b);
+                    return;
+                }
                 self.expect(inst, b, self.ty(a));
             }
             InstData::Load {
@@ -294,6 +329,9 @@ impl Verifier<'_> {
                 ..
             } => {
                 self.expect(inst, addr, Type::I64);
+                if !self.valid_value(inst, value) {
+                    return;
+                }
                 let ty = self.ty(value);
                 let ok =
                     access == ty || (ty.is_int() && access.is_int() && access.bits() < ty.bits());
@@ -318,7 +356,11 @@ impl Verifier<'_> {
                 value,
                 slot,
                 offset,
-            } => self.check_slot_access(inst, slot, offset, self.ty(value)),
+            } => {
+                if self.valid_value(inst, value) {
+                    self.check_slot_access(inst, slot, offset, self.ty(value));
+                }
+            }
             InstData::Call { func, args } => {
                 if func.index() >= f.func_refs.len() {
                     self.error(Some(inst), format_args!("{func} was not imported"));
@@ -387,7 +429,9 @@ impl Verifier<'_> {
             }
             InstData::AtomicStore { value, addr } | InstData::AtomicRmw { value, addr, .. } => {
                 self.expect(inst, addr, Type::I64);
-                self.check_atomic_type(inst, self.ty(value));
+                if self.valid_value(inst, value) {
+                    self.check_atomic_type(inst, self.ty(value));
+                }
             }
             InstData::AtomicCas {
                 addr,
@@ -395,6 +439,10 @@ impl Verifier<'_> {
                 replacement,
             } => {
                 self.expect(inst, addr, Type::I64);
+                if !self.valid_value(inst, expected) {
+                    self.valid_value(inst, replacement);
+                    return;
+                }
                 self.check_atomic_type(inst, self.ty(expected));
                 self.expect(inst, replacement, self.ty(expected));
             }
@@ -731,5 +779,16 @@ mod tests {
         func.try_dests.clear();
         let err = verify(&func).unwrap_err();
         assert!(err.contains("td0 does not exist"), "{err}");
+    }
+
+    #[test]
+    fn an_out_of_range_value_fails_verification() {
+        let mut func = Function::new("f", Signature::new(&[], &[Type::I64]));
+        let mut b = FunctionBuilder::new(&mut func);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        b.ins().return_(&[Value::from_index(99)]);
+        let err = verify(&func).unwrap_err();
+        assert!(err.contains("v99 does not exist"), "{err}");
     }
 }
