@@ -2194,11 +2194,28 @@ impl Codegen {
                 }
                 let (d, unread) = self.target(f, r);
                 let (x, y) = if commutes(op) {
-                    self.ordered(d, x, y)
+                    let (x, y) = self.ordered(d, x, y);
+                    if self.konst[x.index()].is_some() && self.konst[y.index()].is_none() {
+                        (y, x)
+                    } else {
+                        (x, y)
+                    }
                 } else {
                     (x, y)
                 };
                 match (op, self.konst[y.index()], self.reg_of(x), self.reg_of(y)) {
+                    (BinaryOp::Band, Some(0), _, _) => {
+                        self.asm.alu(false, Alu::Xor, d, d);
+                    }
+                    (
+                        BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Bor | BinaryOp::Bxor,
+                        Some(0),
+                        _,
+                        _,
+                    )
+                    | (BinaryOp::Band, Some(-1), _, _) => {
+                        self.ld(d, x);
+                    }
                     // `lea d, [x + c]`: no move first.
                     (BinaryOp::Iadd, Some(c), Some(xr), _) if d != RAX && self.avail != Some(x) => {
                         self.asm.lea(w, d, mem(xr, c));
@@ -2308,7 +2325,9 @@ impl Codegen {
                 // and 64 bits and the mask below does for narrower ones.
                 if let Some(c) = self.konst[y.index()] {
                     let amount = c as u32 & (ty.bits() - 1);
-                    self.asm.shift_imm(w, shift, d, amount as u8);
+                    if amount != 0 {
+                        self.asm.shift_imm(w, shift, d, amount as u8);
+                    }
                 } else {
                     self.ld(RCX, y);
                     let a = &mut self.asm;
