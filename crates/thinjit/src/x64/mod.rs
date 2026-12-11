@@ -665,10 +665,16 @@ impl Codegen {
                 });
             }
         }
-        // Dominators come first in the layout if every block entered only
-        // from at or after it is not entered at all (by induction over the
-        // layout: a block's dominator also dominates its earlier predecessor).
-        self.dom_order = self.entered.iter().all(|&e| e != 2);
+        // Dominators come first in the layout if every block after the entry
+        // is entered from a block laid out before it (by induction over the
+        // layout: a block's dominator also dominates its earlier predecessor,
+        // and every block is reachable). An unreachable block (`e == 0`) would
+        // break the induction by marking a later block as entered from before.
+        self.dom_order = f
+            .layout()
+            .iter()
+            .skip(1)
+            .all(|b| self.entered[b.index()] & 1 != 0);
         // Overlapping loops merged, in order.
         loops.sort_unstable();
         self.back_edges.clear();

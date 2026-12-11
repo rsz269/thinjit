@@ -2102,6 +2102,59 @@ fn a_value_used_in_a_block_laid_out_before_its_definition() {
     }
 }
 
+/// An unreachable block laid out before `uses` that jumps to `uses` must not
+/// fool the dominance-order check when `make` (laid out after `uses`) actually
+/// dominates `uses`.
+#[test]
+fn unreachable_block_does_not_break_dom_order() {
+    extern "C" fn clobber(x: i64) -> i64 {
+        x.wrapping_mul(17) ^ 0x5555
+    }
+    let mut m = Module::new();
+    let ext = m.declare_extern(
+        "clobber",
+        Signature::new(&[I64], &[I64]),
+        clobber as *const u8,
+    );
+    let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        let dead = b.create_block();
+        let make = b.create_block();
+        let uses = b.create_block();
+        let ext = b.import_function(ext, Signature::new(&[I64], &[I64]));
+        b.ins().jump(make, &[]);
+        // Unreachable block laid out before `uses`, jumping to `uses`.
+        b.switch_to_block(dead);
+        b.ins().jump(uses, &[]);
+        // Laid out before `make`, though `make` dominates it.
+        b.switch_to_block(uses);
+        let c = b.ins().call(ext, &[p[1]]);
+        let mut acc = b.inst_results(c)[0];
+        for k in 0..6 {
+            let t = b.ins().imul_imm(acc, 3 + k);
+            acc = b.ins().iadd(acc, t);
+        }
+        b.switch_to_block(make);
+        let v = b.ins().imul_imm(p[0], 7);
+        let w = b.ins().iadd_imm(p[0], 5);
+        b.ins().jump(uses, &[]);
+        b.switch_to_block(uses);
+        let s = b.ins().iadd(acc, v);
+        let s = b.ins().imul(s, w);
+        b.ins().return_(&[s]);
+    });
+    for (x, y) in [(1i64, 2i64), (-5, 100), (1 << 40, 3)] {
+        let mut acc = clobber(y);
+        for k in 0..6 {
+            let t = acc.wrapping_mul(3 + k);
+            acc = acc.wrapping_add(t);
+        }
+        let want = acc
+            .wrapping_add(x.wrapping_mul(7))
+            .wrapping_mul(x.wrapping_add(5));
+        assert_eq!((x, y, f(x, y)), (x, y, want));
+    }
+}
+
 /// A select between two constants compared with one of them, or with
 /// neither, or between equal constants: the comparison is the condition
 /// only in the first case.
