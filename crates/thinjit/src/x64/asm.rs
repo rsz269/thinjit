@@ -277,20 +277,29 @@ impl Asm {
             }
             Rm::M(m) => {
                 let base = m.base.0 & 7;
-                let short = i8::try_from(m.disp).is_ok();
-                let md = if short { 0x40 } else { 0x80 };
-                t[n] = md | (reg & 7) << 3 | base;
-                n += 1;
-                if base == 4 {
-                    t[n] = 0x24; // SIB: base only, for rsp and r12
+                if m.disp == 0 && base != 5 {
+                    t[n] = (reg & 7) << 3 | base;
                     n += 1;
-                }
-                if short {
-                    t[n] = m.disp as i8 as u8;
-                    n += 1;
+                    if base == 4 {
+                        t[n] = 0x24; // SIB: base only, for rsp and r12
+                        n += 1;
+                    }
                 } else {
-                    t[n..n + 4].copy_from_slice(&m.disp.to_le_bytes());
-                    n += 4;
+                    let short = i8::try_from(m.disp).is_ok();
+                    let md = if short { 0x40 } else { 0x80 };
+                    t[n] = md | (reg & 7) << 3 | base;
+                    n += 1;
+                    if base == 4 {
+                        t[n] = 0x24; // SIB: base only, for rsp and r12
+                        n += 1;
+                    }
+                    if short {
+                        t[n] = m.disp as i8 as u8;
+                        n += 1;
+                    } else {
+                        t[n..n + 4].copy_from_slice(&m.disp.to_le_bytes());
+                        n += 4;
+                    }
                 }
             }
         }
@@ -335,7 +344,18 @@ impl Asm {
 
     /// `mov r/m, imm32`, sign-extended to 64 bits when `w`.
     pub fn mov_imm32(&mut self, w: bool, dst: impl Into<Rm>, imm: i32) {
-        self.op(0, w, false, &[0xc7], 0, dst.into());
+        let rm = dst.into();
+        if let Rm::R(r) = rm
+            && (!w || imm >= 0)
+        {
+            if r >= 8 {
+                self.byte(0x41);
+            }
+            self.byte(0xb8 | (r & 7));
+            self.i32(imm);
+            return;
+        }
+        self.op(0, w, false, &[0xc7], 0, rm);
         self.i32(imm);
     }
 
@@ -349,7 +369,11 @@ impl Asm {
     /// `movzx r32, r/m8` or `r/m16`, which clears the upper 32 bits too.
     pub fn movzx(&mut self, from: Size, dst: Gpr, src: impl Into<Rm>) {
         match from {
-            Size::S8 => self.op(0, false, true, &[0x0f, 0xb6], dst.0, src.into()),
+            Size::S8 => {
+                let src = src.into();
+                let byte_rm = matches!(src, Rm::R(r) if (4..8).contains(&r));
+                self.op(0, false, byte_rm, &[0x0f, 0xb6], dst.0, src);
+            }
             Size::S16 => self.op(0, false, false, &[0x0f, 0xb7], dst.0, src.into()),
             Size::S32 => self.op(0, false, false, &[0x8b], dst.0, src.into()),
             Size::S64 => self.op(0, true, false, &[0x8b], dst.0, src.into()),
@@ -707,12 +731,12 @@ mod tests {
         ); // mov [rcx+3], al
         assert_eq!(
             enc(|a| a.mov_store(Size::S8, mem(RCX, 0), RSI)),
-            [0x40, 0x88, 0x71, 0x00]
-        ); // mov [rcx+0], sil
+            [0x40, 0x88, 0x31]
+        ); // mov [rcx], sil
         assert_eq!(
             enc(|a| a.mov_store(Size::S16, mem(RCX, 0), RAX)),
-            [0x66, 0x89, 0x41, 0x00]
-        ); // mov [rcx+0], ax
+            [0x66, 0x89, 0x01]
+        ); // mov [rcx], ax
         assert_eq!(
             enc(|a| a.alu(true, Alu::Add, RAX, mem(RBP, -16))),
             [0x48, 0x03, 0x45, 0xf0]
@@ -747,6 +771,24 @@ mod tests {
             enc(|a| a.mov_imm32(true, mem(RBP, -8), -1)),
             [0x48, 0xc7, 0x45, 0xf8, 0xff, 0xff, 0xff, 0xff]
         );
+        assert_eq!(enc(|a| a.mov_imm32(true, RAX, 42)), [0xb8, 42, 0, 0, 0]); // mov eax, 42 (zero-extends to 64 bits)
+        assert_eq!(
+            enc(|a| a.mov_imm32(true, R8, 42)),
+            [0x41, 0xb8, 42, 0, 0, 0]
+        ); // mov r8d, 42
+        assert_eq!(
+            enc(|a| a.mov_imm32(true, RAX, -1)),
+            [0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff]
+        ); // mov rax, -1 (sign-extended)
+        assert_eq!(
+            enc(|a| a.mov_imm32(false, RAX, -1)),
+            [0xb8, 0xff, 0xff, 0xff, 0xff]
+        ); // mov eax, -1
+        assert_eq!(enc(|a| a.movzx(Size::S8, RSI, RAX)), [0x0f, 0xb6, 0xf0]); // movzx esi, al (no redundant REX)
+        assert_eq!(
+            enc(|a| a.movzx(Size::S8, RAX, RSI)),
+            [0x40, 0x0f, 0xb6, 0xc6]
+        ); // movzx eax, sil
         assert_eq!(
             enc(|a| a.movabs(RAX, 0x1122334455667788)),
             [0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]
@@ -798,7 +840,7 @@ mod tests {
             [0x48, 0x0f, 0xba, 0xf8, 0x3f]
         ); // btc rax, 63
         assert_eq!(enc(|a| a.call(RAX)), [0xff, 0xd0]);
-        assert_eq!(enc(|a| a.call(mem(RAX, 0))), [0xff, 0x50, 0x00]);
+        assert_eq!(enc(|a| a.call(mem(RAX, 0))), [0xff, 0x10]);
         assert_eq!(enc(|a| a.mov_rbp_rsp()), [0x48, 0x89, 0xe5]);
         assert_eq!(
             enc(|a| a.lea(true, RAX, mem(RBP, -32))),
@@ -824,23 +866,20 @@ mod tests {
         assert_eq!(enc(|a| a.jmp_reg(RAX)), [0xff, 0xe0]);
         assert_eq!(
             enc(|a| a.xchg(Size::S64, mem(RCX, 0), RAX)),
-            [0x48, 0x87, 0x41, 0x00]
+            [0x48, 0x87, 0x01]
         );
-        assert_eq!(
-            enc(|a| a.xchg(Size::S8, mem(RCX, 0), RAX)),
-            [0x86, 0x41, 0x00]
-        );
+        assert_eq!(enc(|a| a.xchg(Size::S8, mem(RCX, 0), RAX)), [0x86, 0x01]);
         assert_eq!(
             enc(|a| a.lock_xadd(Size::S32, mem(RCX, 0), RAX)),
-            [0xf0, 0x0f, 0xc1, 0x41, 0x00]
+            [0xf0, 0x0f, 0xc1, 0x01]
         );
         assert_eq!(
             enc(|a| a.lock_xadd(Size::S16, mem(RCX, 0), RAX)),
-            [0xf0, 0x66, 0x0f, 0xc1, 0x41, 0x00]
+            [0xf0, 0x66, 0x0f, 0xc1, 0x01]
         );
         assert_eq!(
             enc(|a| a.lock_cmpxchg(Size::S64, mem(RCX, 0), RDX)),
-            [0xf0, 0x48, 0x0f, 0xb1, 0x51, 0x00]
+            [0xf0, 0x48, 0x0f, 0xb1, 0x11]
         );
         assert_eq!(enc(|a| a.mfence()), [0x0f, 0xae, 0xf0]);
         assert_eq!(
