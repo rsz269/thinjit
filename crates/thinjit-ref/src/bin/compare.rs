@@ -156,19 +156,13 @@ fn main() {
             .collect();
         let insts: usize = funcs.iter().map(Function::num_insts).sum();
         let ours = thinjit(&funcs, false);
+        let cl_none = cranelift(&funcs, "none", false);
+        let cl_speed = cranelift(&funcs, "speed", false);
         let rows = [
             ("thinjit", ours.time, ours.code),
             ("thinjit + verify", thinjit(&funcs, true).time, ours.code),
-            (
-                "cranelift none",
-                cranelift(&funcs, "none", false).time,
-                cranelift(&funcs, "none", false).code,
-            ),
-            (
-                "cranelift speed",
-                cranelift(&funcs, "speed", false).time,
-                cranelift(&funcs, "speed", false).code,
-            ),
+            ("cranelift none", cl_none.time, cl_none.code),
+            ("cranelift speed", cl_speed.time, cl_speed.code),
             (
                 "  (translation only)",
                 cranelift(&funcs, "none", true).time,
