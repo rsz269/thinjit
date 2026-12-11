@@ -626,6 +626,31 @@ impl Codegen {
                             slot_only[v.index()] = true;
                         }
                     }
+                    InstData::Load { addr, offset, .. } => {
+                        if let Some((slot, off)) = stack_addr_fold(f, addr, offset) {
+                            let _ = (slot, off);
+                            // Folded directly into `[rbp + disp]` at emission;
+                            // `addr` is not read by this load.
+                            for &r in f.inst_results(inst) {
+                                at(r, ord, here, konst[r.index()].is_some());
+                            }
+                            ord += 1;
+                            continue;
+                        }
+                    }
+                    InstData::Store {
+                        value,
+                        addr,
+                        offset,
+                        ..
+                    } => {
+                        if stack_addr_fold(f, addr, offset).is_some() {
+                            at(value, ord, here, false);
+                            uses[value.index()] += 1;
+                            ord += 1;
+                            continue;
+                        }
+                    }
                     _ => {}
                 }
                 for_each_operand(f, inst, |v| {
@@ -1867,8 +1892,11 @@ impl Codegen {
                 addr,
                 offset,
             } => {
-                let base = self.reg_for(addr, RCX);
-                let m = mem(base, offset);
+                let m = if let Some((slot, off)) = stack_addr_fold(f, addr, offset) {
+                    mem(RBP, self.slot_disp[slot.index()] + off)
+                } else {
+                    mem(self.reg_for(addr, RCX), offset)
+                };
                 if let Some(x) = self.xreg_of(result()) {
                     self.asm.movsd_load(x, m);
                     self.rax = self.avail;
@@ -1889,6 +1917,21 @@ impl Codegen {
                 addr,
                 offset,
             } => {
+                if let Some((slot, off)) = stack_addr_fold(f, addr, offset) {
+                    let m = mem(RBP, self.slot_disp[slot.index()] + off);
+                    if let Some(x) = self.xreg_of(value) {
+                        self.asm.movsd_store(m, x);
+                        self.rax = self.avail;
+                    } else if let Some(c) = self.konst[value.index()] {
+                        self.asm.mov_imm_sized(size_of(access), m, c);
+                        self.rax = self.avail;
+                    } else {
+                        let src = self.reg_for(value, RAX);
+                        self.asm.mov_store(size_of(access), m, src);
+                        self.rax = if src == RAX { Some(value) } else { self.avail };
+                    }
+                    return Ok(());
+                }
                 if let Some(x) = self.xreg_of(value) {
                     let base = self.reg_for(addr, RCX);
                     self.asm.movsd_store(mem(base, offset), x);
@@ -2890,6 +2933,20 @@ struct Span {
     /// Its interval (`place_values`): `first` and `last` widened over loops.
     lo: u32,
     hi: u32,
+}
+
+/// If `addr` is a `stack_addr` whose combined offset with `offset` is
+/// non-negative and fits in `i32`, returns `(slot, combined_offset)` so a
+/// load or store can address `[rbp + slot_disp + combined_offset]` directly.
+fn stack_addr_fold(f: &Function, addr: Value, offset: i32) -> Option<(StackSlot, i32)> {
+    let ValueDef::Result(inst, 0) = f.value_def(addr) else {
+        return None;
+    };
+    let InstData::StackAddr { slot, offset: off1 } = *f.inst(inst) else {
+        return None;
+    };
+    let off = off1.checked_add(offset)?;
+    (off >= 0).then_some((slot, off))
 }
 
 /// Whether a sorted list of positions has one strictly inside (lo, hi).
