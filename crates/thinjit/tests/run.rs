@@ -2190,6 +2190,18 @@ fn pin_param_validation_and_unused() {
     assert_eq!(f(10, 42), 42);
 }
 
+#[test]
+fn oversized_stack_frame_returns_unsupported() {
+    let mut f = Function::new("huge", Signature::new(&[], &[]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let e = b.create_block();
+    b.switch_to_block(e);
+    b.create_stack_slot(i32::MAX as u32);
+    b.ins().return_(&[]);
+    let err = thinjit::Compiler::new().compile(&f).unwrap_err();
+    assert!(matches!(err, thinjit::Error::Unsupported(_)), "{err}");
+}
+
 /// A select between two constants compared with one of them, or with
 /// neither, or between equal constants: the comparison is the condition
 /// only in the first case.

@@ -310,7 +310,7 @@ impl Codegen {
             self.labels.push(l);
         }
         self.analyze(func);
-        self.layout_frame(func);
+        self.layout_frame(func)?;
         self.ord = 0;
 
         // Prologue.
@@ -1575,14 +1575,26 @@ impl Codegen {
     }
 
     /// Places the stack slots and the scratch area after the value slots.
-    fn layout_frame(&mut self, func: &Function) {
+    fn layout_frame(&mut self, func: &Function) -> Result<(), Error> {
         self.choose_var_regs(func);
-        let mut size = self.place_values(func);
+        let mut size = i64::from(self.place_values(func));
+        let max_frame = i64::from(i32::MAX) - 16;
+        let check = |size: i64| -> Result<(), Error> {
+            if size > max_frame {
+                Err(Error::Unsupported(format!(
+                    "%{}: stack frame is too large",
+                    func.name
+                )))
+            } else {
+                Ok(())
+            }
+        };
         self.slot_disp.clear();
         for n in 0..func.num_stack_slots() {
-            let bytes = (func.stack_slot_size(StackSlot::new(n)) as i32 + 7) & !7;
+            let bytes = (i64::from(func.stack_slot_size(StackSlot::new(n))) + 7) & !7;
             size += bytes;
-            self.slot_disp.push(-size);
+            check(size)?;
+            self.slot_disp.push(-size as i32);
         }
         let most_params = func
             .layout()
@@ -1590,10 +1602,12 @@ impl Codegen {
             .map(|&b| func.block_params(b).len())
             .max()
             .unwrap_or(0);
-        size += 8 * most_params as i32;
-        self.scratch_disp = -size;
+        size += 8 * most_params as i64;
+        check(size)?;
+        self.scratch_disp = -size as i32;
         size += 8;
-        self.ret_disp = -size;
+        check(size)?;
+        self.ret_disp = -size as i32;
         let has_pads = func.layout().iter().any(|&b| {
             func.block_insts(b).last().is_some_and(|&i| {
                 matches!(
@@ -1606,7 +1620,8 @@ impl Codegen {
         self.pinned_saved = self.pinned.is_some() && has_pads;
         if self.pinned_saved {
             size += 8;
-            self.pinned_disp = -size;
+            check(size)?;
+            self.pinned_disp = -size as i32;
         }
         // A landing pad is reached with every register clobbered: then all of
         // them are restored, as the caller expects.
@@ -1614,11 +1629,15 @@ impl Codegen {
             self.saved.clear();
             self.saved.extend_from_slice(&CALLEE_SAVED);
         }
-        self.saved_disp = (!self.saved.is_empty()).then(|| {
-            size += 8 * self.saved.len() as i32;
-            -size
-        });
-        self.frame = (size + 15) & !15;
+        self.saved_disp = if !self.saved.is_empty() {
+            size += 8 * self.saved.len() as i64;
+            check(size)?;
+            Some(-size as i32)
+        } else {
+            None
+        };
+        self.frame = ((size + 15) & !15) as i32;
+        Ok(())
     }
 
     fn inst(
