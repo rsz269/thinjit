@@ -163,6 +163,12 @@ impl Module {
                 decl.name
             )));
         }
+        if compiled.code.is_empty() {
+            return Err(Error::Define(format!(
+                "%{} has no code to install",
+                compiled.name
+            )));
+        }
         if decl.sig != compiled.signature {
             return Err(Error::Define(format!(
                 "%{}'s signature {:?} differs from {}'s declaration {:?}",

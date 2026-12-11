@@ -186,4 +186,11 @@ fn install_checks_what_it_is_given() {
         err.contains("calls func9, which was not declared in this module"),
         "{err}"
     );
+    // An empty (default) CompiledFunction is rejected.
+    let empty = m.declare_function("empty", Signature::default());
+    let err = m
+        .install(empty, &CompiledFunction::default())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("has no code"), "{err}");
 }
