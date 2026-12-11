@@ -347,6 +347,18 @@ Tried at the same time, not kept: the value table split into an array of types a
 
 Measured with the host changed to use both (it builds each function into the last one, cleared, instead of a new one), best of 5 over its eval programs, all 340 passing, same IR: building 1,585 ms before, 1,376 ms after (−13%); compiling and installing 1,511 ms before, 1,375 ms with the frame size alone (−9%); in total 3,096 ms before, 2,797 ms with both (−9.6%). These runs are noisy, about ±6% for one binary from run to run.
 
+2026-12-11, after "unused results, and results in their registers", on a performance core (Cranelift's times include translating the IR for it, about 5% of them). Much of what the random functions compute is never used, and thinjit now gives that no code; real code gains less from it:
+
+| | 2000 small functions | 200 medium | 10 large |
+|---|---:|---:|---:|
+| IR instructions | 248,357 | 172,184 | 121,386 |
+| thinjit | 18.7 ms (75 ns/inst) | 14.1 ms (82 ns/inst) | 9.4 ms (77 ns/inst) |
+| thinjit, verifying first | 26.7 ms | 20.9 ms | 14.1 ms |
+| Cranelift `none` | 322 ms (17×) | 227 ms (16×) | 127 ms (13.5×) |
+| Cranelift `speed` | 383 ms (20×) | 253 ms (18×) | 147 ms (16×) |
+| Run time against `none` | 0.85× | 0.90× | 0.70× |
+| Run time against `speed` | 0.99× | 1.03× | 0.75× |
+
 ## Correctness
 
 - `crates/thinjit/tests/run.rs` compiles and runs every instruction against Rust's semantics, including the edge cases: NaN comparisons, narrow integers, overflow flags, parallel moves on branches, recursion, and redefinition. It also covers:
