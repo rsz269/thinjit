@@ -235,6 +235,9 @@ pub struct Codegen {
     /// For each block parameter, the argument a branch to its block passes
     /// (the first branch, in layout order), or `UNSEEN`.
     hint: Vec<u32>,
+    /// For a value passed as integer argument 0, 1, 4, or 5 of a call: the
+    /// index in `REGS` (`rdi`/`rsi`/`r8`/`r9`) and the call's position.
+    arg_hint: Vec<(u8, u32)>,
 }
 
 /// What a call calls.
@@ -492,8 +495,11 @@ impl Codegen {
         let addr_insts = &mut self.addr_insts;
         self.hint.clear();
         self.hint.resize(n, UNSEEN);
+        self.arg_hint.clear();
+        self.arg_hint.resize(n, (NO_REG, 0));
         let (slot_loads, slot_stores) = (&mut self.slot_loads, &mut self.slot_stores);
         let hint = &mut self.hint[..];
+        let arg_hint = &mut self.arg_hint[..];
         self.block_start.clear();
         self.block_start.resize(f.num_blocks(), UNSEEN);
         let (konst, span) = (&mut self.konst, &mut self.span[..]);
@@ -616,17 +622,38 @@ impl Codegen {
                         slot_reads[slot.index()] += 1;
                         read_first[slot.index()] |= Some(b) == entry_block;
                     }
-                    InstData::Call { .. } | InstData::CallIndirect { .. } => {
+                    InstData::Call { args, .. } => {
                         calls.push(ord);
                         clobbers.push(ord);
+                        record_arg_hints(f, args, None, ord, arg_hint);
+                    }
+                    InstData::CallIndirect { callee, args, .. } => {
+                        calls.push(ord);
+                        clobbers.push(ord);
+                        record_arg_hints(f, args, Some(callee), ord, arg_hint);
                     }
                     InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } => clobbers.push(ord),
-                    InstData::TryCall { dests, .. } | InstData::TryCallIndirect { dests, .. } => {
+                    InstData::TryCall { args, dests, .. } => {
                         try_calls.push(ord);
                         clobbers.push(ord);
+                        record_arg_hints(f, args, None, ord, arg_hint);
                         let TryDestsData { normal, pad } = f.try_dests(dests);
                         // Read after the call or at the landing pad, where no
                         // register is left.
+                        for &v in f.list(normal.args).iter().chain(f.list(pad.args)) {
+                            slot_only[v.index()] = true;
+                        }
+                    }
+                    InstData::TryCallIndirect {
+                        callee,
+                        args,
+                        dests,
+                        ..
+                    } => {
+                        try_calls.push(ord);
+                        clobbers.push(ord);
+                        record_arg_hints(f, args, Some(callee), ord, arg_hint);
+                        let TryDestsData { normal, pad } = f.try_dests(dests);
                         for &v in f.list(normal.args).iter().chain(f.list(pad.args)) {
                             slot_only[v.index()] = true;
                         }
@@ -1204,8 +1231,23 @@ impl Codegen {
             } else {
                 None
             };
+            let (hint_r, hint_ord) = self.arg_hint[v.index()];
+            let call_arg_reg = if hint_r != NO_REG
+                && hint_ord == hi
+                && !crosses
+                && !inside(&self.clobbers, lo, hi)
+                && !entry_params.contains(&v)
+                && free & (1 << hint_r) != 0
+            {
+                Some(usize::from(hint_r))
+            } else {
+                None
+            };
             let r = if let Some(r) = dying {
                 taken[r] = lo;
+                r
+            } else if let Some(r) = call_arg_reg {
+                free &= !(1 << r);
                 r
             } else if cheap != 0 {
                 let r = cheap.trailing_zeros() as usize;
@@ -3187,6 +3229,35 @@ struct Span {
     /// Its interval (`place_values`): `first` and `last` widened over loops.
     lo: u32,
     hi: u32,
+}
+
+/// Records the ABI register (`REGS` index for `rdi`/`rsi`/`r8`/`r9`) for
+/// integer arguments of a call, so `place_values` can compute them in place.
+fn record_arg_hints(
+    f: &Function,
+    args: ValueList,
+    callee: Option<Value>,
+    ord: u32,
+    arg_hint: &mut [(u8, u32)],
+) {
+    let mut ints = 0usize;
+    for &v in f.list(args) {
+        if f.value_type(v) == Type::F64 {
+            continue;
+        }
+        // `REGS` indices: RDI=8, RSI=7, R8=9, R9=10.
+        let r = match ints {
+            0 => 8,
+            1 => 7,
+            4 => 9,
+            5 => 10,
+            _ => NO_REG,
+        };
+        if r != NO_REG && callee != Some(v) && arg_hint[v.index()].0 == NO_REG {
+            arg_hint[v.index()] = (r, ord);
+        }
+        ints += 1;
+    }
 }
 
 /// If `addr` is a `stack_addr` whose combined offset with `offset` is
