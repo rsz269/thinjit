@@ -89,7 +89,7 @@ Measured with `compare` against the commit before, with the same random function
 
 On the host (same day, built with thinjit before and after steps 5–7, release, median of 3 runs of its 64 benchmarks): thinjit's code got 15% faster (geometric mean), faster on 60 benchmarks and slower on none beyond noise; most on loops and calls (`xorshift` 0.022 to 0.013 s, `nested_loops` 0.039 to 0.024, `fib` 0.157 to 0.106, `ackermann` 0.247 to 0.178). Against Cranelift it went from 1.55 to 1.32 times slower. Compiling did not get slower: the eval programs compiled at once took 7.72 s before and 7.68 s after (Cranelift 27.2 s).
 
-**Callee-saved registers only where Rust calls (measured, not done).** Every function with a `try_call` saves and restores `rbx` and `r12`–`r15` (`CALLEE_SAVED`). In the host, only the trampoline is called from Rust, so only it needs to: compiled code never uses those registers, so a clobbering resume matters only on the way back to Rust, which goes through the trampoline. Measured on the host with saves in the trampoline alone: 0.3% faster (geometric mean), within noise; the recursion benchmarks, where calls are densest, did not move. Five stores and five loads per call are cheap next to the rest of a call. If it is wanted later, the way to do it is a calling convention on `Signature`: System V (the default; functions with a landing pad save the registers) and an internal one for code only thinjit code calls, which keeps no register across a call. That is also what tier 1 wants, and Cranelift's `tail` convention, which the host uses with it, is the same idea.
+**Callee-saved registers only where Rust calls (measured 2026-12-08; done as `CallConv::Internal` on 2026-12-11, see below).** Every function with a `try_call` saves and restores `rbx` and `r12`–`r15` (`CALLEE_SAVED`). In the host, only the trampoline is called from Rust, so only it needs to: compiled code never uses those registers, so a clobbering resume matters only on the way back to Rust, which goes through the trampoline. Measured on the host with saves in the trampoline alone: 0.3% faster (geometric mean), within noise; the recursion benchmarks, where calls are densest, did not move. Five stores and five loads per call are cheap next to the rest of a call. If it is wanted later, the way to do it is a calling convention on `Signature`: System V (the default; functions with a landing pad save the registers) and an internal one for code only thinjit code calls, which keeps no register across a call. That is also what tier 1 wants, and Cranelift's `tail` convention, which the host uses with it, is the same idea.
 
 After the first three, on the benchmark's functions: code 16–26% smaller than before them, run time 20–31% faster, compile time 9–16% slower per instruction (the constants prepass is most of it). The generated code is now 1.3–1.7 times slower than Cranelift `none` and 1.5–1.9 times slower than `speed`.
 
@@ -136,6 +136,17 @@ The same run of 100,000 cases found an older bug: `x & c` compared with 0, with 
 - Smaller: int to float converts straight into the result's register, with `xorps` first (the conversion keeps the register's upper half, and so waits for whatever wrote it last); a float 0 is `xorps`; a call through a register calls it there.
 
 Over the host's 65 benchmarks: 4.4% fewer instructions (`primes` −17%, `collatz` −15%), only one more (+0.8%, noise). Compile time of the random functions fell 6%, 19% and 32% (small, medium, large) and their code by up to half, because most of what they compute is unused, so these figures say little about real code. 150,000 differential cases pass. Of ten planted bugs the tests catch eight; the two missed are a guard for a value left only in `rax`, and dropping an unused division that should trap.
+
+**Done: further instruction selection, `rdx` allocation, and call-argument hints (2026-12-11).** A series of cheap code-quality improvements:
+
+- `rdx` is allocated for values whose interval does not meet `rdx`-clobbering instructions (calls, division/remainder, `select`), giving 12 allocatable integer registers (`rax` and `rcx` stay scratch).
+- Values passed to calls are hinted toward their argument registers (`rdi`, `rsi`, `r8`, `r9`) in `place_values`.
+- `stack_addr`, constant offsets, and scaled-index sums (`base + index * scale + offset`) fold directly into `load` and `store` memory operands.
+- Three-operand `lea` for `iadd` and three-operand `imul`/`lea`/`shl` for constant multiplies; algebraic identities (`x + 0`, `x * 1`, `x & 0`, `x ^ x`, etc.); direct 8- and 16-bit `cmp` for narrow comparisons; direct `movsd` for `f64` loads and stores in `xmm` registers; `fneg` and `fabs` in `xmm` registers via RIP-relative sign-bit masks; skipping the `ret_disp` round-trip after `try_call` when the normal edge has no extra arguments; dropping redundant `movzx` after `setcc`.
+
+Over the host's 65 benchmarks (`perf stat` instructions): −0.71% geometric mean (`typed_particles` −6.9%, `heapq_dijkstra` −2.6%, `abstract_shapes` −2.5%, `binary_tree` −2.4%, `mandelbrot` and `newton_sqrt` −2.2%). On `compare`, code size dropped from 6.1 / 5.5 / 5.0 to 5.8 / 4.9 / 4.6 bytes per instruction, while compile time stayed level.
+
+**Done: `CallConv::Internal` (2026-12-11).** `Signature::with_call_conv(CallConv::Internal)` adds an internal calling convention for JIT-to-JIT calls. An `Internal` callee saves no callee-saved registers in its prologue or epilogue, even when it contains a `try_call`. A `SystemV` function that makes any `Internal` call saves all five System V callee-saved registers, and any call (`call`, `call_indirect`, `try_call`, `try_call_indirect`) targeting an `Internal` callee treats callee-saved registers as clobbered: live values across it are placed in the frame, register-resident variables are synced around the call, and a pinned parameter is reloaded afterwards. Switching the host's compiled-code signature to `Internal` (keeping its Rust entry trampoline `SystemV`) cut instructions by −0.41% geometric mean across its 65 benchmarks, with call-heavy recursion down 4.7–4.9% (`tak` −4.9%, `ackermann` −4.8%, `fib` −4.7%).
 
 **Done: floats in `xmm` registers (2026-12-10).** Asked for by the host's author, after the host's float benchmarks proved to wait on stores and loads: every float had a slot, and each float operation loaded `xmm0`, computed and stored. Now the same scan (`place_values`) gives floats `xmm8`–`xmm15` over a second set of registers, as integers get theirs, when no call comes inside a float's interval: every `xmm` register is the caller's to save, so a float live across a call keeps its slot. `xmm0`–`xmm7` stay scratch and carry arguments, so setting up a call never overwrites a float it still has to read. The code reads and writes a float's place through three functions (`fload` into an `xmm`, `fsrc` as an SSE operand, `fdef` from an `xmm`); float arithmetic computes straight into the result's register, which is neither operand's. Paths that move a value's bits through a general register (`ld`, `def`, a `select` of floats, a store of one) use `movq` for a float in an `xmm`; `slot!` asserts, in debug builds, that it is not asked for one. Float variables (`declare_var` of `f64`) were stack slots: now the three used most live in `xmm15`–`xmm13` for the whole function, written to their slots before every call and read back after it (after a `try_call`, once the return address the landing pad is found by is recorded; at a landing pad too). The differential test found one bug on the way, a float read from its `xmm` where the instruction before had left it only in `rax` (`unread`); 100,000 cases pass. Compile time and the random functions' run time did not change measurably (`compare`, large functions 13.6 → 13.0 ms); the host's float benchmarks take 15–38% fewer cycles (an n-body step −37%, Newton's square roots −36%).
 
@@ -359,6 +370,19 @@ Measured with the host changed to use both (it builds each function into the las
 | Run time against `none` | 0.85× | 0.90× | 0.70× |
 | Run time against `speed` | 0.99× | 1.03× | 0.75× |
 
+2026-12-12, after the 2026-12-11 codegen improvements, `CallConv::Internal`, and the unreachable-block fix (`compare`, best of 5; the random generator also covers `f64` loads, direct stack accesses and unreachable blocks since 2026-12-11):
+
+| | 2000 small functions | 200 medium | 10 large |
+|---|---:|---:|---:|
+| IR instructions | 248,371 | 170,448 | 120,353 |
+| thinjit | 20.7 ms (83 ns/inst) | 15.9 ms (93 ns/inst) | 10.1 ms (84 ns/inst) |
+| thinjit, verifying first | 27.8 ms | 21.4 ms | 14.0 ms |
+| Cranelift `none` | 318 ms (15.3×) | 229 ms (14.4×) | 128 ms (12.7×) |
+| Cranelift `speed` | 382 ms (18.4×) | 258 ms (16.2×) | 146 ms (14.5×) |
+| Code, bytes/inst (thinjit / Cranelift `speed`) | 5.8 / 5.2 | 4.9 / 4.9 | 4.6 / 4.4 |
+| Run time against `none` | 0.75× | 0.96× | 0.71× |
+| Run time against `speed` | 0.92× | 1.09× | 0.76× |
+
 ## Correctness
 
 - `crates/thinjit/tests/run.rs` compiles and runs every instruction against Rust's semantics, including the edge cases: NaN comparisons, narrow integers, overflow flags, parallel moves on branches, recursion, and redefinition. It also covers:
@@ -389,7 +413,7 @@ Beyond single instructions:
 | `br_table` | `Switch`: entering compiled code at an instruction | **Done**. `Switch` with sparse keys becomes a dense table with a default, or a small builder helper. |
 | `get_frame_pointer`, `get_stack_pointer` | Unwinding, stack-depth check | **Done**. |
 | `atomic_load`, `atomic_store` (and rmw, cas, fence) | The heap's "collection wanted" flag | **Done**. |
-| Tail calls, `CallConv::Tail` | Calls between compiled functions (today) | **Not needed**: calls become `call`/`ret` (decided 2026-12-08). |
+| Tail calls, `CallConv::Tail` | Calls between compiled functions (today) | Tail calls **not needed**: calls use `call`/`ret` (decided 2026-12-08). `CallConv::Internal` is **done** (2026-12-11) for JIT-to-JIT calls without callee-saved register saves. |
 | Variables (`declare_var`, `def_var`, `use_var`) | Values the emitter keeps across its blocks (one per bytecode instruction): the register-file and module-slot pointers, reloaded after each call of the VM; unboxed doubles, one variable per bytecode register; and the length and items of a list or tuple, merged after a two-way branch | **Done** as stack slots, same names and meaning (see "Variables"). `seal_block` and `seal_all_blocks` are not needed and do not exist; the port drops those calls. |
 | `set_cold_block` (29 uses) | Moving rarely run code out of the way | **Missing**, harmless: a layout hint, and the host's wrapper ignores it. Placing cold blocks last was tried (2026-12-09) and made no difference; see "Closing the run-time gap". |
 | Machine-code listing | Listings of compiled code | **Done** (2026-12-08). `FunctionBuilder::set_srcloc` as in Cranelift; `CompiledFunction` gives the code, `srclocs()` (byte spans by source location), `relocs()` (call sites), `data_ranges()` (jump tables) and `landing_pads()`. See "Compiling apart from installing". |

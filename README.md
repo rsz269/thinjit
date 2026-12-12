@@ -33,7 +33,7 @@ The IR is verified before it is compiled. A front end known to make correct IR c
 
 ## What it supports
 
-**x86-64 Linux,** with the System V calling convention (other Unix systems are untested).
+**x86-64 Linux,** with the System V calling convention and an internal convention (`CallConv::Internal`) for JIT-to-JIT calls that saves no callee-saved registers (other Unix systems are untested).
 
 - **Types:** `i8`, `i16`, `i32`, `i64` and `f64`. Pointers are `i64`.
 - **Instructions:** integer arithmetic, also with overflow checks; float arithmetic; comparisons and conversions; memory, stack slots and atomics; direct and indirect calls; jump tables.
@@ -51,20 +51,21 @@ There is no optimizing pass over the IR. One walk over the instructions records 
 
 - **Linear scan over the whole function** (Poletto and Sarkar). A value keeps its register from its first use to its last, in layout order; one used in several blocks keeps it through any loop it may be live around. This makes some values seem to live longer than they do, but needs no dataflow analysis.
 - **When no register is free,** the value needed for longest lives in the stack frame instead, for its whole life. Values that are never needed at the same time share a slot.
-- **Integers** have eleven registers: `rbx` and `r12`–`r15` for values that live across a call, and `r10`, `r11`, `rsi`, `rdi`, `r8` and `r9` for the rest. `rax`, `rcx` and `rdx` are scratch.
+- **Integers** have twelve registers: `rbx` and `r12`–`r15` for values that live across a call, `r10`, `r11`, `rsi`, `rdi`, `r8` and `r9` for the rest, and `rdx` where nothing clobbers it (calls, division, `select`). Values passed to calls are hinted toward their argument registers. `rax` and `rcx` are scratch.
 - **Floats** have `xmm8`–`xmm15`. One that lives across a call is in the frame, since calls keep no `xmm` register.
 - **Variables** (`declare_var`): the three integer and three float ones used most have registers for the whole function; the others are in the frame.
 - **A pinned parameter** (`pin_param`) stays in `rbx` for the whole function. It is meant for one that is used everywhere, such as a pointer to the runtime's state.
-- **Around `try_call`,** values that live across it are in the frame, since a landing pad finds its registers overwritten. The pinned parameter is read back there.
+- **Around `try_call` and internal calls,** values that live across the call are in the frame, since a landing pad or an internal callee can overwrite all registers. The pinned parameter is read back afterwards.
 
 ### Instruction selection
 
-- **Fewer moves.** A result takes over the register of an operand no longer needed, so `t = x | y` is one `or`.
-- **Constants** that fit in 32 bits go into the instructions that use them. Operations on two constants are computed while compiling.
+- **Fewer moves.** A result takes over the register of an operand no longer needed, so `t = x | y` is one `or`. Three-operand `lea` and `imul` avoid moves when both operands stay live.
+- **Constants** that fit in 32 bits go into the instructions that use them. Operations on two constants are computed while compiling, and identities such as `x + 0`, `x * 1` and `x ^ x` are simplified.
+- **Address folding.** Stack-slot addresses, constant offsets, and scaled-index sums (`base + index * scale + offset`) fold directly into `load` and `store` memory operands.
 - **Unused results** are not computed.
 - **Flags** are reused: a branch or `select` after a comparison or an overflow check needs no second test.
 - **Division by a constant** is a shift or a multiplication, and a quotient and a remainder of the same operands share one division.
-- **Short forms:** `test` for `x & c` compared with 0, and `lea` for adding a constant.
+- **Short forms:** `test` for `x & c` compared with 0, `lea` for adding or multiplying by a small constant, direct 8- and 16-bit `cmp` for narrow comparisons, and `xmm` memory operands and sign-bit masks for `f64` loads, stores, `fneg` and `fabs`.
 
 ### Not done
 
