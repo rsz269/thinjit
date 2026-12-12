@@ -248,6 +248,24 @@ pub struct Codegen {
     /// slot and the position; and every `stack_store`'s slot and position.
     slot_loads: Vec<(Inst, Value, u32, u32)>,
     slot_stores: Vec<(u32, u32)>,
+    /// Each variable in a register, as a bit of the masks below: integer
+    /// variables 0-2, `xmm` ones 3-5 (`var_bit` by slot, `var_slot_of` by
+    /// bit).
+    var_bit: Vec<u8>,
+    var_slot_of: [u32; 6],
+    /// Loads aliased to their variable's register (`alias_variables`): the
+    /// last use of the result, where the variable is read, and its bit.
+    alias_reads: Vec<(u32, u8)>,
+    /// Every `call` and `call_indirect`: position and instruction.
+    call_insts: Vec<(u32, Inst)>,
+    /// The variables live into each block, and after each call
+    /// (`var_liveness`): only those are stored before a call that clobbers
+    /// their registers, and loaded after it.
+    var_live_in: Vec<u8>,
+    live_after: Vec<u8>,
+    /// Scratch for `var_liveness`: each block's reads before writes, and
+    /// writes.
+    var_block: Vec<(u8, u8)>,
     /// For each block parameter, the argument a branch to its block passes
     /// (the first branch, in layout order), or `UNSEEN`.
     hint: Vec<u32>,
@@ -255,6 +273,9 @@ pub struct Codegen {
     /// index in `REGS` (`rdi`/`rsi`/`r8`/`r9`) and the call's position.
     arg_hint: Vec<(u8, u32)>,
 }
+
+/// The bits of `var_bit` for variables in `xmm` registers.
+const XMM_VARS: u8 = 0b11_1000;
 
 /// What a call calls.
 #[derive(Clone, Copy)]
@@ -342,6 +363,7 @@ impl Codegen {
         }
         self.analyze(func);
         self.layout_frame(func)?;
+        self.var_liveness(func);
         self.ord = 0;
 
         // Prologue.
@@ -455,7 +477,8 @@ impl Codegen {
             if self.pinned_saved {
                 self.asm.load64(RBX, mem(RBP, self.pinned_disp));
             }
-            self.sync_vars(func, false);
+            let live = self.var_live_in.get(pad.block.index()).copied();
+            self.sync_vars(false, live.unwrap_or(0));
             self.block_args(func, pad);
             self.asm.jmp(self.labels[pad.block.index()]);
         }
@@ -517,6 +540,7 @@ impl Codegen {
         self.loops.clear();
         self.slot_loads.clear();
         self.slot_stores.clear();
+        self.call_insts.clear();
         self.addr_insts.clear();
         let addr_insts = &mut self.addr_insts;
         self.hint.clear();
@@ -524,6 +548,7 @@ impl Codegen {
         self.arg_hint.clear();
         self.arg_hint.resize(n, (NO_REG, 0));
         let (slot_loads, slot_stores) = (&mut self.slot_loads, &mut self.slot_stores);
+        let call_insts = &mut self.call_insts;
         let hint = &mut self.hint[..];
         let arg_hint = &mut self.arg_hint[..];
         self.block_start.clear();
@@ -658,6 +683,7 @@ impl Codegen {
                     }
                     InstData::Call { func, args } => {
                         calls.push(ord);
+                        call_insts.push((ord, inst));
                         clobbers.push(ord);
                         if f.func_ref(func).sig.call_conv == CallConv::Internal {
                             try_calls.push(ord);
@@ -667,6 +693,7 @@ impl Codegen {
                     }
                     InstData::CallIndirect { sig, callee, args } => {
                         calls.push(ord);
+                        call_insts.push((ord, inst));
                         clobbers.push(ord);
                         if f.sig_ref(sig).call_conv == CallConv::Internal {
                             try_calls.push(ord);
@@ -954,7 +981,10 @@ impl Codegen {
     /// Puts the result of a load of a variable that lives in a register in that
     /// same register, with no code, if it is used only in its block and nothing
     /// writes the variable before its last use.
+    /// Each such load is a read of the variable at the result's last use
+    /// too (`alias_reads`), so the register is kept over calls till then.
     fn alias_variables(&mut self) {
+        self.alias_reads.clear();
         if self.var_mask == 0 && self.var_xmms == 0 {
             return;
         }
@@ -973,8 +1003,10 @@ impl Codegen {
                 self.reg[v.index()] = g;
                 self.xreg[v.index()] = x;
                 self.no_code[inst.index()] = true;
+                self.alias_reads.push((last, self.var_bit[slot as usize]));
             }
         }
+        self.alias_reads.sort_unstable_by_key(|&(at, _)| at);
     }
 
     /// The register `v` can take over, by `reg`, from a value whose interval
@@ -1695,6 +1727,8 @@ impl Codegen {
         self.var_reg.resize(f.num_stack_slots(), NO_REG);
         self.var_xreg.clear();
         self.var_xreg.resize(f.num_stack_slots(), NO_REG);
+        self.var_bit.clear();
+        self.var_bit.resize(f.num_stack_slots(), u8::MAX);
         self.var_mask = 0;
         self.var_xmms = 0;
         // The three integer variables and the three doubles with the most uses.
@@ -1721,6 +1755,8 @@ impl Codegen {
             if u > 0 {
                 self.var_reg[k] = [R15, R14, R13][n].0;
                 self.var_mask |= 1 << (6 - n);
+                self.var_bit[k] = n as u8;
+                self.var_slot_of[n] = k as u32;
             }
         }
         // `xmm15`, `xmm14`, `xmm13`, which values then leave alone.
@@ -1728,46 +1764,189 @@ impl Codegen {
             if u > 0 {
                 self.var_xreg[k] = 15 - n as u8;
                 self.var_xmms += 1;
+                self.var_bit[k] = 3 + n as u8;
+                self.var_slot_of[3 + n] = k as u32;
             }
         }
     }
 
-    /// Doubles kept in `xmm` registers (`var_xreg`) to their slots (`store`)
-    /// or back: around a call, which clobbers every `xmm`.
-    fn sync_xvars(&mut self, f: &Function, store: bool) {
-        if self.var_xmms == 0 {
+    /// The variables a call with `conv` must store before it and load after
+    /// it: those live after it whose registers it clobbers (every `xmm`;
+    /// with the internal convention, every register).
+    fn call_live(&self, inst: Inst, conv: CallConv) -> u8 {
+        let live = self.live_after.get(inst.index()).copied().unwrap_or(0);
+        if conv == CallConv::Internal {
+            live
+        } else {
+            live & XMM_VARS
+        }
+    }
+
+    /// After a call: the pinned parameter, if the call clobbers it, and the
+    /// variables `live` it clobbers come back.
+    fn after_call(&mut self, conv: CallConv, live: u8) {
+        if conv == CallConv::Internal {
+            if self.pinned_saved {
+                self.asm.load64(RBX, mem(RBP, self.pinned_disp));
+            }
+            self.sync_vars(false, live);
+        } else {
+            self.sync_vars(false, live & XMM_VARS);
+        }
+    }
+
+    /// The variables a `try_call` must store before it: those live into its
+    /// landing pad, where no register is left, and those live into its
+    /// normal successor whose registers it clobbers.
+    fn try_keep(&self, f: &Function, dests: TryDests, conv: CallConv) -> u8 {
+        if self.var_mask == 0 && self.var_xmms == 0 {
+            return 0;
+        }
+        let TryDestsData { normal, pad } = f.try_dests(dests);
+        let normal = self.var_live_in[normal.block.index()];
+        let normal = if conv == CallConv::Internal {
+            normal
+        } else {
+            normal & XMM_VARS
+        };
+        self.var_live_in[pad.block.index()] | normal
+    }
+
+    /// The variables in registers of `mask` (bits of `var_bit`) to their
+    /// slots (`store`), before a call that clobbers their registers, or
+    /// back, after it.
+    fn sync_vars(&mut self, store: bool, mask: u8) {
+        if self.var_mask == 0 && self.var_xmms == 0 {
             return;
         }
-        for &ss in f.zeroed_stack_slots() {
-            let x = self.var_xreg[ss.index()];
-            if x != NO_REG {
-                let at = mem(RBP, self.slot_disp[ss.index()]);
-                if store {
-                    self.asm.movsd_store(at, Xmm(x));
+        let mut m = mask;
+        while m != 0 {
+            let bit = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let k = self.var_slot_of[bit] as usize;
+            let at = mem(RBP, self.slot_disp[k]);
+            match (bit < 3, store) {
+                (true, true) => self.asm.store64(at, Gpr(self.var_reg[k])),
+                (true, false) => self.asm.load64(Gpr(self.var_reg[k]), at),
+                (false, true) => self.asm.movsd_store(at, Xmm(self.var_xreg[k])),
+                (false, false) => self.asm.movsd_load(Xmm(self.var_xreg[k]), at),
+            }
+        }
+    }
+
+    /// Which variables are live, as bits of `var_bit`: into each block
+    /// (`var_live_in`) and after each call (`live_after`). Reads are the
+    /// loads of a variable and the last uses of loads aliased to its
+    /// register (`alias_reads`); writes are stores.
+    fn var_liveness(&mut self, f: &Function) {
+        if self.var_mask == 0 && self.var_xmms == 0 {
+            return;
+        }
+        self.var_live_in.clear();
+        self.var_live_in.resize(f.num_blocks(), 0);
+        self.live_after.clear();
+        self.live_after.resize(f.num_insts(), 0);
+        self.var_block.clear();
+        self.var_block.resize(f.num_blocks(), (0, 0));
+        let bit = |slot: u32| -> u8 {
+            match self.var_bit[slot as usize] {
+                u8::MAX => 0,
+                b => 1 << b,
+            }
+        };
+        let layout = f.layout();
+        // Each block's events are those from its start to the next block's,
+        // in order of position; at one position a read comes before a
+        // write. The block takes `live` to `gen | (live & !kill)`.
+        let (mut li, mut ai, mut si) = (0, 0, 0);
+        for (n, &b) in layout.iter().enumerate() {
+            let end = layout
+                .get(n + 1)
+                .map_or(u32::MAX, |&nb| self.block_start[nb.index()]);
+            let (mut gen_, mut kill) = (0u8, 0u8);
+            loop {
+                let lo = self.slot_loads.get(li).map_or(u32::MAX, |l| l.3);
+                let ao = self.alias_reads.get(ai).map_or(u32::MAX, |a| a.0);
+                let so = self.slot_stores.get(si).map_or(u32::MAX, |s| s.0);
+                if lo.min(ao).min(so) >= end {
+                    break;
+                }
+                if lo <= so && lo <= ao {
+                    gen_ |= bit(self.slot_loads[li].2) & !kill;
+                    li += 1;
+                } else if ao <= so {
+                    gen_ |= (1 << self.alias_reads[ai].1) & !kill;
+                    ai += 1;
                 } else {
-                    self.asm.movsd_load(Xmm(x), at);
+                    kill |= bit(self.slot_stores[si].1);
+                    si += 1;
                 }
             }
+            self.var_block[b.index()] = (gen_, kill);
         }
-    }
-
-    /// Variables in registers to their slots (`store`), before a `try_call`,
-    /// or back, at a landing stub, where registers are clobbered.
-    fn sync_vars(&mut self, f: &Function, store: bool) {
-        if !store {
-            self.sync_xvars(f, false);
+        loop {
+            let mut changed = false;
+            for &b in layout.iter().rev() {
+                let mut live = 0u8;
+                if let Some(&last) = f.block_insts(b).last() {
+                    for_each_target(f, last, |t| live |= self.var_live_in[t.block.index()]);
+                }
+                let (gen_, kill) = self.var_block[b.index()];
+                let live = gen_ | (live & !kill);
+                if live != self.var_live_in[b.index()] {
+                    self.var_live_in[b.index()] = live;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
         }
-        if self.var_mask == 0 {
-            return;
-        }
-        for &ss in f.zeroed_stack_slots() {
-            let g = self.var_reg[ss.index()];
-            if g != NO_REG {
-                let at = mem(RBP, self.slot_disp[ss.index()]);
-                if store {
-                    self.asm.store64(at, Gpr(g));
+        // After each call: backward over the events of the blocks with
+        // calls. At one position a call comes after a read (its arguments).
+        let (mut li, mut ai, mut si, mut ci) = (0, 0, 0, 0);
+        for (n, &b) in layout.iter().enumerate() {
+            let end = layout
+                .get(n + 1)
+                .map_or(u32::MAX, |&nb| self.block_start[nb.index()]);
+            let (l0, a0, s0, c0) = (li, ai, si, ci);
+            while self.slot_loads.get(li).is_some_and(|l| l.3 < end) {
+                li += 1;
+            }
+            while self.alias_reads.get(ai).is_some_and(|a| a.0 < end) {
+                ai += 1;
+            }
+            while self.slot_stores.get(si).is_some_and(|s| s.0 < end) {
+                si += 1;
+            }
+            while self.call_insts.get(ci).is_some_and(|c| c.0 < end) {
+                ci += 1;
+            }
+            if ci == c0 {
+                continue;
+            }
+            let mut live = 0u8;
+            if let Some(&last) = f.block_insts(b).last() {
+                for_each_target(f, last, |t| live |= self.var_live_in[t.block.index()]);
+            }
+            let (mut l, mut a, mut s, mut c) = (li, ai, si, ci);
+            while c > c0 {
+                let lo = if l > l0 { self.slot_loads[l - 1].3 } else { 0 };
+                let ao = if a > a0 { self.alias_reads[a - 1].0 } else { 0 };
+                let so = if s > s0 { self.slot_stores[s - 1].0 } else { 0 };
+                let (co, inst) = self.call_insts[c - 1];
+                if co >= lo && co >= ao && co >= so {
+                    self.live_after[inst.index()] = live;
+                    c -= 1;
+                } else if so >= lo && so >= ao {
+                    live &= !bit(self.slot_stores[s - 1].1);
+                    s -= 1;
+                } else if lo >= ao {
+                    live |= bit(self.slot_loads[l - 1].2);
+                    l -= 1;
                 } else {
-                    self.asm.load64(Gpr(g), at);
+                    live |= 1 << self.alias_reads[a - 1].1;
+                    a -= 1;
                 }
             }
         }
@@ -2303,20 +2482,10 @@ impl Codegen {
             }
             InstData::Call { func, args } => {
                 let ext = f.func_ref(func);
-                let internal = ext.sig.call_conv == CallConv::Internal;
-                if internal {
-                    self.sync_vars(f, true);
-                }
-                self.sync_xvars(f, true);
+                let live = self.call_live(inst, ext.sig.call_conv);
+                self.sync_vars(true, live);
                 self.call(f, Target::Func(ext.id), &ext.sig, f.list(args), out)?;
-                if internal {
-                    if self.pinned_saved {
-                        self.asm.load64(RBX, mem(RBP, self.pinned_disp));
-                    }
-                    self.sync_vars(f, false);
-                } else {
-                    self.sync_xvars(f, false);
-                }
+                self.after_call(ext.sig.call_conv, live);
                 self.call_result(f, inst);
             }
             InstData::CallIndirect {
@@ -2325,26 +2494,16 @@ impl Codegen {
                 args,
             } => {
                 let s = f.sig_ref(sig);
-                let internal = s.call_conv == CallConv::Internal;
-                if internal {
-                    self.sync_vars(f, true);
-                }
-                self.sync_xvars(f, true);
+                let live = self.call_live(inst, s.call_conv);
+                self.sync_vars(true, live);
                 self.call(f, Target::Value(target), s, f.list(args), out)?;
-                if internal {
-                    if self.pinned_saved {
-                        self.asm.load64(RBX, mem(RBP, self.pinned_disp));
-                    }
-                    self.sync_vars(f, false);
-                } else {
-                    self.sync_xvars(f, false);
-                }
+                self.after_call(s.call_conv, live);
                 self.call_result(f, inst);
             }
             InstData::TryCall { func, args, dests } => {
-                self.sync_vars(f, true);
-                self.sync_xvars(f, true);
                 let ext = f.func_ref(func);
+                let keep = self.try_keep(f, dests, ext.sig.call_conv);
+                self.sync_vars(true, keep);
                 self.call(f, Target::Func(ext.id), &ext.sig, f.list(args), out)?;
                 let normal = f.try_dests(dests).normal;
                 self.after_try_call(f, inst, &ext.sig, normal, next);
@@ -2355,9 +2514,9 @@ impl Codegen {
                 args,
                 dests,
             } => {
-                self.sync_vars(f, true);
-                self.sync_xvars(f, true);
                 let s = f.sig_ref(sig);
+                let keep = self.try_keep(f, dests, s.call_conv);
+                self.sync_vars(true, keep);
                 self.call(f, Target::Value(target), s, f.list(args), out)?;
                 let normal = f.try_dests(dests).normal;
                 self.after_try_call(f, inst, s, normal, next);
@@ -3075,14 +3234,8 @@ impl Codegen {
         self.pad_stubs.push((stub, inst));
         // (Registers come back after the return address, which the landing pad
         // is found by.)
-        if sig.call_conv == CallConv::Internal {
-            if self.pinned_saved {
-                self.asm.load64(RBX, mem(RBP, self.pinned_disp));
-            }
-            self.sync_vars(f, false);
-        } else {
-            self.sync_xvars(f, false);
-        }
+        let live = self.var_live_in.get(normal.block.index()).copied();
+        self.after_call(sig.call_conv, live.unwrap_or(0));
         let params = f.block_params(normal.block);
         let returns = sig.returns.len();
         let args = f.list(normal.args);

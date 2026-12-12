@@ -14,7 +14,7 @@ use iced_x86::{
 use std::io::IsTerminal;
 use thinjit::ir::Inst;
 use thinjit::{Function, Module, SourceLoc};
-use thinjit_ref::generate::{Rng, Shape, generate, helper, helper_signature, signature};
+use thinjit_ref::generate::{Rng, Shape, declare_helpers, generate, signature};
 
 /// ANSI colours, or none.
 struct Style {
@@ -96,7 +96,7 @@ fn main() {
     };
 
     let mut m = Module::new();
-    let h = m.declare_extern("helper", helper_signature(), helper as *const u8);
+    let h = declare_helpers(&mut m);
     let id = m.declare_function("f", signature());
     let mut func = Function::default();
     generate(&mut Rng::new(arg(0, 1)), "f", shape, Some(h), &mut func);

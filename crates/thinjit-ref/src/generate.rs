@@ -76,9 +76,9 @@ pub fn helper_signature() -> Signature {
 }
 
 /// The helper: something a compiler cannot see through.
-/// `helper`'s address, for indirect calls.
+/// The address calls reach it at (`clobbering_helper`), for indirect calls.
 fn helper_address() -> i64 {
-    helper as *const u8 as i64
+    thinjit_ref_clobbering_helper as *const u8 as i64
 }
 
 pub extern "C" fn helper(a: i64, b: i64) -> i64 {
@@ -92,10 +92,13 @@ pub fn helper_internal_signature() -> Signature {
     sig
 }
 
-// `clobbering_helper`: calls `helper`, then overwrites every register the
-// platform's convention keeps, as a callee with the internal convention may.
-// thinjit calls it for `helper_internal`; Cranelift, which knows no such
-// convention, calls `helper` itself.
+// Generated functions call `helper` through `clobbering_helper`, which calls
+// it and then overwrites every register the platform's convention lets a
+// callee overwrite, so that values a compiler wrongly kept in them are lost.
+// `helper_internal` is `internal_helper` for thinjit: that also overwrites
+// the registers the convention keeps, as a callee with the internal
+// convention may. Cranelift, which knows no such convention, calls
+// `clobbering_helper` for both.
 #[cfg(target_arch = "aarch64")]
 std::arch::global_asm!(
     ".globl thinjit_ref_clobbering_helper",
@@ -103,6 +106,54 @@ std::arch::global_asm!(
     "stp x29, x30, [sp, #-16]!",
     "mov x29, sp",
     "bl {h}",
+    "mov x1, #0x0101",
+    "mov x2, #0x0202",
+    "mov x3, #0x0303",
+    "mov x4, #0x0404",
+    "mov x5, #0x0505",
+    "mov x6, #0x0606",
+    "mov x7, #0x0707",
+    "mov x8, #0x0808",
+    "mov x9, #0x0909",
+    "mov x10, #0x1010",
+    "mov x11, #0x1111",
+    "mov x12, #0x1212",
+    "mov x13, #0x1313",
+    "mov x14, #0x1414",
+    "mov x15, #0x1515",
+    "mov x16, #0x1616",
+    "mov x17, #0x1717",
+    "fmov d0, x1",
+    "fmov d1, x2",
+    "fmov d2, x3",
+    "fmov d3, x4",
+    "fmov d4, x5",
+    "fmov d5, x6",
+    "fmov d6, x7",
+    "fmov d7, x8",
+    "fmov d16, x9",
+    "fmov d17, x10",
+    "fmov d18, x11",
+    "fmov d19, x12",
+    "fmov d20, x13",
+    "fmov d21, x14",
+    "fmov d22, x15",
+    "fmov d23, x16",
+    "fmov d24, x17",
+    "fmov d25, x1",
+    "fmov d26, x2",
+    "fmov d27, x3",
+    "fmov d28, x4",
+    "fmov d29, x5",
+    "fmov d30, x6",
+    "fmov d31, x7",
+    "ldp x29, x30, [sp], #16",
+    "ret",
+    ".globl thinjit_ref_internal_helper",
+    "thinjit_ref_internal_helper:",
+    "stp x29, x30, [sp, #-16]!",
+    "mov x29, sp",
+    "bl thinjit_ref_clobbering_helper",
     "mov x19, #0x1919",
     "mov x20, #0x2020",
     "mov x21, #0x2121",
@@ -132,6 +183,37 @@ std::arch::global_asm!(
     "push rbp",
     "mov rbp, rsp",
     "call {h}",
+    "mov rcx, 0x0c0c",
+    "mov rdx, 0x0d0d",
+    "mov rsi, 0x0e0e",
+    "mov rdi, 0x0f0f",
+    "mov r8, 0x0808",
+    "mov r9, 0x0909",
+    "mov r10, 0x1010",
+    "mov r11, 0x1111",
+    "movq xmm0, rcx",
+    "movq xmm1, rdx",
+    "movq xmm2, rsi",
+    "movq xmm3, rdi",
+    "movq xmm4, r8",
+    "movq xmm5, r9",
+    "movq xmm6, r10",
+    "movq xmm7, r11",
+    "movq xmm8, rcx",
+    "movq xmm9, rdx",
+    "movq xmm10, rsi",
+    "movq xmm11, rdi",
+    "movq xmm12, r8",
+    "movq xmm13, r9",
+    "movq xmm14, r10",
+    "movq xmm15, r11",
+    "pop rbp",
+    "ret",
+    ".globl thinjit_ref_internal_helper",
+    "thinjit_ref_internal_helper:",
+    "push rbp",
+    "mov rbp, rsp",
+    "call thinjit_ref_clobbering_helper",
     "mov rbx, 0x1b1b",
     "mov r12, 0x1212",
     "mov r13, 0x1313",
@@ -144,27 +226,30 @@ std::arch::global_asm!(
 
 unsafe extern "C" {
     fn thinjit_ref_clobbering_helper(a: i64, b: i64) -> i64;
+    fn thinjit_ref_internal_helper(a: i64, b: i64) -> i64;
 }
 
 /// Declares the externs generated functions call in a thinjit module, first
 /// in it: `helper` (whose id is returned, for `generate`) and right after it
 /// `helper_internal`.
 pub fn declare_helpers(m: &mut Module) -> FuncId {
-    let h = m.declare_extern("helper", helper_signature(), helper as *const u8);
+    let h = m.declare_extern(
+        "helper",
+        helper_signature(),
+        thinjit_ref_clobbering_helper as *const u8,
+    );
     m.declare_extern(
         "helper_internal",
         helper_internal_signature(),
-        thinjit_ref_clobbering_helper as *const u8,
+        thinjit_ref_internal_helper as *const u8,
     );
     h
 }
 
-/// The externs for `Reference::new`: both names are `helper` there.
+/// The externs for `Reference::new`: both are `clobbering_helper` there.
 pub fn reference_externs() -> [(&'static str, *const u8); 2] {
-    [
-        ("helper", helper as *const u8),
-        ("helper_internal", helper as *const u8),
-    ]
+    let h = thinjit_ref_clobbering_helper as *const u8;
+    [("helper", h), ("helper_internal", h)]
 }
 
 /// Declares the externs in a reference module, as `declare_helpers` does.
