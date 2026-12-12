@@ -69,9 +69,9 @@ There is no optimizing pass over the IR. One walk over the instructions records 
 
 ### Not done
 
-- **Optimizations across blocks,** beyond register allocation: no common subexpressions, loop optimizations or inlining.
-- **Splitting a value's life** between registers and the frame. In the VM's benchmarks only 1.3% of instructions touch the frame, so it would gain little.
-- **Exact liveness,** and **placing cold blocks last.** Both were tried and made nothing faster.
+- **Optimizations across blocks,** beyond register allocation: no common subexpressions, loop optimizations or inlining. Some were tried and rejected, no near term plans to investigate more.
+- **Splitting a value's life** between registers and the frame - rejected. In the VM's benchmarks only 1.3% of instructions touch the frame, so it would gain little.
+- **Exact liveness,** and **placing cold blocks last.** - rejected. Both were tried and made nothing faster.
 
 ## Layout
 
