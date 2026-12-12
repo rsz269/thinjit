@@ -441,8 +441,35 @@ impl Gen<'_> {
         match self.rng.below(18) {
             16 => {
                 let (var, t) = self.rng.pick(&self.vars);
-                if self.rng.below(2) == 0 {
+                let form = self.rng.below(6);
+                if form < 2 {
                     let x = self.value(b, t);
+                    b.def_var(var, x);
+                } else if form == 2 {
+                    // A swap: a value made, the variable's old value read,
+                    // the new one stored. The code generator must not
+                    // compute the new value into the variable's register
+                    // while the old one is still to be read.
+                    let y = self.value(b, t);
+                    let x = if t == Type::F64 {
+                        b.ins().fneg(y)
+                    } else {
+                        b.ins().iadd_imm(y, 1)
+                    };
+                    let old = b.use_var(var);
+                    b.def_var(var, x);
+                    self.push(old);
+                } else if form == 3 {
+                    // A value made, another stored to the variable, then
+                    // the first: it must not wait in the variable's register.
+                    let y = self.value(b, t);
+                    let x = if t == Type::F64 {
+                        b.ins().fneg(y)
+                    } else {
+                        b.ins().iadd_imm(y, 1)
+                    };
+                    let z = self.value(b, t);
+                    b.def_var(var, z);
                     b.def_var(var, x);
                 } else {
                     let r = b.use_var(var);

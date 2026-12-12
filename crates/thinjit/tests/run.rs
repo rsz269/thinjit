@@ -2718,6 +2718,62 @@ fn a_variable_loaded_before_an_internal_call_and_used_after() {
     }
 }
 
+/// A value made before an internal call and stored to a variable after
+/// it: the call clobbers the variable's register, so the value must not be
+/// computed there.
+#[test]
+fn a_value_stored_to_a_variable_after_an_internal_call() {
+    use thinjit::CallConv;
+    let mut m = Module::new();
+    let isig = Signature::new(&[I64, I64], &[I64]).with_call_conv(CallConv::Internal);
+    let g_id = m.declare_function("g", isig.clone());
+    let mut g = Function::new("g", isig.clone());
+    {
+        let mut b = FunctionBuilder::new(&mut g);
+        let e = b.create_block();
+        b.append_block_params_for_function_params(e);
+        b.switch_to_block(e);
+        let y = b.block_params(e)[1];
+        let v = b.declare_var(I64);
+        let y3 = b.ins().imul_imm(y, 3);
+        b.def_var(v, y3);
+        let (a, c, d) = (b.use_var(v), b.use_var(v), b.use_var(v));
+        let s = b.ins().iadd(a, c);
+        let s = b.ins().iadd(s, d);
+        b.ins().return_(&[s]);
+    }
+    m.define_function(g_id, &g).unwrap();
+    let f_id = m.declare_function("f", Signature::new(&[I64], &[I64]));
+    let mut f = Function::new("f", Signature::new(&[I64], &[I64]));
+    {
+        let mut b = FunctionBuilder::new(&mut f);
+        let e = b.create_block();
+        b.append_block_params_for_function_params(e);
+        b.switch_to_block(e);
+        let x = b.block_params(e)[0];
+        let w = b.declare_var(I64);
+        b.def_var(w, x);
+        let x5 = b.ins().imul_imm(x, 5);
+        let gr = b.import_function(g_id, isig);
+        let k = b.ins().iconst(I64, 999);
+        let c = b.ins().call(gr, &[x, k]);
+        let r = b.inst_results(c)[0];
+        b.def_var(w, x5);
+        let (p, q) = (b.use_var(w), b.use_var(w));
+        let s = b.ins().iadd(p, q);
+        let s = b.ins().iadd(s, r);
+        b.ins().return_(&[s]);
+    }
+    m.define_function(f_id, &f).unwrap();
+    m.finalize().unwrap();
+    // SAFETY: `f` is SystemV `(i64) -> i64` and `m` outlives the calls.
+    let f: extern "C" fn(i64) -> i64 =
+        unsafe { std::mem::transmute(m.get_function(f_id).unwrap()) };
+    for x in [0, 5, -40] {
+        assert_eq!((x, f(x)), (x, 10 * x + 9 * 999));
+    }
+}
+
 /// A select between two constants compared with one of them, or with
 /// neither, or between equal constants: the comparison is the condition
 /// only in the first case.

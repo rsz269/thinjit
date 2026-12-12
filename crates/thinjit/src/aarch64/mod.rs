@@ -215,8 +215,8 @@ pub(crate) struct Codegen {
     var_fpr_mask: u64,
     /// Loads of slots: the load, its result, the slot, its position.
     slot_loads: Vec<(Inst, Value, StackSlot, u32)>,
-    /// Stores to slots: position and slot.
-    slot_stores: Vec<(u32, StackSlot)>,
+    /// Stores to slots: position, slot and the value stored.
+    slot_stores: Vec<(u32, StackSlot, Value)>,
     /// For each entry-block parameter, the pool index of its argument
     /// register.
     param_reg: Vec<u8>,
@@ -372,6 +372,7 @@ impl Codegen {
         self.choose_vars(func);
         self.place_values(func);
         self.alias_vars(func);
+        self.compute_into_vars(func);
         self.var_liveness(func);
         self.layout_frame(func)?;
 
@@ -723,7 +724,7 @@ impl Codegen {
                         offset,
                     } => {
                         self.slot_use(func, slot, Some(func.value_type(value)), offset);
-                        self.slot_stores.push((ord, slot));
+                        self.slot_stores.push((ord, slot, value));
                         let whole = offset == 0
                             && func.value_type(value).bytes() == func.stack_slot_size(slot);
                         if in_entry && whole && !called && !read_first[slot.index()] {
@@ -1177,11 +1178,11 @@ impl Codegen {
             if r == NO_REG || home == SHARED {
                 continue;
             }
-            let after = self.slot_stores.partition_point(|&(at, _)| at <= ord);
+            let after = self.slot_stores.partition_point(|&(at, ..)| at <= ord);
             let written = self.slot_stores[after..]
                 .iter()
-                .take_while(|&&(at, _)| at < last)
-                .any(|&(_, s)| s == slot);
+                .take_while(|&&(at, ..)| at < last)
+                .any(|&(_, s, _)| s == slot);
             // Nor over a call, after which the register is kept only if the
             // variable is read (`var_liveness`); a try_call's edge arguments
             // are read after it.
@@ -1194,6 +1195,65 @@ impl Codegen {
                     self.freg[v.index()] = r;
                 }
                 self.no_code[inst.index()] = true;
+            }
+        }
+    }
+
+    /// Puts a value whose last use is a store to a variable in a register
+    /// in that register, so that it is computed there and the store needs
+    /// no code: when the value is defined by an instruction in the store's
+    /// block, and from that definition to the store nothing reads the
+    /// variable (a load there, or an aliased load still live at the
+    /// definition), writes it, or calls. The definition's operands are then
+    /// never in its result's register, as the allocator ensures for others.
+    fn compute_into_vars(&mut self, func: &Function) {
+        if self.var_slots.is_empty() {
+            return;
+        }
+        for i in 0..self.slot_stores.len() {
+            let (at, slot, v) = self.slot_stores[i];
+            let r = self.var_reg[slot.index()];
+            if r == NO_REG || self.konst[v.index()].is_some() || self.skip[v.index()] {
+                continue;
+            }
+            let Span {
+                first, last, home, ..
+            } = self.spans[v.index()];
+            if home == SHARED || last != at || first >= at {
+                continue;
+            }
+            let ValueDef::Result(def, _) = func.value_def(v) else {
+                continue;
+            };
+            if self.no_code[def.index()] || self.call_result[v.index()] {
+                continue;
+            }
+            let k = self.calls.partition_point(|&c| c < first);
+            if self.calls.get(k).is_some_and(|&c| c < at) {
+                continue;
+            }
+            let j = self.slot_stores.partition_point(|&(o, ..)| o <= first);
+            if self.slot_stores[j..i].iter().any(|&(_, s, _)| s == slot) {
+                continue;
+            }
+            // Loads of the variable from the start of the block to the store.
+            let bstart = self.block_start[home as usize];
+            let j = self.slot_loads.partition_point(|&(.., o)| o < bstart);
+            let read = self.slot_loads[j..]
+                .iter()
+                .take_while(|&&(.., o)| o < at)
+                .any(|&(load, x, s, o)| {
+                    s == slot
+                        && (o >= first
+                            || self.no_code[load.index()] && self.spans[x.index()].last >= first)
+                });
+            if read {
+                continue;
+            }
+            if func.value_type(v).is_int() {
+                self.reg[v.index()] = r;
+            } else {
+                self.freg[v.index()] = r;
             }
         }
     }
