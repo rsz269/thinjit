@@ -229,6 +229,9 @@ pub(crate) struct Codegen {
     /// Per block: the variables in registers live into it (bit `k` for
     /// `var_slots[k]`): read before they are written on some path.
     var_live_in: Vec<u16>,
+    /// Per block, for `var_liveness`: the variables it reads before
+    /// writing them, those it writes, and whether it has a call.
+    var_block: Vec<(u16, u16, bool)>,
     /// Per call: the variables live after it, which it must keep.
     live_after: Vec<u16>,
     /// Where a branch to each block goes: its own label, or, for a block
@@ -1647,36 +1650,44 @@ impl Codegen {
         self.var_live_in.resize(func.num_blocks(), 0);
         self.live_after.clear();
         self.live_after.resize(func.num_insts(), 0);
-        // Backward, until nothing changes: a load reads its variable, a
-        // store kills it. (A dead load still counts as a read.)
+        // Each block once: a load reads its variable, a store kills it. (A
+        // dead load still counts as a read.) Walked backward, the block
+        // takes `live` to `gen | (live & !kill)`.
+        self.var_block.clear();
+        self.var_block.resize(func.num_blocks(), (0, 0, false));
+        for &b in func.layout() {
+            let (mut gen_, mut kill, mut call) = (0u16, 0u16, false);
+            for &inst in func.block_insts(b).iter().rev() {
+                match *func.inst(inst) {
+                    InstData::StackStore { slot, .. } => {
+                        let k = self.var_index[slot.index()];
+                        if k != u8::MAX {
+                            gen_ &= !(1 << k);
+                            kill |= 1 << k;
+                        }
+                    }
+                    InstData::StackLoad { slot, .. } => {
+                        let k = self.var_index[slot.index()];
+                        if k != u8::MAX {
+                            gen_ |= 1 << k;
+                        }
+                    }
+                    InstData::Call { .. } | InstData::CallIndirect { .. } => call = true,
+                    _ => {}
+                }
+            }
+            self.var_block[b.index()] = (gen_, kill, call);
+        }
+        // Over the blocks, until nothing changes.
         loop {
             let mut changed = false;
             for &b in func.layout().iter().rev() {
-                let insts = func.block_insts(b);
                 let mut live = 0u16;
-                if let Some(&last) = insts.last() {
+                if let Some(&last) = func.block_insts(b).last() {
                     for_each_target_block(func, last, |t| live |= self.var_live_in[t.index()]);
                 }
-                for &inst in insts.iter().rev() {
-                    match *func.inst(inst) {
-                        InstData::StackStore { slot, .. } => {
-                            let k = self.var_index[slot.index()];
-                            if k != u8::MAX {
-                                live &= !(1 << k);
-                            }
-                        }
-                        InstData::StackLoad { slot, .. } => {
-                            let k = self.var_index[slot.index()];
-                            if k != u8::MAX {
-                                live |= 1 << k;
-                            }
-                        }
-                        InstData::Call { .. } | InstData::CallIndirect { .. } => {
-                            self.live_after[inst.index()] = live;
-                        }
-                        _ => {}
-                    }
-                }
+                let (gen_, kill, _) = self.var_block[b.index()];
+                let live = gen_ | (live & !kill);
                 if live != self.var_live_in[b.index()] {
                     self.var_live_in[b.index()] = live;
                     changed = true;
@@ -1684,6 +1695,37 @@ impl Codegen {
             }
             if !changed {
                 break;
+            }
+        }
+        // What is live after each call.
+        for &b in func.layout() {
+            if !self.var_block[b.index()].2 {
+                continue;
+            }
+            let insts = func.block_insts(b);
+            let mut live = 0u16;
+            if let Some(&last) = insts.last() {
+                for_each_target_block(func, last, |t| live |= self.var_live_in[t.index()]);
+            }
+            for &inst in insts.iter().rev() {
+                match *func.inst(inst) {
+                    InstData::StackStore { slot, .. } => {
+                        let k = self.var_index[slot.index()];
+                        if k != u8::MAX {
+                            live &= !(1 << k);
+                        }
+                    }
+                    InstData::StackLoad { slot, .. } => {
+                        let k = self.var_index[slot.index()];
+                        if k != u8::MAX {
+                            live |= 1 << k;
+                        }
+                    }
+                    InstData::Call { .. } | InstData::CallIndirect { .. } => {
+                        self.live_after[inst.index()] = live;
+                    }
+                    _ => {}
+                }
             }
         }
     }
