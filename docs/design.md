@@ -254,6 +254,21 @@ What replaced it is the cheap version the plan named as a fallback: when every b
 
 Only one benchmark got slower by more than 2% (slicing, 3%, string work that thinjit's code hardly touches). The calls in ackermann, fib and tak are still the largest gap: the prologue saves every callee-saved register the function uses, and the context pointer is reloaded around each call.
 
+### AArch64 (2026-12-12)
+
+`crates/thinjit/src/aarch64/` follows the x86-64 backend: one prepass, linear scan, one emitting pass. The first version's code ran 1.6–3.1 times as long as Cranelift's optimized code on random functions, and the host's benchmarks took 6% more time than with Cranelift. Measured on a Cortex-A76 (one core pinned, cycles from the PMU; perf did not work there), with the host's 65 benchmarks as the deciding measure. What brought it ahead, roughly in order of effect:
+
+- Variables (`def_var`/`use_var` slots) in callee-saved registers, chosen by use count, and stored only where a call or a landing pad needs them in memory. A value stored to a variable is computed in its register.
+- Branching on a compare's flags; reusing flags of an earlier compare; small `br_table`s as compare chains; jump threading, and blocks that only jump on left out of the layout.
+- Folds: address arithmetic into loads and stores, `band` with a constant into `tst`, constant shifts into `add`/`sub`/logical operations (`lsl`/`lsr`/`asr`/`ror` operand forms, `ubfx`), 64-bit constants made where they are used when that takes two instructions or fewer, others from a literal pool.
+- Parallel moves on edges done in order, a cycle through a scratch register (they first went through a staging area in the frame: leibniz and mandelbrot ran 16% faster without it). A `brif` branches straight to a block whose edge needs no moves.
+- A value stored to a slot forwarded to the loads after it in the same block or a block with one predecessor laid out earlier; when all of a slot's loads are forwarded, its stores go. Slots used 4 times or more are left alone: they may be variables in registers, which forwarding made worse (newton_sqrt +5.7%).
+- Calls: a value read last by a call may be in an argument register and asks for its argument's; a callee in its own register is called through it. A block parameter of a loop head is not live across a call after its last read, since each back edge writes it again (`use_hi`).
+
+Cranelift's code takes 1.10–1.12 times as long as thinjit's on the host's benchmarks (geomean of cycles). The ones Cranelift still wins: sieve and sort_keys, by about 4–5%. Several benchmarks move 5–10% from one build to the next with the same instruction count, from where the code lands in memory; the geomean over all 65 is steady to about 0.5%.
+
+Compile time paid for it: 220 / 201 / 215 ns per instruction before (small / medium / large random functions, same functions), 238 / 255 / 322 after. The analyses per loop (variables' liveness at block boundaries, forwarding, the widening of intervals) cost most on large functions. A difference of 1–2% between two builds of `compare` can come from where the compiler's own code lands; building both with `RUSTFLAGS="-C llvm-args=-align-all-functions=6 -C llvm-args=-align-all-nofallthru-blocks=6"` removes most of that.
+
 ### Compiling apart from installing (2026-12-08)
 
 `Compiler::compile(&Function) -> CompiledFunction` needs no module. The result holds no addresses: each call of a module function is `movabs rax, 0; call [rax]`, with a relocation (`Reloc { offset, func }`) at the immediate. `Module::install(id, &compiled)` checks the declaration, the signature and that every callee is declared, copies the code into the pending batch, and patches each call: for a function of the module, the address of its cell, called through (`call [rax]`, `FF 10`); for an external function, its address, called directly (`call rax`, `FF D0`, by changing the ModRM byte). `define_function` is `compile` and `install` in one, reusing the module's buffers, and returns the `CompiledFunction` it made. `Module::relocated(&compiled)` gives the code with the calls patched as `install` writes them, without reading executable memory; the host's listings use it.
@@ -383,6 +398,18 @@ Measured with the host changed to use both (it builds each function into the las
 | Run time against `none` | 0.75× | 0.96× | 0.71× |
 | Run time against `speed` | 0.92× | 1.09× | 0.76× |
 
+2026-12-12, AArch64 on a 2.0 GHz Cortex-A76 (`compare`, best of 5):
+
+| | 2000 small functions | 200 medium | 10 large |
+|---|---:|---:|---:|
+| IR instructions | 267,214 | 194,337 | 138,856 |
+| thinjit | 63.6 ms (238 ns/inst) | 49.6 ms (255 ns/inst) | 44.7 ms (322 ns/inst) |
+| Cranelift `none` | 983 ms (15.5×) | 704 ms (14.2×) | 441 ms (9.9×) |
+| Cranelift `speed` | 1,093 ms (17.2×) | 745 ms (15.0×) | 538 ms (12.1×) |
+| Code, bytes/inst (thinjit / Cranelift `speed`) | 5.3 / 3.8 | 5.3 / 3.4 | 5.1 / 3.2 |
+| Run time against `none` | 0.91× | 0.78× | 1.10× |
+| Run time against `speed` | 2.29× | 1.27× | 1.24× |
+
 ## Correctness
 
 - `crates/thinjit/tests/run.rs` compiles and runs every instruction against Rust's semantics, including the edge cases: NaN comparisons, narrow integers, overflow flags, parallel moves on branches, recursion, and redefinition. It also covers:
@@ -419,7 +446,8 @@ Beyond single instructions:
 | Machine-code listing | Listings of compiled code | **Done** (2026-12-08). `FunctionBuilder::set_srcloc` as in Cranelift; `CompiledFunction` gives the code, `srclocs()` (byte spans by source location), `relocs()` (call sites), `data_ranges()` (jump tables) and `landing_pads()`. See "Compiling apart from installing". |
 | More than 6 integer / 8 float arguments; several return values | Not yet known | Fails with a clear error if the port needs it. |
 | `Send` modules | Threads | **Done** (2026-12-08). `Module` is `Send + Sync`; `Compiler` and `CompiledFunction` are `Send`, so compiling can run on a background thread. See "Threads". |
-| `f32`, `i128`, SIMD, aarch64 | Not used by the host | Not planned. |
+| `f32`, `i128`, SIMD | Not used by the host | Not planned. |
+| AArch64 | The host on ARM machines | **Done** (2026-12-12). ARMv8.0-A, AAPCS64 and the internal convention. See "AArch64 (2026-12-12)". |
 
 ### Rounding (2026-12-08)
 
