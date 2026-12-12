@@ -1,6 +1,6 @@
 # thinjit
 
-A small compiler backend in Rust for JIT compilers, such as those of dynamic-language runtimes. It turns a low-level SSA IR into x86-64 machine code in executable memory, and is built to compile fast. Its API follows Cranelift's, so a front end written for Cranelift is easy to move to it.
+A small compiler backend in Rust for JIT compilers, such as those of dynamic-language runtimes. It turns a low-level SSA IR into x86-64 or AArch64 machine code in executable memory, and is built to compile fast. Its API follows Cranelift's, so a front end written for Cranelift is easy to move to it.
 
 - **It compiles 14–20 times faster than Cranelift** (75–82 ns per IR instruction), without verifying the IR; verifying it makes compiling take 1.4–1.5 times as long.
 - **Its code runs about as fast as Cranelift's optimized code,** though thinjit does only cheap optimizations ([below](#how-it-compiles)).
@@ -33,7 +33,7 @@ The IR is verified before it is compiled. A front end known to make correct IR c
 
 ## What it supports
 
-**x86-64 Linux,** with the System V calling convention and an internal convention (`CallConv::Internal`) for JIT-to-JIT calls that saves no callee-saved registers (other Unix systems are untested).
+**x86-64 Linux** and **AArch64 Linux** (ARMv8.0-A), with the platform C calling convention (`CallConv::SystemV`: System V on x86-64, AAPCS64 on AArch64) and an internal convention (`CallConv::Internal`) for JIT-to-JIT calls that saves no callee-saved registers. Only the host target's backend is compiled. Other Unix systems are untested.
 
 - **Types:** `i8`, `i16`, `i32`, `i64` and `f64`. Pointers are `i64`.
 - **Instructions:** integer arithmetic, also with overflow checks; float arithmetic; comparisons and conversions; memory, stack slots and atomics; direct and indirect calls; jump tables.
@@ -41,7 +41,7 @@ The IR is verified before it is compiled. A front end known to make correct IR c
 - **Recompiling:** a function can be defined again while other threads run it. Callers pick up the new code.
 - **Background compiling:** `Compiler` makes code without a module, on any thread; `Module::install` adds it.
 
-Not yet: functions with more than one result, more than 6 integer or 8 float parameters, `f32`, and vectors.
+Not yet: functions with more than one result, more than 6 integer (8 on AArch64) or 8 float parameters, `f32`, and vectors.
 
 ## How it compiles
 
@@ -77,7 +77,7 @@ There is no optimizing pass over the IR. One walk over the instructions records 
 
 | Path | Contents |
 |---|---|
-| `crates/thinjit` | The compiler: IR, builder, verifier, x86-64 code generation, module and executable memory. Depends only on `libc`. |
+| `crates/thinjit` | The compiler: IR, builder, verifier, x86-64 and AArch64 code generation, module and executable memory. Depends only on `libc`. |
 | `crates/thinjit-ref` | Development only: thinjit IR translated to Cranelift, a random program generator, the differential test, and the `compare` benchmark. |
 | `docs/design.md` | Goals, the IR, code generation, measurements, what the first user needs, and the plan. |
 
