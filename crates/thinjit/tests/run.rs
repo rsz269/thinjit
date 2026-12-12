@@ -621,6 +621,45 @@ fn flags_do_not_reach_a_loop_head_through_its_back_edge() {
     }
 }
 
+/// As above, with the loop entered, and its back edge returning, through
+/// a block that only jumps on and is left out: the block before still
+/// does not fall through to the head alone.
+#[test]
+fn flags_do_not_reach_a_loop_head_through_a_block_left_out() {
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+        let n = b.declare_var(I64);
+        let seven = b.ins().icmp_imm(IntCC::Eq, p[0], 7);
+        let hop = b.create_block();
+        let (head, body, hit, exit) = (
+            b.create_block(),
+            b.create_block(),
+            b.create_block(),
+            b.create_block(),
+        );
+        b.ins().jump(hop, &[]);
+        b.switch_to_block(hop);
+        b.ins().jump(head, &[]);
+        b.switch_to_block(head);
+        b.ins().brif(seven, hit, &[], body, &[]);
+        b.switch_to_block(body);
+        let k = b.use_var(n);
+        let k = b.ins().iadd_imm(k, 1);
+        b.def_var(n, k);
+        let more = b.ins().icmp_imm(IntCC::Ule, k, 2);
+        b.ins().brif(more, hop, &[], exit, &[]);
+        b.switch_to_block(hit);
+        let h = b.ins().iconst(I64, 100);
+        b.ins().return_(&[h]);
+        b.switch_to_block(exit);
+        let k = b.use_var(n);
+        b.ins().return_(&[k]);
+    });
+    for (x, want) in [(5, 3), (7, 100), (0, 3)] {
+        assert_eq!((x, f(x)), (x, want));
+    }
+}
+
 /// A float computed in `rax` and returned at once is still returned in `xmm0`.
 #[test]
 fn returning_a_float_made_just_before() {

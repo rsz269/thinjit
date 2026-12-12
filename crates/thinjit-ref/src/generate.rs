@@ -227,7 +227,10 @@ pub fn generate(
                 let next_args = g.args(&mut b, next);
                 let limit = 1 + g.rng.below(3) as i64;
                 let more = b.ins().icmp_imm(IntCC::Ult, c, limit);
-                b.ins().brif(more, head, &back_args, next, &next_args);
+                let mut pending = Vec::new();
+                let to_head = g.hops(&mut b, head, &back_args, &mut pending);
+                b.ins().brif(more, to_head, &back_args, next, &next_args);
+                fill_hops(&mut b, &pending);
                 continue;
             }
             let choice = g.rng.below(8);
@@ -287,18 +290,33 @@ pub fn generate(
                 continue;
             }
             let next_args = g.args(&mut b, next);
+            let mut pending = Vec::new();
             if other == next || g.rng.below(4) == 0 {
-                b.ins().jump(next, &next_args);
+                let to = g.hops(&mut b, next, &next_args, &mut pending);
+                b.ins().jump(to, &next_args);
             } else {
                 let other_args = g.args(&mut b, other);
                 let cond = g.condition(&mut b);
+                let to_next = g.hops(&mut b, next, &next_args, &mut pending);
+                let to_other = g.hops(&mut b, other, &other_args, &mut pending);
                 if g.rng.below(2) == 0 {
-                    b.ins().brif(cond, next, &next_args, other, &other_args);
+                    b.ins()
+                        .brif(cond, to_next, &next_args, to_other, &other_args);
                 } else {
-                    b.ins().brif(cond, other, &other_args, next, &next_args);
+                    b.ins()
+                        .brif(cond, to_other, &other_args, to_next, &next_args);
                 }
             }
+            fill_hops(&mut b, &pending);
         }
+    }
+}
+
+/// Fills the blocks of `Gen::hops`: each jumps on to the next.
+fn fill_hops(b: &mut FunctionBuilder, pending: &[(thinjit::Block, thinjit::Block)]) {
+    for &(h, to) in pending.iter().rev() {
+        b.switch_to_block(h);
+        b.ins().jump(to, &[]);
     }
 }
 
@@ -361,6 +379,30 @@ impl Gen<'_> {
                     .unwrap_or_else(|| self.value(b, ty))
             })
             .collect()
+    }
+
+    /// Where a branch to `target` with `args` goes: sometimes, with no
+    /// arguments, the first of a chain of 1 to 6 blocks that only jump on
+    /// (to `pending`, filled by `fill_hops` after the branch), which the
+    /// code generator threads and leaves out; the chain may be longer than
+    /// it follows.
+    fn hops(
+        &mut self,
+        b: &mut FunctionBuilder,
+        target: thinjit::Block,
+        args: &[Value],
+        pending: &mut Vec<(thinjit::Block, thinjit::Block)>,
+    ) -> thinjit::Block {
+        if !args.is_empty() || self.rng.below(6) != 0 {
+            return target;
+        }
+        let mut to = target;
+        for _ in 0..1 + self.rng.below(6) {
+            let h = b.create_block();
+            pending.push((h, to));
+            to = h;
+        }
+        to
     }
 
     /// A condition for a `brif` or `select` built right after: a value from

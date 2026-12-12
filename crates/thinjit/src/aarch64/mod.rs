@@ -222,6 +222,11 @@ pub(crate) struct Codegen {
     /// Where a branch to each block goes: its own label, or, for a block
     /// that only jumps on (no parameters, no arguments), its target's.
     goto: Vec<Label>,
+    /// The block of each `goto` label.
+    goto_block: Vec<Block>,
+    /// Blocks left out: they only jump on, and every branch to them goes
+    /// to where they jump instead.
+    left_out: Vec<bool>,
     /// The pool registers variables have (`INT_REGS`, `FLT_REGS` indices).
     var_gpr_mask: u64,
     var_fpr_mask: u64,
@@ -494,7 +499,13 @@ impl Codegen {
         // ---- Body ----
         let layout = func.layout();
         for (bi, &block) in layout.iter().enumerate() {
-            let next_block = layout.get(bi + 1).copied();
+            if self.left_out[block.index()] {
+                continue;
+            }
+            let next_block = layout[bi + 1..]
+                .iter()
+                .copied()
+                .find(|b| !self.left_out[b.index()]);
             self.asm.bind(self.labels[block.index()]);
             // The flags hold on into a block only the one before falls
             // through to.
@@ -1371,6 +1382,9 @@ impl Codegen {
                 _ => None,
             }
         };
+        self.goto_block.clear();
+        self.goto_block
+            .extend((0..func.num_blocks()).map(Block::from_index));
         for &b in func.layout() {
             let mut t = b;
             // A few steps, which also ends a cycle of such blocks.
@@ -1381,6 +1395,18 @@ impl Codegen {
                 }
             }
             self.goto[b.index()] = self.labels[t.index()];
+            self.goto_block[b.index()] = t;
+        }
+        // A block that jumps on is left out, unless a branch still goes to
+        // it (at the end of a long chain, or in a cycle of such blocks).
+        self.left_out.clear();
+        self.left_out.resize(func.num_blocks(), false);
+        for &b in func.layout() {
+            self.left_out[b.index()] = self.goto_block[b.index()] != b;
+        }
+        for &b in func.layout() {
+            let t = self.goto_block[b.index()];
+            self.left_out[t.index()] = false;
         }
     }
 
@@ -2706,9 +2732,9 @@ impl Codegen {
                 let else_empty = self.no_moves(func, else_dest.block, else_dest.args);
 
                 if then_empty && else_empty {
-                    if next_block == Some(then_dest.block) {
+                    if next_block == Some(self.goto_block[then_dest.block.index()]) {
                         self.branch(test, false, self.goto[else_dest.block.index()]);
-                    } else if next_block == Some(else_dest.block) {
+                    } else if next_block == Some(self.goto_block[else_dest.block.index()]) {
                         self.branch(test, true, self.goto[then_dest.block.index()]);
                     } else {
                         self.branch(test, true, self.goto[then_dest.block.index()]);
@@ -3745,7 +3771,7 @@ impl Codegen {
         if !pargs.is_empty() {
             self.emit_parallel_move(func, pargs, pad_params);
         }
-        if next_block != Some(pad_block) {
+        if next_block != Some(self.goto_block[pad_block.index()]) {
             self.asm.b(self.goto[pad_block.index()]);
         }
         self.asm.bind(skip_pad);
@@ -3773,7 +3799,7 @@ impl Codegen {
             let params = func.block_params(target);
             self.emit_parallel_move(func, a, params);
         }
-        if next_block != Some(target) {
+        if next_block != Some(self.goto_block[target.index()]) {
             self.asm.b(self.goto[target.index()]);
         }
     }
