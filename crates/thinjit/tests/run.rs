@@ -369,6 +369,69 @@ fn overflow_arithmetic() {
     }
 }
 
+/// A branch or select on `icmp eq/ne flag, 0` of an overflow flag or a
+/// compare's bool, the way the host checks its integer arithmetic.
+#[test]
+fn branching_on_a_compared_flag() {
+    let mut m = Module::new();
+    let f = jit!(
+        &mut m,
+        fn(i64, i64, f64) -> i64,
+        &[I64, I64, F64],
+        &[I64],
+        |b, p| {
+            let (s, o) = b.ins().ssub_overflow(p[0], p[1]);
+            let zero = b.ins().iconst(I8, 0);
+            let no = b.ins().icmp(IntCC::Eq, o, zero);
+            let fine = b.create_block();
+            let over = b.create_block();
+            b.ins().brif(no, fine, &[], over, &[]);
+            b.switch_to_block(over);
+            let k = b.ins().iconst(I64, -1);
+            b.ins().return_(&[k]);
+            b.switch_to_block(fine);
+            // The same through a select, and of a float compare that is false
+            // for NaN.
+            let (_, o) = b.ins().sadd_overflow(s, s);
+            let zero = b.ins().iconst(I8, 0);
+            let yes = b.ins().icmp(IntCC::Ne, o, zero);
+            let one = b.ins().iconst(I64, 1);
+            let two = b.ins().iconst(I64, 2);
+            let x = b.ins().select(yes, one, two);
+            let h = b.ins().f64const(0.5);
+            let lt = b.ins().fcmp(FloatCC::Lt, p[2], h);
+            let zero = b.ins().iconst(I8, 0);
+            let ge = b.ins().icmp(IntCC::Eq, lt, zero);
+            let four = b.ins().iconst(I64, 4);
+            let eight = b.ins().iconst(I64, 8);
+            let y = b.ins().select(ge, four, eight);
+            let r = b.ins().bor(x, y);
+            b.ins().return_(&[r]);
+        }
+    );
+    let reference = |x: i64, y: i64, z: f64| {
+        let Some(s) = x.checked_sub(y) else {
+            return -1;
+        };
+        let a = if s.checked_add(s).is_none() { 1 } else { 2 };
+        a | if z < 0.5 { 8 } else { 4 }
+    };
+    for (x, y) in [
+        (5, 3),
+        (i64::MIN, 1),
+        (i64::MAX, -1),
+        (-1, i64::MAX),
+        (0, i64::MIN),
+    ] {
+        for z in [0.0, 1.0, f64::NAN] {
+            assert_eq!(
+                (x, y, z.to_bits(), f(x, y, z)),
+                (x, y, z.to_bits(), reference(x, y, z))
+            );
+        }
+    }
+}
+
 /// A float computed in `rax` and returned at once is still returned in `xmm0`.
 #[test]
 fn returning_a_float_made_just_before() {
@@ -1776,8 +1839,9 @@ mod listing {
         let locs: Vec<u32> = spans[1..].iter().map(|s| s.loc.bits()).collect();
         assert_eq!(locs, [1, 2, 3, 4, 5]);
 
-        // Two calls, each `movabs rax, 0` with the relocation at its immediate,
-        // in the spans of locs 1 and 2.
+        // Two calls, in the spans of locs 1 and 2: each `movabs rax, 0` with the
+        // relocation at its immediate on x86-64, and `ldr x16, lit` of a 0 in
+        // the literal pool (the last data range) on AArch64.
         let relocs = code.relocs();
         assert_eq!(
             relocs.iter().map(|r| r.func).collect::<Vec<_>>(),
@@ -1792,14 +1856,12 @@ mod listing {
             }
             #[cfg(target_arch = "aarch64")]
             {
-                let insns: Vec<u32> = (0..4)
-                    .map(|k| {
-                        u32::from_le_bytes(
-                            code.code()[at + k * 4..at + k * 4 + 4].try_into().unwrap(),
-                        )
-                    })
-                    .collect();
-                assert_eq!(insns, [0xd280_0010, 0xf2a0_0010, 0xf2c0_0010, 0xf2e0_0010]);
+                let w = u32::from_le_bytes(code.code()[at..at + 4].try_into().unwrap());
+                assert_eq!(w & 0xff00_001f, 0x5800_0010);
+                let lit = at + (((w >> 5) & 0x7ffff) as usize) * 4;
+                assert_eq!(code.code()[lit..lit + 8], [0; 8]);
+                let &(start, end) = code.data_ranges().last().unwrap();
+                assert!((start as usize..end as usize).contains(&lit));
             }
             let span = spans
                 .iter()
@@ -1809,7 +1871,10 @@ mod listing {
         }
 
         // The jump table: two 4-byte entries, in loc 3's span.
-        assert_eq!(code.data_ranges().len(), 1);
+        assert_eq!(
+            code.data_ranges().len(),
+            if cfg!(target_arch = "aarch64") { 2 } else { 1 }
+        );
         let (start, end) = code.data_ranges()[0];
         assert_eq!(end - start, 8);
         let span = spans
@@ -1848,18 +1913,16 @@ mod listing {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            let decode_addr = |o: usize| -> u64 {
-                (0..4).fold(0u64, |acc, k| {
-                    let w =
-                        u32::from_le_bytes(installed[o + k * 4..o + k * 4 + 4].try_into().unwrap());
-                    acc | (((w >> 5) & 0xffff) as u64) << (k * 16)
-                })
-            };
             let insn = |o: usize| u32::from_le_bytes(installed[o..o + 4].try_into().unwrap());
+            // The literal `ldr x16, lit` at `o` reads.
+            let decode_addr = |o: usize| -> u64 {
+                let lit = o + ((insn(o) >> 5) & 0x7ffff) as usize * 4;
+                u64::from_le_bytes(installed[lit..lit + 8].try_into().unwrap())
+            };
             assert_eq!(decode_addr(r0), helper as usize as u64);
-            assert_eq!(insn(r0 + 16), 0xd503_201f); // nop (direct extern call)
+            assert_eq!(insn(r0 + 4), 0xd503_201f); // nop (direct extern call)
             assert_ne!(decode_addr(r1), 0);
-            assert_eq!(insn(r1 + 16), 0xf940_0210); // ldr x16, [x16] (local cell call)
+            assert_eq!(insn(r1 + 4), 0xf940_0210); // ldr x16, [x16] (local cell call)
         }
         // `relocated` gives the same bytes without reading the installed code.
         assert_eq!(m.relocated(&code), installed);

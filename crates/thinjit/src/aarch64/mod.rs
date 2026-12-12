@@ -26,22 +26,17 @@ use asm::*;
 ///   `movz x16, #imm0; movk x16, #imm1, lsl #16; movk x16, #imm2, lsl #32;
 ///    movk x16, #imm3, lsl #48; ldr x16, [x16] | nop; blr x16`
 pub(crate) fn patch_call(code: &mut [u8], offset: usize, addr: usize, is_extern: bool) {
-    let a = addr as u64;
-    let insns = [
-        0xd280_0010u32 | (((a & 0xffff) as u32) << 5),
-        0xf2a0_0010u32 | ((((a >> 16) & 0xffff) as u32) << 5),
-        0xf2c0_0010u32 | ((((a >> 32) & 0xffff) as u32) << 5),
-        0xf2e0_0010u32 | ((((a >> 48) & 0xffff) as u32) << 5),
-        if is_extern {
-            0xd503_201f // nop
-        } else {
-            0xf940_0210 // ldr x16, [x16]
-        },
-    ];
-    for (i, w) in insns.iter().enumerate() {
-        let at = offset + i * 4;
-        code[at..at + 4].copy_from_slice(&w.to_le_bytes());
-    }
+    // `ldr x16, lit`: the literal it reads gets the address.
+    let w = u32::from_le_bytes(code[offset..offset + 4].try_into().expect("4 bytes"));
+    let imm19 = ((w >> 5) & 0x7ffff) as i32;
+    let lit = (offset as i64 + i64::from((imm19 << 13) >> 13) * 4) as usize;
+    code[lit..lit + 8].copy_from_slice(&(addr as u64).to_le_bytes());
+    let second: u32 = if is_extern {
+        0xd503_201f // nop
+    } else {
+        0xf940_0210 // ldr x16, [x16]
+    };
+    code[offset + 4..offset + 8].copy_from_slice(&second.to_le_bytes());
 }
 
 const UNSEEN: u32 = u32::MAX;
@@ -176,6 +171,10 @@ pub(crate) struct Codegen {
     /// the operand later, when no other instruction can have taken its
     /// register.
     adjacent: Vec<bool>,
+    /// For a fused compare whose bool a `brif` or `select` reads through
+    /// `icmp eq/ne bool, 0`: that icmp's result, and whether it is the
+    /// bool inverted (`eq`).
+    fused_as: Vec<Option<(Value, bool)>>,
     /// Integers known to be 0 or 1 in the whole register (a `cset`'s).
     is_bool: Vec<bool>,
     /// Instructions folded into this one.
@@ -389,6 +388,9 @@ impl Codegen {
             }
         }
 
+        if let Some(range) = self.asm.emit_pool() {
+            self.data_ranges.push(range);
+        }
         self.asm.finish_into(&mut out.code)?;
 
         // Build srcloc spans.
@@ -455,6 +457,8 @@ impl Codegen {
         self.fused.resize(ni, false);
         self.adjacent.clear();
         self.adjacent.resize(ni, false);
+        self.fused_as.clear();
+        self.fused_as.resize(ni, None);
         self.is_bool.clear();
         self.is_bool.resize(nv, false);
         self.fold.clear();
@@ -726,6 +730,8 @@ impl Codegen {
     fn fold_insts(&mut self, func: &Function) {
         for &b in func.layout() {
             let mut prev: Option<Inst> = None;
+            // The instruction that set the flags before `prev`.
+            let mut before: Option<Inst> = None;
             let mut last: Option<Inst> = None;
             for &inst in func.block_insts(b) {
                 if self.no_code[inst.index()] {
@@ -775,14 +781,30 @@ impl Codegen {
                         if self.uses[cond.index()] == 1 && prev.is_some() =>
                     {
                         let p = prev.expect("prev");
-                        let flag = match *func.inst(p) {
+                        let flag = |q: Inst| match *func.inst(q) {
                             InstData::Icmp { .. } | InstData::Fcmp { .. } => {
-                                Some(func.inst_results(p)[0])
+                                Some(func.inst_results(q)[0])
                             }
-                            InstData::Overflow { .. } => Some(func.inst_results(p)[1]),
+                            InstData::Overflow { .. } => Some(func.inst_results(q)[1]),
                             _ => None,
                         };
-                        if flag == Some(cond) {
+                        // `icmp eq/ne x, 0` of the bool `x` the compare
+                        // before made: the branch reads that compare's flags.
+                        if flag(p) == Some(cond)
+                            && let InstData::Icmp { cc, args: [x, z] } = *func.inst(p)
+                            && matches!(cc, IntCC::Eq | IntCC::Ne)
+                            && self.konst[z.index()] == Some(0)
+                            && self.fold[p.index()] == Fold::None
+                            && self.uses[x.index()] == 1
+                            && let Some(q) = before
+                            && flag(q) == Some(x)
+                        {
+                            self.no_code[p.index()] = true;
+                            self.skip[x.index()] = true;
+                            self.skip[cond.index()] = true;
+                            self.fused[q.index()] = true;
+                            self.fused_as[q.index()] = Some((cond, cc == IntCC::Eq));
+                        } else if flag(p) == Some(cond) {
                             self.fused[p.index()] = true;
                             self.adjacent[p.index()] =
                                 last == Some(p) && matches!(func.inst(inst), InstData::Brif { .. });
@@ -794,6 +816,7 @@ impl Codegen {
                 // The last compare stays the one the flags hold over
                 // instructions that leave them alone.
                 if !keeps_flags(func.inst(inst)) {
+                    before = prev;
                     prev = Some(inst);
                 }
                 last = Some(inst);
@@ -1599,7 +1622,11 @@ impl Codegen {
                 let v = res[0];
                 let d = self.dst_gpr(v);
                 if func.value_type(v) == Type::I64 {
-                    self.asm.mov_imm64(d, imm as u64);
+                    if imm64_insts(imm as u64) > 2 {
+                        self.asm.ldr_lit(d.0, false, imm as u64, true);
+                    } else {
+                        self.asm.mov_imm64(d, imm as u64);
+                    }
                 } else {
                     self.asm.mov_imm32(d, imm as u32);
                 }
@@ -1613,8 +1640,7 @@ impl Codegen {
                 } else if let Some(imm8) = encode_fmov_imm(bits) {
                     self.asm.fmov_imm(d, imm8);
                 } else {
-                    self.asm.mov_imm64(SCRATCH0, bits);
-                    self.asm.fmov_from_gpr(d, SCRATCH0);
+                    self.asm.ldr_lit(d.0, true, bits, true);
                 }
                 self.finish_fpr(v, d);
             }
@@ -1627,9 +1653,17 @@ impl Codegen {
             InstData::Overflow { op, args: [a, b] } => {
                 let fused = self.fused[inst.index()];
                 self.emit_overflow(func, op, res[0], res[1], a, b, fused);
+                if let Some((r, invert)) = self.fused_as[inst.index()]
+                    && let Some(Flags::Cond(_, c)) = self.flags
+                {
+                    self.flags = Some(Flags::Cond(r, if invert { c.invert() } else { c }));
+                }
             }
             InstData::Icmp { cc, args: [a, b] } => {
-                if self.fused[inst.index()] {
+                if let Some((r, invert)) = self.fused_as[inst.index()] {
+                    let c = self.int_flags(func, inst, cc, a, b);
+                    self.flags = Some(Flags::Cond(r, if invert { c.invert() } else { c }));
+                } else if self.fused[inst.index()] {
                     self.flags = Some(
                         if matches!(cc, IntCC::Eq | IntCC::Ne)
                             && self.konst[b.index()] == Some(0)
@@ -1652,7 +1686,10 @@ impl Codegen {
                 let fa = self.load_fpr(a, FSCRATCH0);
                 let fb = self.load_fpr(b, FSCRATCH1);
                 self.asm.fcmp(fa, fb);
-                if self.fused[inst.index()] {
+                if let Some((r, invert)) = self.fused_as[inst.index()] {
+                    let c = float_cond(cc);
+                    self.flags = Some(Flags::Cond(r, if invert { c.invert() } else { c }));
+                } else if self.fused[inst.index()] {
                     self.flags = Some(Flags::Cond(res[0], float_cond(cc)));
                 } else {
                     let d = self.dst_gpr(res[0]);
@@ -2737,11 +2774,9 @@ impl Codegen {
     fn emit_call_direct(&mut self, id: FuncId) {
         let offset = self.asm.pos();
         self.relocs.push(Reloc { offset, func: id });
-        // 5 patchable instructions + `blr x16`.
-        self.asm.movz(true, X16, 0, 0);
-        self.asm.movk(true, X16, 0, 1);
-        self.asm.movk(true, X16, 0, 2);
-        self.asm.movk(true, X16, 0, 3);
+        // `ldr x16, lit` of the address `patch_call` writes, then
+        // `ldr x16, [x16]` (through a function's cell) or `nop`, and the call.
+        self.asm.ldr_lit(X16.0, false, 0, false);
         self.asm.ldr_off(Size::S64, false, X16, X16, 0, X17);
         self.asm.blr(X16);
     }

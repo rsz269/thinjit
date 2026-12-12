@@ -148,6 +148,9 @@ pub(crate) struct Asm {
     code: Vec<u8>,
     labels: Vec<Option<u32>>,
     fixups: Vec<Fixup>,
+    /// The literal pool, placed after the code: each entry's label, its
+    /// value, and whether loads of the same value may share it.
+    lits: Vec<(Label, u64, bool)>,
 }
 
 #[inline]
@@ -160,6 +163,55 @@ impl Asm {
         self.code.clear();
         self.labels.clear();
         self.fixups.clear();
+        self.lits.clear();
+    }
+
+    /// `ldr rt, =value` from the literal pool: `xN` (`fp` false) or `dN`.
+    /// Literals that are `shared` are given once per function (looked up
+    /// among the first 64); a call target is not, so that it can be patched.
+    pub(crate) fn ldr_lit(&mut self, rt: u8, fp: bool, value: u64, shared: bool) {
+        let found = if shared {
+            self.lits
+                .iter()
+                .take(64)
+                .find(|&&(_, v, s)| s && v == value)
+                .map(|&(l, _, _)| l)
+        } else {
+            None
+        };
+        let label = match found {
+            Some(l) => l,
+            None => {
+                let l = self.new_label();
+                self.lits.push((l, value, shared));
+                l
+            }
+        };
+        self.fixups.push(Fixup {
+            at: self.pos(),
+            target: label,
+            kind: FixupKind::B19,
+        });
+        let op = if fp { 0x5c00_0000 } else { 0x5800_0000 };
+        self.emit(op | rt as u32);
+    }
+
+    /// Places the literal pool, 8-byte aligned, after the code; gives where
+    /// it is, if there is one.
+    pub(crate) fn emit_pool(&mut self) -> Option<(u32, u32)> {
+        if self.lits.is_empty() {
+            return None;
+        }
+        let start = self.pos();
+        if !start.is_multiple_of(8) {
+            self.emit(0); // udf
+        }
+        for k in 0..self.lits.len() {
+            let (l, v, _) = self.lits[k];
+            self.bind(l);
+            self.code.extend_from_slice(&v.to_le_bytes());
+        }
+        Some((start, self.pos()))
     }
 
     #[inline]
