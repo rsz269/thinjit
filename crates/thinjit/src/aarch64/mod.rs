@@ -177,6 +177,9 @@ pub(crate) struct Codegen {
     var_reg: Vec<u8>,
     /// The slots of variables in registers.
     var_slots: Vec<StackSlot>,
+    /// Where a branch to each block goes: its own label, or, for a block
+    /// that only jumps on (no parameters, no arguments), its target's.
+    goto: Vec<Label>,
     /// The pool registers variables have (`INT_REGS`, `FLT_REGS` indices).
     var_gpr_mask: u64,
     var_fpr_mask: u64,
@@ -324,6 +327,7 @@ impl Codegen {
         }
 
         self.analyze(func);
+        self.thread_jumps(func);
         self.choose_vars(func);
         self.place_values(func);
         self.alias_vars(func);
@@ -984,6 +988,40 @@ impl Codegen {
             self.skip[addr.index()] = true;
         }
         self.fold[inst.index()] = fold;
+    }
+
+    /// Fills `goto`: a branch to a block whose only code is `jump` to
+    /// another, with no parameters or arguments, goes to that one.
+    fn thread_jumps(&mut self, func: &Function) {
+        self.goto.clear();
+        self.goto.extend_from_slice(&self.labels);
+        let entry = func.layout().first().copied();
+        let forward = |me: &Self, b: Block| -> Option<Block> {
+            if Some(b) == entry || !func.block_params(b).is_empty() {
+                return None;
+            }
+            let mut code = func
+                .block_insts(b)
+                .iter()
+                .filter(|i| !me.no_code[i.index()]);
+            match (code.next().map(|&i| func.inst(i)), code.next()) {
+                (Some(InstData::Jump { dest }), None) if func.list(dest.args).is_empty() => {
+                    Some(dest.block)
+                }
+                _ => None,
+            }
+        };
+        for &b in func.layout() {
+            let mut t = b;
+            // A few steps, which also ends a cycle of such blocks.
+            for _ in 0..4 {
+                match forward(self, t) {
+                    Some(n) if n != b => t = n,
+                    _ => break,
+                }
+            }
+            self.goto[b.index()] = self.labels[t.index()];
+        }
     }
 
     /// Counts a use of `slot` at type `ty` (`None`: by address) and
@@ -2081,9 +2119,9 @@ impl Codegen {
                 if is_internal {
                     self.sync_vars(true);
                 }
-                self.load_gpr_into(callee, SCRATCH2);
+                let target = self.call_target(callee);
                 self.emit_call_args(func.list(args), s);
-                self.asm.blr(SCRATCH2);
+                self.asm.blr(target);
                 if is_internal {
                     self.after_internal_call();
                 }
@@ -2123,9 +2161,9 @@ impl Codegen {
                 let has_ret = !s.returns.is_empty();
                 let ret_ty = s.returns.first().copied();
                 self.sync_vars(true);
-                self.load_gpr_into(callee, SCRATCH2);
+                let target = self.call_target(callee);
                 self.emit_call_args(func.list(args), s);
-                self.asm.blr(SCRATCH2);
+                self.asm.blr(target);
                 let ret_addr = self.asm.pos();
                 self.emit_after_try_call(
                     func,
@@ -2151,12 +2189,12 @@ impl Codegen {
 
                 if then_empty && else_empty {
                     if next_block == Some(then_dest.block) {
-                        self.branch(test, false, self.labels[else_dest.block.index()]);
+                        self.branch(test, false, self.goto[else_dest.block.index()]);
                     } else if next_block == Some(else_dest.block) {
-                        self.branch(test, true, self.labels[then_dest.block.index()]);
+                        self.branch(test, true, self.goto[then_dest.block.index()]);
                     } else {
-                        self.branch(test, true, self.labels[then_dest.block.index()]);
-                        self.asm.b(self.labels[else_dest.block.index()]);
+                        self.branch(test, true, self.goto[then_dest.block.index()]);
+                        self.asm.b(self.goto[else_dest.block.index()]);
                     }
                 } else {
                     let else_stub = self.asm.new_label();
@@ -2197,7 +2235,7 @@ impl Codegen {
                     let mut stubs = [None; 4];
                     for (k, t) in jt.targets.iter().enumerate() {
                         let l = if func.list(t.args).is_empty() {
-                            self.labels[t.block.index()]
+                            self.goto[t.block.index()]
                         } else {
                             let l = self.asm.new_label();
                             stubs[k] = Some(l);
@@ -2242,7 +2280,7 @@ impl Codegen {
                     let mut stubs: Vec<(Label, Block, ValueList)> = Vec::new();
                     for t in &jt.targets {
                         if func.list(t.args).is_empty() {
-                            entry_labels.push(self.labels[t.block.index()]);
+                            entry_labels.push(self.goto[t.block.index()]);
                         } else {
                             let sl = self.asm.new_label();
                             entry_labels.push(sl);
@@ -2537,6 +2575,22 @@ impl Codegen {
                 let s = (k as u64 + 1).trailing_zeros() as u8;
                 self.asm.lsl_imm(w64, SCRATCH1, x, s);
                 self.asm.sub_reg(w64, d, SCRATCH1, x);
+            }
+            // -(2^s): `neg d, x, lsl #s`.
+            _ if k < 0 && k.unsigned_abs().is_power_of_two() => {
+                let s = k.unsigned_abs().trailing_zeros() as u8;
+                self.asm.alu_shifted(SUB_SH, w64, d, XZR, x, Shift::Lsl, s);
+            }
+            // (2^s + 1) << t, as 40 is: `add d, x, x, lsl #s; lsl d, d, #t`.
+            _ if k > 0 && {
+                let m = k >> k.trailing_zeros();
+                m > 2 && ((m - 1) as u64).is_power_of_two()
+            } =>
+            {
+                let t = k.trailing_zeros() as u8;
+                let s = ((k >> t) - 1).trailing_zeros() as u8;
+                self.asm.alu_shifted(ADD_SH, w64, d, x, x, Shift::Lsl, s);
+                self.asm.lsl_imm(w64, d, d, t);
             }
             _ => {
                 self.asm.mov_imm64(SCRATCH1, k as u64);
@@ -2980,9 +3034,22 @@ impl Codegen {
     // Calls & edges
     // =========================================================================
 
+    /// The register to call `callee` through: its own, or `x8`. Setting up
+    /// the arguments writes only the argument registers, which hold no value
+    /// live at a call (`args_ok`).
+    fn call_target(&mut self, callee: Value) -> Gpr {
+        if let Some(r) = self.gpr_of(callee)
+            && self.konst[callee.index()].is_none()
+        {
+            return r;
+        }
+        self.load_gpr_into(callee, SCRATCH2);
+        SCRATCH2
+    }
+
     fn emit_call_args(&mut self, args: &[Value], sig: &Signature) {
-        // Because `INT_ARGS` (`X0`..`X7`) and `FLOAT_ARGS` (`D0`..`D7`) are never
-        // allocated by the linear scanner, writing them cannot clobber any live value.
+        // The argument registers (`x0`..`x7`, `d0`..`d7`) hold no value live
+        // at a call (`args_ok`): writing them clobbers nothing still needed.
         let mut gi = 0usize;
         let mut fi = 0usize;
         for (&v, &t) in args.iter().zip(&sig.params) {
@@ -3079,7 +3146,7 @@ impl Codegen {
 
         // Jump to normal block (skip if pad is emitted right after and normal isn't next).
         let skip_pad = self.asm.new_label();
-        self.asm.b(self.labels[normal_block.index()]);
+        self.asm.b(self.goto[normal_block.index()]);
 
         // Landing pad stub: unwinder jumps here with FP restored, SP unknown,
         // and all other registers clobbered.
@@ -3101,7 +3168,7 @@ impl Codegen {
             self.emit_parallel_move(func, pargs, pad_params);
         }
         if next_block != Some(pad_block) {
-            self.asm.b(self.labels[pad_block.index()]);
+            self.asm.b(self.goto[pad_block.index()]);
         }
         self.asm.bind(skip_pad);
     }
@@ -3119,7 +3186,7 @@ impl Codegen {
             self.emit_parallel_move(func, a, params);
         }
         if next_block != Some(target) {
-            self.asm.b(self.labels[target.index()]);
+            self.asm.b(self.goto[target.index()]);
         }
     }
 
