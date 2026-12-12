@@ -2348,8 +2348,8 @@ impl Codegen {
                 else_dest,
             } => {
                 let test = self.branch_test(func, cond, flags);
-                let then_empty = func.list(then_dest.args).is_empty();
-                let else_empty = func.list(else_dest.args).is_empty();
+                let then_empty = self.no_moves(func, then_dest.block, then_dest.args);
+                let else_empty = self.no_moves(func, else_dest.block, else_dest.args);
 
                 if then_empty && else_empty {
                     if next_block == Some(then_dest.block) {
@@ -2360,6 +2360,12 @@ impl Codegen {
                         self.branch(test, true, self.goto[then_dest.block.index()]);
                         self.asm.b(self.goto[else_dest.block.index()]);
                     }
+                } else if else_empty {
+                    self.branch(test, false, self.goto[else_dest.block.index()]);
+                    self.emit_edge(func, then_dest.block, then_dest.args, next_block);
+                } else if then_empty {
+                    self.branch(test, true, self.goto[then_dest.block.index()]);
+                    self.emit_edge(func, else_dest.block, else_dest.args, next_block);
                 } else {
                     let else_stub = self.asm.new_label();
                     self.branch(test, false, else_stub);
@@ -3359,6 +3365,16 @@ impl Codegen {
             self.asm.b(self.goto[pad_block.index()]);
         }
         self.asm.bind(skip_pad);
+    }
+
+    /// Whether every argument of an edge to `target` is already in its
+    /// parameter's place.
+    fn no_moves(&self, func: &Function, target: Block, args: ValueList) -> bool {
+        let params = func.block_params(target);
+        func.list(args)
+            .iter()
+            .zip(params)
+            .all(|(&a, &p)| a == p || self.same_place(func, a, p))
     }
 
     fn emit_edge(
