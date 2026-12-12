@@ -856,13 +856,11 @@ impl Codegen {
     fn fold_addrs(&mut self, f: &Function) {
         for n in 0..self.addr_insts.len() {
             let (mem_inst, mem_ord) = self.addr_insts[n];
-            let (addr, offset) = match *f.inst(mem_inst) {
-                InstData::Load { addr, offset, .. } | InstData::Store { addr, offset, .. } => {
-                    (addr, offset)
-                }
+            let addr = match *f.inst(mem_inst) {
+                InstData::Load { addr, .. } | InstData::Store { addr, .. } => addr,
                 _ => continue,
             };
-            if self.uses[addr.index()] != 1
+            if self.uses[addr.index()] == 0
                 || self.span[addr.index()].home >= SHARED
                 || self.span[addr.index()].first >= mem_ord
                 || self.konst[addr.index()].is_some()
@@ -882,17 +880,40 @@ impl Codegen {
             else {
                 continue;
             };
-            // Case 1: `base + const` folded into `[base + (c + offset)]`.
+            // Case 1: `base + const` folded into `[base + (c + offset)]`, at
+            // every use if each is the address of a load or store (they
+            // are in its block, so among the next in `addr_insts`).
             if let Some((base, c)) = match (self.konst[a.index()], self.konst[b.index()]) {
                 (None, Some(c)) => Some((a, c)),
                 (Some(c), None) => Some((b, c)),
                 _ => None,
             } {
-                if c.checked_add(offset).is_some() {
+                let last = self.span[addr.index()].last;
+                let mut left = self.uses[addr.index()];
+                for &(i, o) in &self.addr_insts[n..] {
+                    if o > last {
+                        break;
+                    }
+                    if let InstData::Load {
+                        addr: x, offset, ..
+                    }
+                    | InstData::Store {
+                        addr: x, offset, ..
+                    } = *f.inst(i)
+                        && x == addr
+                        && c.checked_add(offset).is_some()
+                    {
+                        left -= 1;
+                    }
+                }
+                if left == 0 {
                     self.no_code[ai.index()] = true;
                     self.uses[addr.index()] = 0;
-                    self.span[base.index()].last = self.span[base.index()].last.max(mem_ord);
+                    self.span[base.index()].last = self.span[base.index()].last.max(last);
                 }
+                continue;
+            }
+            if self.uses[addr.index()] != 1 {
                 continue;
             }
             if self.konst[a.index()].is_some() || self.konst[b.index()].is_some() {

@@ -748,6 +748,59 @@ impl Gen<'_> {
         }
     }
 
+    /// An address in the stack slot and an offset from it for an access of
+    /// `bytes`: the slot's address, or that plus a constant or a scaled
+    /// index (`x & 3` times 8), as addressing modes may fold. A constant
+    /// one is sometimes also the address of a second access, and read as a
+    /// value (less the slot's, so the result does not depend on where the
+    /// frame is).
+    fn address(&mut self, b: &mut FunctionBuilder, bytes: u32) -> (Value, i32) {
+        let room = 65 - bytes as usize;
+        let base = b.ins().stack_addr(self.slot, 0);
+        match self.rng.below(4) {
+            0 | 1 => (base, self.rng.below(room) as i32),
+            2 => {
+                let k = self.rng.below(64) as i64;
+                let a = b.ins().iadd_imm(base, k);
+                if self.rng.below(2) == 0 {
+                    let off = self.rng.below(57) as i32 - k as i32;
+                    if self.rng.below(2) == 0 {
+                        let r = b.ins().load(Type::I64, a, off);
+                        self.push(r);
+                    } else {
+                        let x = self.value(b, Type::I64);
+                        b.ins().store(x, a, off);
+                    }
+                }
+                if self.rng.below(4) == 0 {
+                    let d = b.ins().isub(a, base);
+                    self.push(d);
+                }
+                (a, self.rng.below(room) as i32 - k as i32)
+            }
+            _ => {
+                let x = self.value(b, Type::I64);
+                let i = match self.rng.below(3) {
+                    0 => {
+                        let i = b.ins().band_imm(x, 3);
+                        b.ins().ishl_imm(i, 3)
+                    }
+                    1 => {
+                        let i = b.ins().band_imm(x, 3);
+                        b.ins().imul_imm(i, 8)
+                    }
+                    _ => b.ins().band_imm(x, 24),
+                };
+                let a = if self.rng.below(2) == 0 {
+                    b.ins().iadd(base, i)
+                } else {
+                    b.ins().iadd(i, base)
+                };
+                (a, self.rng.below(room - 24) as i32)
+            }
+        }
+    }
+
     fn push(&mut self, v: Value) {
         self.pool.push(v);
     }
@@ -1113,11 +1166,11 @@ impl Gen<'_> {
                     } else {
                         t
                     };
-                    let off = self.rng.below(65 - access.bytes() as usize) as i32;
                     if access == t && self.rng.below(4) == 0 {
+                        let off = self.rng.below(65 - access.bytes() as usize) as i32;
                         b.ins().stack_store(x, self.slot, off);
                     } else {
-                        let base = b.ins().stack_addr(self.slot, 0);
+                        let (base, off) = self.address(b, access.bytes());
                         match access {
                             _ if access == t => b.ins().store(x, base, off),
                             Type::I8 => b.ins().istore8(x, base, off),
@@ -1135,11 +1188,11 @@ impl Gen<'_> {
                     } else {
                         t
                     };
-                    let off = self.rng.below(65 - access.bytes() as usize) as i32;
                     let r = if access == t && self.rng.below(4) == 0 {
+                        let off = self.rng.below(65 - access.bytes() as usize) as i32;
                         b.ins().stack_load(t, self.slot, off)
                     } else {
-                        let base = b.ins().stack_addr(self.slot, 0);
+                        let (base, off) = self.address(b, access.bytes());
                         let signed = self.rng.below(2) == 0;
                         match (access, signed) {
                             _ if access == t => b.ins().load(t, base, off),
