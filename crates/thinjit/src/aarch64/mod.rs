@@ -254,6 +254,16 @@ pub(crate) struct Codegen {
     pm_dst: Vec<Value>,
     // Scratch for dom_order check
     seen_from_before: Vec<bool>,
+    /// Per block: the branches to it.
+    preds: Vec<u32>,
+    /// The last block ended by falling through to the next with no moves,
+    /// and left the flags as they were.
+    fell_through: bool,
+    /// Per stack slot: written whole by the entry block before any read of
+    /// it there and before any call, so it needs no zeroing.
+    set_first: Vec<bool>,
+    /// `set_first`'s scratch: slots the entry block has read so far.
+    read_first: Vec<bool>,
 }
 
 impl Codegen {
@@ -387,6 +397,9 @@ impl Codegen {
 
         // Zero stack slots that need zeroing.
         for &ss in func.zeroed_stack_slots() {
+            if self.set_first[ss.index()] {
+                continue;
+            }
             let r = self.var_reg[ss.index()];
             if r != NO_REG {
                 if self.slot_ty[ss.index()] == Some(Type::F64) {
@@ -438,7 +451,12 @@ impl Codegen {
         for (bi, &block) in layout.iter().enumerate() {
             let next_block = layout.get(bi + 1).copied();
             self.asm.bind(self.labels[block.index()]);
-            self.flags = None;
+            // The flags hold on into a block only the one before falls
+            // through to.
+            if !(self.fell_through && self.preds[block.index()] == 1) {
+                self.flags = None;
+            }
+            self.fell_through = false;
             for &inst in func.block_insts(block) {
                 if self.no_code[inst.index()] {
                     continue;
@@ -527,6 +545,14 @@ impl Codegen {
         self.slot_ty.resize(ns, None);
         self.slot_loads.clear();
         self.slot_stores.clear();
+        self.set_first.clear();
+        self.set_first.resize(ns, false);
+        // In the entry block: slots read so far, and whether a call came.
+        let mut read_first = std::mem::take(&mut self.read_first);
+        read_first.clear();
+        read_first.resize(ns, false);
+        let mut called = false;
+        let entry = func.layout().first().copied();
         self.fused.clear();
         self.fused.resize(ni, false);
         self.adjacent.clear();
@@ -616,6 +642,8 @@ impl Codegen {
         // Dominance-order check (ignoring unreachable blocks).
         self.seen_from_before.clear();
         self.seen_from_before.resize(nb, false);
+        self.preds.clear();
+        self.preds.resize(nb, 0);
         if let Some(&entry) = func.layout().first() {
             self.seen_from_before[entry.index()] = true;
         }
@@ -630,6 +658,7 @@ impl Codegen {
                 continue;
             };
             for_each_target_block(func, last, |t| {
+                self.preds[t.index()] += 1;
                 let ti = block_pos[t.index()] as usize;
                 if ti > bi {
                     if reachable {
@@ -670,10 +699,12 @@ impl Codegen {
                 for &r in func.inst_results(inst) {
                     self.touch(r, ord, b.index() as u32);
                 }
+                let in_entry = Some(b) == entry;
                 match *func.inst(inst) {
                     InstData::StackLoad { ty, slot, offset } => {
                         self.slot_use(func, slot, Some(ty), offset);
                         self.slot_reads[slot.index()] += 1;
+                        read_first[slot.index()] |= in_entry;
                         let r = func.inst_results(inst)[0];
                         self.slot_loads.push((inst, r, slot, ord));
                     }
@@ -684,12 +715,25 @@ impl Codegen {
                     } => {
                         self.slot_use(func, slot, Some(func.value_type(value)), offset);
                         self.slot_stores.push((ord, slot));
+                        let whole = offset == 0
+                            && func.value_type(value).bytes() == func.stack_slot_size(slot);
+                        if in_entry && whole && !called && !read_first[slot.index()] {
+                            self.set_first[slot.index()] = true;
+                        }
                     }
-                    InstData::StackAddr { slot, .. } => self.slot_use(func, slot, None, 0),
+                    InstData::StackAddr { slot, .. } => {
+                        self.slot_use(func, slot, None, 0);
+                        read_first[slot.index()] |= in_entry;
+                    }
+                    InstData::Call { .. }
+                    | InstData::CallIndirect { .. }
+                    | InstData::TryCall { .. }
+                    | InstData::TryCallIndirect { .. } => called = true,
                     _ => {}
                 }
                 if let Fold::Slot(slot, _) = self.fold[inst.index()] {
                     self.slot_use(func, slot, None, 0);
+                    read_first[slot.index()] |= in_entry;
                 }
                 if matches!(
                     func.inst(inst),
@@ -780,6 +824,8 @@ impl Codegen {
                 });
             }
         }
+
+        self.read_first = read_first;
 
         // Merge overlapping loops when !dom_order.
         if !self.dom_order && !self.loops.is_empty() {
@@ -2229,6 +2275,10 @@ impl Codegen {
             }
             InstData::Jump { dest } => {
                 self.emit_edge(func, dest.block, dest.args, next_block);
+                if next_block == Some(dest.block) && func.list(dest.args).is_empty() {
+                    self.flags = flags;
+                    self.fell_through = true;
+                }
             }
             InstData::Brif {
                 cond,

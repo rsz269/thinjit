@@ -432,6 +432,43 @@ fn branching_on_a_compared_flag() {
     }
 }
 
+/// The flags of a compare in the block before a loop head that it falls
+/// into are not the ones the head finds when the loop comes back: there,
+/// a compare that set the zero flag ends the body.
+#[test]
+fn flags_do_not_reach_a_loop_head_through_its_back_edge() {
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+        let n = b.declare_var(I64);
+        let seven = b.ins().icmp_imm(IntCC::Eq, p[0], 7);
+        let (head, body, hit, exit) = (
+            b.create_block(),
+            b.create_block(),
+            b.create_block(),
+            b.create_block(),
+        );
+        b.ins().jump(head, &[]);
+        b.switch_to_block(head);
+        b.ins().brif(seven, hit, &[], body, &[]);
+        b.switch_to_block(body);
+        let k = b.use_var(n);
+        let k = b.ins().iadd_imm(k, 1);
+        b.def_var(n, k);
+        // `cmp k, #2`: equal on the second time round, and back to the head.
+        let more = b.ins().icmp_imm(IntCC::Ule, k, 2);
+        b.ins().brif(more, head, &[], exit, &[]);
+        b.switch_to_block(hit);
+        let h = b.ins().iconst(I64, 100);
+        b.ins().return_(&[h]);
+        b.switch_to_block(exit);
+        let k = b.use_var(n);
+        b.ins().return_(&[k]);
+    });
+    for (x, want) in [(5, 3), (7, 100), (0, 3)] {
+        assert_eq!((x, f(x)), (x, want));
+    }
+}
+
 /// A float computed in `rax` and returned at once is still returned in `xmm0`.
 #[test]
 fn returning_a_float_made_just_before() {
