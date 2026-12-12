@@ -224,6 +224,9 @@ pub(crate) struct Codegen {
     var_fpr_mask: u64,
     /// Loads of slots: the load, its result, the slot, its position.
     slot_loads: Vec<(Inst, Value, StackSlot, u32)>,
+    /// The integer `iadd`, `isub`, `band`, `bor` and `bxor` instructions
+    /// with an operand shifted by a constant, for `fold_shifts`.
+    alu_insts: Vec<Inst>,
     /// Stores to slots: position, slot and the value stored.
     slot_stores: Vec<(u32, StackSlot, Value)>,
     /// For each entry-block parameter, the pool index of its argument
@@ -243,6 +246,8 @@ pub(crate) struct Codegen {
     fused_as: Vec<Option<(Value, bool)>>,
     /// Integers known to be 0 or 1 in the whole register (a `cset`'s).
     is_bool: Vec<bool>,
+    /// Results of shifts by a constant, for `fold_shifts`.
+    is_shift: Vec<bool>,
     /// Instructions folded into this one.
     fold: Vec<Fold>,
     /// What the flags hold for the next instruction.
@@ -580,6 +585,8 @@ impl Codegen {
         self.fused_as.resize(ni, None);
         self.is_bool.clear();
         self.is_bool.resize(nv, false);
+        self.is_shift.clear();
+        self.is_shift.resize(nv, false);
         self.fold.clear();
         self.fold.resize(ni, Fold::None);
 
@@ -912,6 +919,24 @@ impl Codegen {
                     InstData::Overflow { .. } => {
                         self.is_bool[func.inst_results(inst)[1].index()] = true;
                     }
+                    InstData::Binary {
+                        op: BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr,
+                        args: [_, c],
+                    } if self.konst[c.index()].is_some() => {
+                        self.is_shift[func.inst_results(inst)[0].index()] = true;
+                    }
+                    // With an operand shifted by a constant before it.
+                    InstData::Binary {
+                        op:
+                            BinaryOp::Iadd
+                            | BinaryOp::Isub
+                            | BinaryOp::Band
+                            | BinaryOp::Bor
+                            | BinaryOp::Bxor,
+                        args: [x, y],
+                    } if self.is_shift[x.index()] || self.is_shift[y.index()] => {
+                        self.alu_insts.push(inst)
+                    }
                     _ => {}
                 }
                 match *func.inst(inst) {
@@ -999,33 +1024,24 @@ impl Codegen {
     /// After `fold_insts`, whose folds look through the instructions they
     /// take and so come first.
     fn fold_shifts(&mut self, func: &Function) {
-        for &b in func.layout() {
-            for &inst in func.block_insts(b) {
-                if self.no_code[inst.index()] || self.fold[inst.index()] != Fold::None {
-                    continue;
-                }
-                let InstData::Binary { op, args: [x, y] } = *func.inst(inst) else {
-                    continue;
-                };
-                if !matches!(
-                    op,
-                    BinaryOp::Iadd
-                        | BinaryOp::Isub
-                        | BinaryOp::Band
-                        | BinaryOp::Bor
-                        | BinaryOp::Bxor
-                ) {
-                    continue;
-                }
-                let ty = func.value_type(func.inst_results(inst)[0]);
-                if ty != Type::I64 && ty != Type::I32 {
-                    continue;
-                }
-                if let Some(fold) = self.shift_fold(func, op, ty.bits() as u8, x, y) {
-                    self.fold[inst.index()] = fold;
-                }
+        let mut insts = std::mem::take(&mut self.alu_insts);
+        for &inst in &insts {
+            if self.no_code[inst.index()] || self.fold[inst.index()] != Fold::None {
+                continue;
+            }
+            let InstData::Binary { op, args: [x, y] } = *func.inst(inst) else {
+                continue;
+            };
+            let ty = func.value_type(x);
+            if ty != Type::I64 && ty != Type::I32 {
+                continue;
+            }
+            if let Some(fold) = self.shift_fold(func, op, ty.bits() as u8, x, y) {
+                self.fold[inst.index()] = fold;
             }
         }
+        insts.clear();
+        self.alu_insts = insts;
     }
 
     /// The fold of `fold_shifts` for `op` on `x` and `y`, if there is one,
