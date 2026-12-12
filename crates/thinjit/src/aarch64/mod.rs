@@ -16,6 +16,8 @@ use std::collections::BinaryHeap;
 
 use crate::Error;
 use crate::compiled::{CompiledFunction, Reloc, SrcSpan};
+use crate::divide;
+use crate::fold::{fold_binary, fold_icmp, stored_const};
 use crate::ir::*;
 use crate::verify::for_each_operand;
 use asm::*;
@@ -65,20 +67,27 @@ const CALLEE_SAVED_GPR: [Gpr; 10] = [X19, X20, X21, X22, X23, X24, X25, X26, X27
 /// Callee-saved FPRs in AAPCS64 (`d8`..`d15`, low 64 bits preserved).
 const CALLEE_SAVED_FPR: [Fpr; 8] = [D8, D9, D10, D11, D12, D13, D14, D15];
 
-/// Allocatable GPR pool: caller-saved first (`0..7`), then callee-saved (`7..17`).
-const INT_REGS: [Gpr; 17] = [
-    X9, X10, X11, X12, X13, X14, X15, X19, X20, X21, X22, X23, X24, X25, X26, X27, X28,
+/// Allocatable GPR pool: caller-saved first (`0..7`), then the argument
+/// registers (`7..15`), then callee-saved (`15..25`). The argument registers
+/// hold only values that meet no call or atomic read-modify-write, which
+/// write them.
+const INT_REGS: [Gpr; 25] = [
+    X9, X10, X11, X12, X13, X14, X15, X0, X1, X2, X3, X4, X5, X6, X7, X19, X20, X21, X22, X23, X24,
+    X25, X26, X27, X28,
 ];
 const NUM_CALLER_GPR: usize = 7;
+const NUM_GPR_BEFORE_SAVED: usize = NUM_CALLER_GPR + INT_ARGS.len();
 const PINNED_GPR: Gpr = X19;
-const PINNED_POOL_IDX: usize = NUM_CALLER_GPR; // X19
+const PINNED_POOL_IDX: usize = NUM_GPR_BEFORE_SAVED; // X19
 
-/// Allocatable FPR pool: caller-saved first (`0..14`), then callee-saved (`14..22`).
-const FLT_REGS: [Fpr; 22] = [
-    D18, D19, D20, D21, D22, D23, D24, D25, D26, D27, D28, D29, D30, D31, D8, D9, D10, D11, D12,
-    D13, D14, D15,
+/// Allocatable FPR pool: caller-saved first (`0..14`), then the argument
+/// registers (`14..22`), then callee-saved (`22..30`).
+const FLT_REGS: [Fpr; 30] = [
+    D18, D19, D20, D21, D22, D23, D24, D25, D26, D27, D28, D29, D30, D31, D0, D1, D2, D3, D4, D5,
+    D6, D7, D8, D9, D10, D11, D12, D13, D14, D15,
 ];
 const NUM_CALLER_FPR: usize = 14;
+const NUM_FPR_BEFORE_SAVED: usize = NUM_CALLER_FPR + FLOAT_ARGS.len();
 
 #[derive(Clone, Copy)]
 struct Span {
@@ -101,6 +110,34 @@ impl Default for Span {
     }
 }
 
+/// Where a load or store finds its address, when the instruction that made
+/// the address is folded into it.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Fold {
+    /// The address operand itself.
+    #[default]
+    None,
+    /// `[fp + disp]`: a stack slot, and an offset into it.
+    Slot(StackSlot, i32),
+    /// `[base + offset]`, the offset including the instruction's own.
+    Reg(Value, i32),
+    /// `[base + index]`, the index shifted left by the access size if `scaled`.
+    Index(Value, Value, bool),
+    /// On an `icmp` of a `band` with 0: `tst` of the `band`'s operands.
+    Tst(Value, Value),
+}
+
+/// What the condition flags hold after a fused compare, for the branch or
+/// select that reads it next.
+#[derive(Clone, Copy)]
+enum Flags {
+    /// The bool `Value` is the condition `Cond` of the flags.
+    Cond(Value, Cond),
+    /// Not computed yet: the bool `Value` is whether the integer of the
+    /// second `Value` (of the `Type`) is zero (`true`) or not, for `cbz`.
+    Zero(Value, Value, Type, bool),
+}
+
 #[derive(Default)]
 pub(crate) struct Codegen {
     asm: Asm,
@@ -121,6 +158,30 @@ pub(crate) struct Codegen {
     slot_disp: Vec<i32>,
     uses: Vec<u32>,
     no_code: Vec<bool>,
+    /// Values that need no place: a fused compare's bool, a folded address.
+    skip: Vec<bool>,
+    /// Where calls and atomic read-modify-writes are, which write the
+    /// argument registers.
+    clobbers: Vec<u32>,
+    /// The results of calls.
+    call_result: Vec<bool>,
+    /// For each entry-block parameter, the pool index of its argument
+    /// register.
+    param_reg: Vec<u8>,
+    /// Compares (`icmp`, `fcmp`, overflow checks) that only set the flags
+    /// for the `brif` or `select` after them.
+    fused: Vec<bool>,
+    /// Fused compares whose `brif` comes right after them, with no code
+    /// between: a compare with 0 is left to the branch (`cbz`), which reads
+    /// the operand later, when no other instruction can have taken its
+    /// register.
+    adjacent: Vec<bool>,
+    /// Integers known to be 0 or 1 in the whole register (a `cset`'s).
+    is_bool: Vec<bool>,
+    /// Instructions folded into this one.
+    fold: Vec<Fold>,
+    /// What the flags hold for the next instruction.
+    flags: Option<Flags>,
     pinned: Option<Value>,
     pinned_saved: bool,
     pinned_disp: i32,
@@ -385,15 +446,50 @@ impl Codegen {
         self.konst.clear();
         self.konst.resize(nv, None);
 
+        self.skip.clear();
+        self.skip.resize(nv, false);
+        self.clobbers.clear();
+        self.call_result.clear();
+        self.call_result.resize(nv, false);
+        self.fused.clear();
+        self.fused.resize(ni, false);
+        self.adjacent.clear();
+        self.adjacent.resize(ni, false);
+        self.is_bool.clear();
+        self.is_bool.resize(nv, false);
+        self.fold.clear();
+        self.fold.resize(ni, Fold::None);
+
         // Defer small integer constants so they emit no code at definition and
         // fold as immediates at uses (or materialize into scratch when needed).
+        // Narrow constants are kept sign-extended from 32 bits: their upper
+        // bits are unspecified. Arithmetic and compares of two constants fold.
         for &b in func.layout() {
             for &inst in func.block_insts(b) {
-                if let InstData::Iconst { imm, .. } = *func.inst(inst)
-                    && i32::try_from(imm).is_ok()
-                {
-                    self.konst[func.inst_results(inst)[0].index()] = Some(imm);
-                    self.no_code[inst.index()] = true;
+                match *func.inst(inst) {
+                    InstData::Iconst { ty, imm } => {
+                        if let Ok(c) = i32::try_from(stored_const(ty, imm)) {
+                            self.konst[func.inst_results(inst)[0].index()] = Some(c as i64);
+                            self.no_code[inst.index()] = true;
+                        }
+                    }
+                    InstData::Binary { op, args: [x, y] } => {
+                        if let (Some(a), Some(b)) = (self.konst[x.index()], self.konst[y.index()])
+                            && let Some(c) = fold_binary(op, func.value_type(x), a as i32, b as i32)
+                        {
+                            self.konst[func.inst_results(inst)[0].index()] = Some(c as i64);
+                            self.no_code[inst.index()] = true;
+                        }
+                    }
+                    InstData::Icmp { cc, args: [x, y] } => {
+                        if let (Some(a), Some(b)) = (self.konst[x.index()], self.konst[y.index()])
+                            && let Some(c) = fold_icmp(cc, func.value_type(x), a as i32, b as i32)
+                        {
+                            self.konst[func.inst_results(inst)[0].index()] = Some(c as i64);
+                            self.no_code[inst.index()] = true;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -430,6 +526,8 @@ impl Codegen {
                 }
             }
         }
+
+        self.fold_insts(func);
 
         // Dominance-order check (ignoring unreachable blocks).
         self.seen_from_before.clear();
@@ -477,8 +575,35 @@ impl Codegen {
                 for_each_operand(func, inst, |v| {
                     self.touch(v, ord, b.index() as u32);
                 });
+                match self.fold[inst.index()] {
+                    Fold::Reg(x, _) => self.touch(x, ord, b.index() as u32),
+                    Fold::Index(x, y, _) | Fold::Tst(x, y) => {
+                        self.touch(x, ord, b.index() as u32);
+                        self.touch(y, ord, b.index() as u32);
+                    }
+                    Fold::None | Fold::Slot(..) => {}
+                }
                 for &r in func.inst_results(inst) {
                     self.touch(r, ord, b.index() as u32);
+                }
+                if matches!(
+                    func.inst(inst),
+                    InstData::Call { .. }
+                        | InstData::CallIndirect { .. }
+                        | InstData::TryCall { .. }
+                        | InstData::TryCallIndirect { .. }
+                        | InstData::AtomicRmw { .. }
+                        | InstData::AtomicCas { .. }
+                ) {
+                    self.clobbers.push(ord);
+                }
+                if matches!(
+                    func.inst(inst),
+                    InstData::Call { .. } | InstData::CallIndirect { .. }
+                ) {
+                    for &r in func.inst_results(inst) {
+                        self.call_result[r.index()] = true;
+                    }
                 }
                 match *func.inst(inst) {
                     InstData::Call { func: f, .. } => {
@@ -589,7 +714,188 @@ impl Codegen {
         }
     }
 
+    /// Folds instructions into those that use them, after dead code is
+    /// known: address arithmetic into loads and stores, a `band` into a
+    /// compare with 0 (`tst`), and a compare into the `brif` or `select` right
+    /// after it, which then reads the flags.
+    fn fold_insts(&mut self, func: &Function) {
+        for &b in func.layout() {
+            let mut prev: Option<Inst> = None;
+            let mut last: Option<Inst> = None;
+            for &inst in func.block_insts(b) {
+                if self.no_code[inst.index()] {
+                    continue;
+                }
+                match *func.inst(inst) {
+                    InstData::Icmp { .. } | InstData::Fcmp { .. } => {
+                        self.is_bool[func.inst_results(inst)[0].index()] = true;
+                    }
+                    InstData::Overflow { .. } => {
+                        self.is_bool[func.inst_results(inst)[1].index()] = true;
+                    }
+                    _ => {}
+                }
+                match *func.inst(inst) {
+                    InstData::Load {
+                        addr,
+                        offset,
+                        access,
+                        ..
+                    } => self.fold_addr(func, inst, addr, offset, access),
+                    InstData::Store {
+                        value,
+                        addr,
+                        offset,
+                        access,
+                    } if value != addr => self.fold_addr(func, inst, addr, offset, access),
+                    InstData::Icmp { cc, args: [x, y] }
+                        if matches!(cc, IntCC::Eq | IntCC::Ne)
+                            && self.konst[y.index()] == Some(0)
+                            && self.uses[x.index()] == 1 =>
+                    {
+                        if let ValueDef::Result(d, 0) = func.value_def(x)
+                            && !self.no_code[d.index()]
+                            && let InstData::Binary {
+                                op: BinaryOp::Band,
+                                args: [p, q],
+                            } = *func.inst(d)
+                        {
+                            self.no_code[d.index()] = true;
+                            self.skip[x.index()] = true;
+                            self.uses[x.index()] = 0;
+                            self.fold[inst.index()] = Fold::Tst(p, q);
+                        }
+                    }
+                    InstData::Brif { cond, .. } | InstData::Select { cond, .. }
+                        if self.uses[cond.index()] == 1 && prev.is_some() =>
+                    {
+                        let p = prev.expect("prev");
+                        let flag = match *func.inst(p) {
+                            InstData::Icmp { .. } | InstData::Fcmp { .. } => {
+                                Some(func.inst_results(p)[0])
+                            }
+                            InstData::Overflow { .. } => Some(func.inst_results(p)[1]),
+                            _ => None,
+                        };
+                        if flag == Some(cond) {
+                            self.fused[p.index()] = true;
+                            self.adjacent[p.index()] =
+                                last == Some(p) && matches!(func.inst(inst), InstData::Brif { .. });
+                            self.skip[cond.index()] = true;
+                        }
+                    }
+                    _ => {}
+                }
+                // The last compare stays the one the flags hold over
+                // instructions that leave them alone.
+                if !keeps_flags(func.inst(inst)) {
+                    prev = Some(inst);
+                }
+                last = Some(inst);
+            }
+        }
+    }
+
+    /// Folds what makes the address of a load or store into it: a
+    /// `stack_addr`, an `iadd` of a constant, or an `iadd` of an index
+    /// (shifted by the access size).
+    fn fold_addr(&mut self, func: &Function, inst: Inst, addr: Value, offset: i32, access: Type) {
+        let ValueDef::Result(d, 0) = func.value_def(addr) else {
+            return;
+        };
+        if self.no_code[d.index()] {
+            return;
+        }
+        let fold = match *func.inst(d) {
+            InstData::StackAddr { slot, offset: o } => {
+                let Some(off) = o.checked_add(offset) else {
+                    return;
+                };
+                Fold::Slot(slot, off)
+            }
+            InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [x, y],
+            } if self.uses[addr.index()] == 1 => {
+                let (base, k) = match (self.konst[x.index()], self.konst[y.index()]) {
+                    (_, Some(k)) => (x, Some(k)),
+                    (Some(k), None) => (y, Some(k)),
+                    (None, None) => (x, None),
+                };
+                if let Some(k) = k {
+                    let Some(off) = i32::try_from(k).ok().and_then(|k| k.checked_add(offset))
+                    else {
+                        return;
+                    };
+                    if self.konst[base.index()].is_some() {
+                        return;
+                    }
+                    // A slot's address plus a constant.
+                    if let ValueDef::Result(sd, 0) = func.value_def(base)
+                        && !self.no_code[sd.index()]
+                        && let InstData::StackAddr { slot, offset: o } = *func.inst(sd)
+                        && let Some(off) = o.checked_add(off)
+                    {
+                        self.uses[base.index()] -= 1;
+                        if self.uses[base.index()] == 0 {
+                            self.no_code[sd.index()] = true;
+                            self.skip[base.index()] = true;
+                        }
+                        Fold::Slot(slot, off)
+                    } else {
+                        Fold::Reg(base, off)
+                    }
+                } else {
+                    if offset != 0 {
+                        return;
+                    }
+                    let scale = access.bytes().trailing_zeros() as i64;
+                    let shifted = |me: &Self, v: Value| -> Option<(Inst, Value)> {
+                        let ValueDef::Result(sd, 0) = func.value_def(v) else {
+                            return None;
+                        };
+                        if me.no_code[sd.index()] || me.uses[v.index()] != 1 || scale == 0 {
+                            return None;
+                        }
+                        match *func.inst(sd) {
+                            InstData::Binary {
+                                op: BinaryOp::Ishl,
+                                args: [i, c],
+                            } if me.konst[c.index()] == Some(scale) => Some((sd, i)),
+                            InstData::Binary {
+                                op: BinaryOp::Imul,
+                                args: [i, c],
+                            } if me.konst[c.index()] == Some(1 << scale) => Some((sd, i)),
+                            _ => None,
+                        }
+                    };
+                    if let Some((sd, i)) = shifted(self, y) {
+                        self.no_code[sd.index()] = true;
+                        self.skip[y.index()] = true;
+                        Fold::Index(x, i, true)
+                    } else if let Some((sd, i)) = shifted(self, x) {
+                        self.no_code[sd.index()] = true;
+                        self.skip[x.index()] = true;
+                        Fold::Index(y, i, true)
+                    } else {
+                        Fold::Index(x, y, false)
+                    }
+                }
+            }
+            _ => return,
+        };
+        self.uses[addr.index()] -= 1;
+        if self.uses[addr.index()] == 0 {
+            self.no_code[d.index()] = true;
+            self.skip[addr.index()] = true;
+        }
+        self.fold[inst.index()] = fold;
+    }
+
     fn touch(&mut self, v: Value, ord: u32, block_idx: u32) {
+        if self.skip[v.index()] {
+            return;
+        }
         let sp = &mut self.spans[v.index()];
         if sp.first == UNSEEN {
             sp.first = ord;
@@ -670,6 +976,23 @@ impl Codegen {
         }));
         self.early.sort_by_key(|&v| self.spans[v.index()].lo);
 
+        // Entry-block parameters, by their argument register: one that meets
+        // no call stays there.
+        self.param_reg.clear();
+        self.param_reg.resize(nv, NO_REG);
+        if let Some(&entry) = func.layout().first() {
+            let (mut gi, mut fi) = (0, 0);
+            for &p in func.block_params(entry) {
+                if func.value_type(p).is_int() {
+                    self.param_reg[p.index()] = (NUM_CALLER_GPR + gi) as u8;
+                    gi += 1;
+                } else {
+                    self.param_reg[p.index()] = (NUM_CALLER_FPR + fi) as u8;
+                    fi += 1;
+                }
+            }
+        }
+
         // Active sets for GPR and FPR linear scan.
         let mut gpr_active: [Option<(u32, Value)>; INT_REGS.len()] = [None; INT_REGS.len()];
         let mut fpr_active: [Option<(u32, Value)>; FLT_REGS.len()] = [None; FLT_REGS.len()];
@@ -709,27 +1032,73 @@ impl Codegen {
             }
 
             let crosses_call = crosses(&self.calls, lo, hi);
-            if func.value_type(v).is_int() {
-                let start_idx = if crosses_call { NUM_CALLER_GPR } else { 0 };
-                let mut chosen = None;
-                for (idx, slot) in gpr_active.iter().enumerate().skip(start_idx) {
-                    if pinned_active && idx == PINNED_POOL_IDX {
-                        continue;
-                    }
-                    if slot.is_none() {
-                        chosen = Some(idx);
-                        break;
-                    }
+            let args_ok = !crosses_call && self.args_ok(v, lo, hi);
+            let int = func.value_type(v).is_int();
+            let (caller, before_saved, n) = if int {
+                (NUM_CALLER_GPR, NUM_GPR_BEFORE_SAVED, INT_REGS.len())
+            } else {
+                (NUM_CALLER_FPR, NUM_FPR_BEFORE_SAVED, FLT_REGS.len())
+            };
+            // The registers `v` may have, as a mask over the pool.
+            let all = (1u64 << n) - 1;
+            let saved = all & !((1u64 << before_saved) - 1);
+            let mut allowed = if crosses_call {
+                saved
+            } else if args_ok {
+                all
+            } else {
+                all & !(((1u64 << before_saved) - 1) & !((1u64 << caller) - 1))
+            };
+            if int && pinned_active {
+                allowed &= !(1 << PINNED_POOL_IDX);
+            }
+            let active: &mut [Option<(u32, Value)>] = if int {
+                &mut gpr_active
+            } else {
+                &mut fpr_active
+            };
+            let free = active
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.is_none())
+                .fold(0u64, |m, (k, _)| m | 1 << k)
+                & allowed;
+            // A parameter that may stay in its argument register does; a call's
+            // result goes to the first argument register if it can.
+            let want = if self.param_reg[v.index()] != NO_REG {
+                Some(self.param_reg[v.index()] as usize)
+            } else if self.call_result[v.index()] {
+                Some(caller)
+            } else {
+                None
+            };
+            let chosen = match want {
+                Some(k) if free & (1 << k) != 0 => Some(k),
+                _ if free != 0 => {
+                    // Never another parameter's argument register while
+                    // parameters are still being placed.
+                    let free = if self.param_reg[v.index()] != NO_REG {
+                        free & !(((1u64 << before_saved) - 1) & !((1u64 << caller) - 1))
+                    } else {
+                        free
+                    };
+                    (free != 0).then(|| free.trailing_zeros() as usize)
                 }
-                if let Some(idx) = chosen {
-                    gpr_active[idx] = Some((hi, v));
-                    self.reg[v.index()] = INT_REGS[idx].0;
-                    gpr_used_mask |= 1 << idx;
-                } else {
-                    // Evict the active value in [start_idx..] that ends furthest.
+                _ => None,
+            };
+            let idx = match chosen {
+                Some(k) => Some(k),
+                None => {
+                    // Evict the active value it may take the register of
+                    // that ends furthest, if after `v`.
                     let mut best: Option<(usize, u32, Value)> = None;
-                    for (idx, slot) in gpr_active.iter().enumerate().skip(start_idx) {
-                        if pinned_active && idx == PINNED_POOL_IDX {
+                    for (idx, slot) in active.iter().enumerate() {
+                        if allowed & (1 << idx) == 0 {
+                            continue;
+                        }
+                        if self.param_reg[v.index()] != NO_REG
+                            && (caller..before_saved).contains(&idx)
+                        {
                             continue;
                         }
                         if let Some((end, ov)) = *slot
@@ -740,62 +1109,57 @@ impl Codegen {
                         }
                     }
                     if let Some((idx, _, ov)) = best {
-                        self.reg[ov.index()] = NO_REG;
+                        if int {
+                            self.reg[ov.index()] = NO_REG;
+                        } else {
+                            self.freg[ov.index()] = NO_REG;
+                        }
                         self.spilled.push(ov);
-                        gpr_active[idx] = Some((hi, v));
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                }
+            };
+            match idx {
+                Some(idx) => {
+                    active[idx] = Some((hi, v));
+                    if int {
                         self.reg[v.index()] = INT_REGS[idx].0;
                         gpr_used_mask |= 1 << idx;
                     } else {
-                        self.spilled.push(v);
-                    }
-                }
-            } else {
-                let start_idx = if crosses_call { NUM_CALLER_FPR } else { 0 };
-                let mut chosen = None;
-                for (idx, slot) in fpr_active.iter().enumerate().skip(start_idx) {
-                    if slot.is_none() {
-                        chosen = Some(idx);
-                        break;
-                    }
-                }
-                if let Some(idx) = chosen {
-                    fpr_active[idx] = Some((hi, v));
-                    self.freg[v.index()] = FLT_REGS[idx].0;
-                    fpr_used_mask |= 1 << idx;
-                } else {
-                    let mut best: Option<(usize, u32, Value)> = None;
-                    for (idx, slot) in fpr_active.iter().enumerate().skip(start_idx) {
-                        if let Some((end, ov)) = *slot
-                            && end > hi
-                            && best.is_none_or(|(_, be, _)| end > be)
-                        {
-                            best = Some((idx, end, ov));
-                        }
-                    }
-                    if let Some((idx, _, ov)) = best {
-                        self.freg[ov.index()] = NO_REG;
-                        self.spilled.push(ov);
-                        fpr_active[idx] = Some((hi, v));
                         self.freg[v.index()] = FLT_REGS[idx].0;
                         fpr_used_mask |= 1 << idx;
-                    } else {
-                        self.spilled.push(v);
                     }
                 }
+                None => self.spilled.push(v),
             }
         }
 
         // Record which callee-saved registers were used.
         for (i, &r) in CALLEE_SAVED_GPR.iter().enumerate() {
-            if (gpr_used_mask & (1 << (NUM_CALLER_GPR + i))) != 0 {
+            if (gpr_used_mask & (1 << (NUM_GPR_BEFORE_SAVED + i))) != 0 {
                 self.saved_gpr.push(r);
             }
         }
         for (i, &d) in CALLEE_SAVED_FPR.iter().enumerate() {
-            if (fpr_used_mask & (1 << (NUM_CALLER_FPR + i))) != 0 {
+            if (fpr_used_mask & (1 << (NUM_FPR_BEFORE_SAVED + i))) != 0 {
                 self.saved_fpr.push(d);
             }
         }
+    }
+
+    /// Whether `v`, live over `lo..=hi`, may be in an argument register: no
+    /// call or atomic read-modify-write writes them in that stretch. A
+    /// call's result may start at its call.
+    fn args_ok(&self, v: Value, lo: u32, hi: u32) -> bool {
+        let k = self.clobbers.partition_point(|&c| c < lo);
+        let k = if self.call_result[v.index()] && self.clobbers.get(k) == Some(&lo) {
+            k + 1
+        } else {
+            k
+        };
+        self.clobbers.get(k).is_none_or(|&c| c > hi)
     }
 
     fn layout_frame(&mut self, func: &Function) -> Result<(), Error> {
@@ -1020,6 +1384,182 @@ impl Codegen {
         }
     }
 
+    /// A register holding `v` as a data operand of an instruction where
+    /// register 31 is zero (not an address): `xzr` for the constant 0.
+    fn src_gpr(&mut self, v: Value, scratch: Gpr) -> Gpr {
+        if self.konst[v.index()] == Some(0) {
+            return XZR;
+        }
+        self.load_gpr(v, scratch)
+    }
+
+    /// Where a load or store at `addr + offset` finds its address, with
+    /// what was folded into it (`Fold`): a base register, an index register
+    /// (shifted by the access size if scaled) or an offset. The base goes
+    /// through `SCRATCH0`, the index through `scratch`.
+    fn mem_addr(
+        &mut self,
+        inst: Inst,
+        addr: Value,
+        offset: i32,
+        scratch: Gpr,
+    ) -> (Gpr, Option<(Gpr, bool)>, i32) {
+        match self.fold[inst.index()] {
+            Fold::Slot(ss, o) => (FP, None, self.slot_disp[ss.index()] + o),
+            Fold::Reg(x, off) => (self.load_gpr(x, SCRATCH0), None, off),
+            Fold::Index(x, y, scaled) => {
+                let base = self.load_gpr(x, SCRATCH0);
+                let index = self.load_gpr(y, scratch);
+                (base, Some((index, scaled)), 0)
+            }
+            Fold::None | Fold::Tst(..) => (self.load_gpr(addr, SCRATCH0), None, offset),
+        }
+    }
+
+    /// Sets the flags to compare integers `a` and `b` (or to test the
+    /// `band` folded into `inst`); gives the condition true when `a cc b`.
+    fn int_flags(&mut self, func: &Function, inst: Inst, cc: IntCC, a: Value, b: Value) -> Cond {
+        if let Fold::Tst(p, q) = self.fold[inst.index()] {
+            self.tst(func.value_type(p), p, q);
+            return if cc == IntCC::Eq { Cond::EQ } else { Cond::NE };
+        }
+        let ty = func.value_type(a);
+        let (cc, a, b) = if self.konst[a.index()].is_some() && self.konst[b.index()].is_none() {
+            (swap_cc(cc), b, a)
+        } else {
+            (cc, a, b)
+        };
+        let w64 = ty == Type::I64;
+        let signed = cc.is_signed();
+        let ra = self.load_gpr(a, SCRATCH0);
+        let ra = self.extend_narrow(ty, signed, ra, SCRATCH0);
+        if let Some(k) = self.konst[b.index()] {
+            // The constant as the compare sees it: extended like `a`.
+            let k = match (ty, signed) {
+                (Type::I8, true) => k as i8 as i64,
+                (Type::I8, false) => k as u8 as i64,
+                (Type::I16, true) => k as i16 as i64,
+                (Type::I16, false) => k as u16 as i64,
+                (Type::I32, _) => k as i32 as i64,
+                _ => k,
+            };
+            // `cmp x, #k`, or `cmn x, #-k`, which sets the same flags.
+            if let Some((imm, sh)) = arith_imm(k as u64) {
+                self.asm.subs_imm(w64, XZR, ra, imm, sh);
+            } else if let Some((imm, sh)) = arith_imm(k.unsigned_abs()).filter(|_| k < 0) {
+                self.asm.adds_imm(w64, XZR, ra, imm, sh);
+            } else {
+                self.asm.mov_imm64(SCRATCH1, k as u64);
+                self.asm.cmp_reg(w64, ra, SCRATCH1);
+            }
+        } else {
+            let rb = self.load_gpr(b, SCRATCH1);
+            let rb = self.extend_narrow(ty, signed, rb, SCRATCH1);
+            self.asm.cmp_reg(w64, ra, rb);
+        }
+        int_cond(cc)
+    }
+
+    /// Sets the zero flag for `p & q == 0`, in the width of `ty`.
+    fn tst(&mut self, ty: Type, p: Value, q: Value) {
+        let (p, q) = if self.konst[p.index()].is_some() {
+            (q, p)
+        } else {
+            (p, q)
+        };
+        let w64 = ty == Type::I64;
+        let mask = width_mask(ty);
+        let rp = self.load_gpr(p, SCRATCH0);
+        if let Some(k) = self.konst[q.index()] {
+            let k = k as u64 & mask;
+            if let Some(imm) = encode_logical_imm(w64, k) {
+                self.asm.logical_imm(ANDS_IMM, w64, XZR, rp, imm);
+                return;
+            }
+            self.asm.mov_imm64(SCRATCH1, k);
+            self.asm.tst_reg(w64, rp, SCRATCH1);
+            return;
+        }
+        let rq = self.load_gpr(q, SCRATCH1);
+        if matches!(ty, Type::I8 | Type::I16) {
+            self.asm.and_reg(false, SCRATCH0, rp, rq);
+            let imm = encode_logical_imm(false, mask).expect("mask");
+            self.asm.logical_imm(ANDS_IMM, false, XZR, SCRATCH0, imm);
+        } else {
+            self.asm.tst_reg(w64, rp, rq);
+        }
+    }
+
+    /// Sets the flags so that `cond`, a bool or integer, is true when the
+    /// returned condition holds; reads the flags a fused compare left.
+    fn select_cond(&mut self, func: &Function, cond: Value, flags: Option<Flags>) -> Cond {
+        match flags {
+            Some(Flags::Cond(v, cc)) if v == cond => cc,
+            Some(Flags::Zero(v, x, ty, zero)) if v == cond => {
+                let rx = self.load_gpr(x, SCRATCH2);
+                self.test_nonzero(ty, rx);
+                if zero { Cond::EQ } else { Cond::NE }
+            }
+            _ => {
+                let rc = self.load_gpr(cond, SCRATCH2);
+                let ty = func.value_type(cond);
+                if self.is_bool[cond.index()] {
+                    self.asm.cmp_imm(false, rc, 0);
+                } else {
+                    self.test_nonzero(ty, rc);
+                }
+                Cond::NE
+            }
+        }
+    }
+
+    /// Sets the zero flag if the integer of type `ty` in `r` is zero.
+    fn test_nonzero(&mut self, ty: Type, r: Gpr) {
+        match ty {
+            Type::I8 | Type::I16 => {
+                let imm = encode_logical_imm(false, width_mask(ty)).expect("mask");
+                self.asm.logical_imm(ANDS_IMM, false, XZR, r, imm);
+            }
+            _ => self.asm.cmp_imm(ty == Type::I64, r, 0),
+        }
+    }
+
+    /// How a `brif` on `cond` tests it.
+    fn branch_test(&mut self, func: &Function, cond: Value, flags: Option<Flags>) -> Test {
+        match flags {
+            Some(Flags::Cond(v, cc)) if v == cond => Test::Flags(cc),
+            Some(Flags::Zero(v, x, ty, zero)) if v == cond => {
+                let rx = self.load_gpr(x, SCRATCH0);
+                let rx = self.extend_narrow(ty, false, rx, SCRATCH0);
+                Test::Zero(rx, ty == Type::I64, zero)
+            }
+            _ => {
+                let ty = func.value_type(cond);
+                let rc = self.load_gpr(cond, SCRATCH0);
+                if matches!(ty, Type::I32 | Type::I64) || self.is_bool[cond.index()] {
+                    Test::Zero(rc, ty == Type::I64, false)
+                } else {
+                    self.test_nonzero(ty, rc);
+                    Test::Flags(Cond::NE)
+                }
+            }
+        }
+    }
+
+    /// Branches to `target` if `test` holds (`when` true) or fails.
+    fn branch(&mut self, test: Test, when: bool, target: Label) {
+        match test {
+            Test::Flags(cc) => self.asm.b_cond(if when { cc } else { cc.invert() }, target),
+            Test::Zero(r, w64, zero) => {
+                if zero == when {
+                    self.asm.cbz(w64, r, target);
+                } else {
+                    self.asm.cbnz(w64, r, target);
+                }
+            }
+        }
+    }
+
     /// Extends a narrow integer (`I8`/`I16`) in `src` into `dst` (32-bit), or
     /// returns `src` unchanged for `I32`/`I64`.
     fn extend_narrow(&mut self, ty: Type, signed: bool, src: Gpr, dst: Gpr) -> Gpr {
@@ -1055,6 +1595,13 @@ impl Codegen {
         next_block: Option<Block>,
     ) -> Result<(), Error> {
         let res = func.inst_results(inst);
+        // Flags a fused compare left for a later instruction survive those
+        // that keep them.
+        let flags = if keeps_flags(func.inst(inst)) {
+            None
+        } else {
+            self.flags.take()
+        };
         match *func.inst(inst) {
             InstData::Iconst { imm, .. } => {
                 let v = res[0];
@@ -1071,6 +1618,8 @@ impl Codegen {
                 let d = self.dst_fpr(v);
                 if bits == 0 {
                     self.asm.fmov_from_gpr(d, XZR);
+                } else if let Some(imm8) = encode_fmov_imm(bits) {
+                    self.asm.fmov_imm(d, imm8);
                 } else {
                     self.asm.mov_imm64(SCRATCH0, bits);
                     self.asm.fmov_from_gpr(d, SCRATCH0);
@@ -1084,46 +1633,67 @@ impl Codegen {
                 self.emit_unary(func, op, res[0], x);
             }
             InstData::Overflow { op, args: [a, b] } => {
-                self.emit_overflow(func, op, res[0], res[1], a, b);
+                let fused = self.fused[inst.index()];
+                self.emit_overflow(func, op, res[0], res[1], a, b, fused);
             }
             InstData::Icmp { cc, args: [a, b] } => {
-                let ty = func.value_type(a);
-                let w64 = ty == Type::I64;
-                let ra = self.load_gpr(a, SCRATCH0);
-                let rb = self.load_gpr(b, SCRATCH1);
-                let ra = self.extend_narrow(ty, cc.is_signed(), ra, SCRATCH0);
-                let rb = self.extend_narrow(ty, cc.is_signed(), rb, SCRATCH1);
-                self.asm.cmp_reg(w64, ra, rb);
-                let d = self.dst_gpr(res[0]);
-                self.asm.cset(false, d, int_cond(cc));
-                self.finish_gpr(res[0], d);
+                if self.fused[inst.index()] {
+                    self.flags = Some(
+                        if matches!(cc, IntCC::Eq | IntCC::Ne)
+                            && self.konst[b.index()] == Some(0)
+                            && self.fold[inst.index()] == Fold::None
+                            && self.adjacent[inst.index()]
+                        {
+                            Flags::Zero(res[0], a, func.value_type(a), cc == IntCC::Eq)
+                        } else {
+                            Flags::Cond(res[0], self.int_flags(func, inst, cc, a, b))
+                        },
+                    );
+                } else {
+                    let c = self.int_flags(func, inst, cc, a, b);
+                    let d = self.dst_gpr(res[0]);
+                    self.asm.cset(false, d, c);
+                    self.finish_gpr(res[0], d);
+                }
             }
             InstData::Fcmp { cc, args: [a, b] } => {
                 let fa = self.load_fpr(a, FSCRATCH0);
                 let fb = self.load_fpr(b, FSCRATCH1);
                 self.asm.fcmp(fa, fb);
-                let d = self.dst_gpr(res[0]);
-                self.asm.cset(false, d, float_cond(cc));
-                self.finish_gpr(res[0], d);
+                if self.fused[inst.index()] {
+                    self.flags = Some(Flags::Cond(res[0], float_cond(cc)));
+                } else {
+                    let d = self.dst_gpr(res[0]);
+                    self.asm.cset(false, d, float_cond(cc));
+                    self.finish_gpr(res[0], d);
+                }
             }
             InstData::Select { cond, args: [a, b] } => {
-                let cty = func.value_type(cond);
-                let rc = self.load_gpr(cond, SCRATCH2);
-                let rc = self.extend_narrow(cty, false, rc, SCRATCH2);
-                self.asm.cmp_imm(cty == Type::I64, rc, 0);
+                let cc = self.select_cond(func, cond, flags);
                 let v = res[0];
                 let ty = func.value_type(v);
                 if ty.is_int() {
-                    let ra = self.load_gpr(a, SCRATCH0);
-                    let rb = self.load_gpr(b, SCRATCH1);
+                    let w64 = ty == Type::I64;
                     let d = self.dst_gpr(v);
-                    self.asm.csel(ty == Type::I64, d, ra, rb, Cond::NE);
+                    match (self.konst[a.index()], self.konst[b.index()]) {
+                        (Some(1), Some(0)) => self.asm.cset(w64, d, cc),
+                        (Some(0), Some(1)) => self.asm.cset(w64, d, cc.invert()),
+                        (_, Some(1)) => {
+                            let ra = self.src_gpr(a, SCRATCH0);
+                            self.asm.csinc(w64, d, ra, XZR, cc);
+                        }
+                        _ => {
+                            let ra = self.src_gpr(a, SCRATCH0);
+                            let rb = self.src_gpr(b, SCRATCH1);
+                            self.asm.csel(w64, d, ra, rb, cc);
+                        }
+                    }
                     self.finish_gpr(v, d);
                 } else {
                     let fa = self.load_fpr(a, FSCRATCH0);
                     let fb = self.load_fpr(b, FSCRATCH1);
                     let d = self.dst_fpr(v);
-                    self.asm.fcsel(d, fa, fb, Cond::NE);
+                    self.asm.fcsel(d, fa, fb, cc);
                     self.finish_fpr(v, d);
                 }
             }
@@ -1139,15 +1709,26 @@ impl Codegen {
             } => {
                 let v = res[0];
                 let ty = func.value_type(v);
-                let ra = self.load_gpr(addr, SCRATCH0);
+                let (base, index, off) = self.mem_addr(inst, addr, offset, SCRATCH1);
                 if ty.is_int() {
                     let d = self.dst_gpr(v);
-                    self.asm
-                        .ldr_off(type_size(access), signed, d, ra, offset, SCRATCH1);
+                    match index {
+                        Some((ri, scaled)) => {
+                            self.asm
+                                .ldr_reg(type_size(access), signed, d, base, ri, scaled);
+                        }
+                        None => {
+                            self.asm
+                                .ldr_off(type_size(access), signed, d, base, off, SCRATCH1);
+                        }
+                    }
                     self.finish_gpr(v, d);
                 } else {
                     let d = self.dst_fpr(v);
-                    self.asm.fldr_off(d, ra, offset, SCRATCH1);
+                    match index {
+                        Some((ri, scaled)) => self.asm.fldr_reg(d, base, ri, scaled),
+                        None => self.asm.fldr_off(d, base, off, SCRATCH1),
+                    }
                     self.finish_fpr(v, d);
                 }
             }
@@ -1157,14 +1738,22 @@ impl Codegen {
                 offset,
                 access,
             } => {
-                let ra = self.load_gpr(addr, SCRATCH0);
                 if func.value_type(value).is_int() {
-                    let rv = self.load_gpr(value, SCRATCH1);
-                    self.asm
-                        .str_off(type_size(access), rv, ra, offset, SCRATCH2);
+                    let (base, index, off) = self.mem_addr(inst, addr, offset, SCRATCH2);
+                    let rv = self.src_gpr(value, SCRATCH1);
+                    match index {
+                        Some((ri, scaled)) => {
+                            self.asm.str_reg(type_size(access), rv, base, ri, scaled);
+                        }
+                        None => self.asm.str_off(type_size(access), rv, base, off, SCRATCH2),
+                    }
                 } else {
+                    let (base, index, off) = self.mem_addr(inst, addr, offset, SCRATCH1);
                     let fv = self.load_fpr(value, FSCRATCH0);
-                    self.asm.fstr_off(fv, ra, offset, SCRATCH1);
+                    match index {
+                        Some((ri, scaled)) => self.asm.fstr_reg(fv, base, ri, scaled),
+                        None => self.asm.fstr_off(fv, base, off, SCRATCH1),
+                    }
                 }
             }
             InstData::StackAddr { slot, offset } => {
@@ -1196,7 +1785,7 @@ impl Codegen {
                 let ty = func.value_type(value);
                 let off = self.slot_disp[slot.index()] + offset;
                 if ty.is_int() {
-                    let rv = self.load_gpr(value, SCRATCH0);
+                    let rv = self.src_gpr(value, SCRATCH0);
                     self.asm.str_off(type_size(ty), rv, FP, off, SCRATCH1);
                 } else {
                     let fv = self.load_fpr(value, FSCRATCH0);
@@ -1333,25 +1922,22 @@ impl Codegen {
                 then_dest,
                 else_dest,
             } => {
-                let cty = func.value_type(cond);
-                let rc = self.load_gpr(cond, SCRATCH0);
-                let rc = self.extend_narrow(cty, false, rc, SCRATCH0);
-                let w64 = cty == Type::I64;
+                let test = self.branch_test(func, cond, flags);
                 let then_empty = func.list(then_dest.args).is_empty();
                 let else_empty = func.list(else_dest.args).is_empty();
 
                 if then_empty && else_empty {
                     if next_block == Some(then_dest.block) {
-                        self.asm.cbz(w64, rc, self.labels[else_dest.block.index()]);
+                        self.branch(test, false, self.labels[else_dest.block.index()]);
                     } else if next_block == Some(else_dest.block) {
-                        self.asm.cbnz(w64, rc, self.labels[then_dest.block.index()]);
+                        self.branch(test, true, self.labels[then_dest.block.index()]);
                     } else {
-                        self.asm.cbnz(w64, rc, self.labels[then_dest.block.index()]);
+                        self.branch(test, true, self.labels[then_dest.block.index()]);
                         self.asm.b(self.labels[else_dest.block.index()]);
                     }
                 } else {
                     let else_stub = self.asm.new_label();
-                    self.asm.cbz(w64, rc, else_stub);
+                    self.branch(test, false, else_stub);
                     self.emit_edge(func, then_dest.block, then_dest.args, None);
                     self.asm.bind(else_stub);
                     self.emit_edge(func, else_dest.block, else_dest.args, next_block);
@@ -1489,53 +2075,147 @@ impl Codegen {
         }
 
         let w64 = ty == Type::I64;
-        let ra = self.load_gpr(a, SCRATCH0);
-        let rb = self.load_gpr(b, SCRATCH1);
         let d = self.dst_gpr(res);
-
+        let (ka, kb) = (self.konst[a.index()], self.konst[b.index()]);
+        // The operand that is not a constant, and the constant, for
+        // operations where the order does not matter (or the constant is
+        // second).
+        let with_const = match (ka, kb) {
+            (_, Some(k)) => Some((a, k)),
+            (Some(k), None) if commutes(op) => Some((b, k)),
+            _ => None,
+        };
         match op {
-            BinaryOp::Iadd => self.asm.add_reg(w64, d, ra, rb),
-            BinaryOp::Isub => self.asm.sub_reg(w64, d, ra, rb),
-            BinaryOp::Imul => self.asm.mul(w64, d, ra, rb),
-            BinaryOp::Band => self.asm.and_reg(w64, d, ra, rb),
-            BinaryOp::Bor => self.asm.orr_reg(w64, d, ra, rb),
-            BinaryOp::Bxor => self.asm.eor_reg(w64, d, ra, rb),
-            BinaryOp::Ishl | BinaryOp::Sshr | BinaryOp::Ushr => {
-                let mask = match ty {
-                    Type::I8 => 7u64,
-                    Type::I16 => 15u64,
-                    _ => 0,
-                };
-                let shift_r = if mask != 0 {
-                    let (n, immr, imms) = encode_logical_imm(false, mask).unwrap();
-                    self.asm.and_imm_raw(false, SCRATCH1, rb, n, immr, imms);
-                    SCRATCH1
+            BinaryOp::Iadd | BinaryOp::Isub => {
+                if let Some((x, k)) = with_const {
+                    let k = if op == BinaryOp::Isub { -k } else { k };
+                    let rx = self.load_gpr(x, SCRATCH0);
+                    self.add_const(w64, d, rx, k);
                 } else {
-                    rb
+                    let ra = self.src_gpr(a, SCRATCH0);
+                    let rb = self.src_gpr(b, SCRATCH1);
+                    if op == BinaryOp::Iadd {
+                        self.asm.add_reg(w64, d, ra, rb);
+                    } else {
+                        self.asm.sub_reg(w64, d, ra, rb);
+                    }
+                }
+            }
+            BinaryOp::Imul => match with_const {
+                Some((x, k)) => {
+                    let rx = self.load_gpr(x, SCRATCH0);
+                    self.mul_const(w64, d, rx, k);
+                }
+                None => {
+                    let ra = self.load_gpr(a, SCRATCH0);
+                    let rb = self.load_gpr(b, SCRATCH1);
+                    self.asm.mul(w64, d, ra, rb);
+                }
+            },
+            BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => {
+                let (sh, imm_op) = match op {
+                    BinaryOp::Band => (AND_SH, AND_IMM),
+                    BinaryOp::Bor => (ORR_SH, ORR_IMM),
+                    _ => (EOR_SH, EOR_IMM),
                 };
-                let lhs = match op {
-                    BinaryOp::Sshr => self.extend_narrow(ty, true, ra, SCRATCH0),
-                    BinaryOp::Ushr => self.extend_narrow(ty, false, ra, SCRATCH0),
-                    BinaryOp::Ishl => ra,
-                    _ => unreachable!(),
-                };
-                match op {
-                    BinaryOp::Ishl => self.asm.lslv(w64, d, lhs, shift_r),
-                    BinaryOp::Sshr => self.asm.asrv(w64, d, lhs, shift_r),
-                    BinaryOp::Ushr => self.asm.lsrv(w64, d, lhs, shift_r),
-                    _ => unreachable!(),
+                let ones = |k: i64| if w64 { k == -1 } else { k as u32 == u32::MAX };
+                match with_const {
+                    Some((x, k)) => {
+                        let rx = self.load_gpr(x, SCRATCH0);
+                        let bits = if w64 { k as u64 } else { k as u32 as u64 };
+                        match (op, k) {
+                            (BinaryOp::Band, 0) => self.asm.mov_reg(w64, d, XZR),
+                            (BinaryOp::Bor | BinaryOp::Bxor, 0) => self.asm.mov_reg(w64, d, rx),
+                            (BinaryOp::Band, k) if ones(k) => self.asm.mov_reg(w64, d, rx),
+                            (BinaryOp::Bxor, k) if ones(k) => self.asm.mvn(w64, d, rx),
+                            (BinaryOp::Bor, k) if ones(k) => self.asm.mov_imm64(d, u64::MAX),
+                            _ => {
+                                if let Some(imm) = encode_logical_imm(w64, bits) {
+                                    self.asm.logical_imm(imm_op, w64, d, rx, imm);
+                                } else {
+                                    self.asm.mov_imm64(SCRATCH1, k as u64);
+                                    self.asm
+                                        .alu_shifted(sh, w64, d, rx, SCRATCH1, Shift::Lsl, 0);
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        let ra = self.load_gpr(a, SCRATCH0);
+                        let rb = self.load_gpr(b, SCRATCH1);
+                        self.asm.alu_shifted(sh, w64, d, ra, rb, Shift::Lsl, 0);
+                    }
+                }
+            }
+            BinaryOp::Ishl | BinaryOp::Sshr | BinaryOp::Ushr => {
+                let bits = ty.bits() as u8;
+                if let Some(k) = kb {
+                    let n = (k as u8) & (bits - 1);
+                    let ra = self.load_gpr(a, SCRATCH0);
+                    match (op, ty) {
+                        (BinaryOp::Ishl, _) => self.asm.lsl_imm(w64, d, ra, n),
+                        (BinaryOp::Ushr, Type::I8 | Type::I16) => {
+                            self.asm.ubfm(false, d, ra, n, bits - 1);
+                        }
+                        (BinaryOp::Sshr, Type::I8 | Type::I16) => {
+                            self.asm.sbfm(false, d, ra, n, bits - 1);
+                        }
+                        (BinaryOp::Ushr, _) => self.asm.lsr_imm(w64, d, ra, n),
+                        _ => self.asm.asr_imm(w64, d, ra, n),
+                    }
+                } else {
+                    let ra = self.load_gpr(a, SCRATCH0);
+                    let rb = self.load_gpr(b, SCRATCH1);
+                    let mask = match ty {
+                        Type::I8 => 7u64,
+                        Type::I16 => 15u64,
+                        _ => 0,
+                    };
+                    let shift_r = if mask != 0 {
+                        let imm = encode_logical_imm(false, mask).unwrap();
+                        self.asm.logical_imm(AND_IMM, false, SCRATCH1, rb, imm);
+                        SCRATCH1
+                    } else {
+                        rb
+                    };
+                    let lhs = match op {
+                        BinaryOp::Sshr => self.extend_narrow(ty, true, ra, SCRATCH0),
+                        BinaryOp::Ushr => self.extend_narrow(ty, false, ra, SCRATCH0),
+                        _ => ra,
+                    };
+                    match op {
+                        BinaryOp::Ishl => self.asm.lslv(w64, d, lhs, shift_r),
+                        BinaryOp::Sshr => self.asm.asrv(w64, d, lhs, shift_r),
+                        _ => self.asm.lsrv(w64, d, lhs, shift_r),
+                    }
                 }
             }
             BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem => {
                 let signed = matches!(op, BinaryOp::Sdiv | BinaryOp::Srem);
                 let is_rem = matches!(op, BinaryOp::Srem | BinaryOp::Urem);
+                if let Some(k) = kb
+                    && matches!(ty, Type::I32 | Type::I64)
+                    && self.divide_by_const(w64, signed, is_rem, d, a, k)
+                {
+                    self.finish_gpr(res, d);
+                    return;
+                }
+                let ra = self.load_gpr(a, SCRATCH0);
+                let rb = self.load_gpr(b, SCRATCH1);
                 let lhs = self.extend_narrow(ty, signed, ra, SCRATCH0);
                 let rhs = self.extend_narrow(ty, signed, rb, SCRATCH1);
-                // Trap on division by zero.
-                self.asm.cbnz_rel(w64, rhs, 2);
-                self.asm.brk(0);
+                // Trap on division by zero, unless dividing by a constant.
+                let k = kb.map(|k| ext(k, ty, signed));
+                if k.is_none_or(|k| k == 0) {
+                    self.asm.cbnz_rel(w64, rhs, 2);
+                    self.asm.brk(0);
+                }
                 // For signed 32/64-bit `sdiv`, trap on INT_MIN / -1 (`srem` gives 0).
-                if signed && !is_rem && matches!(ty, Type::I32 | Type::I64) {
+                if signed
+                    && !is_rem
+                    && matches!(ty, Type::I32 | Type::I64)
+                    && k.is_none_or(|k| k == -1)
+                {
                     let ok = self.asm.new_label();
                     self.asm.cmn_imm(w64, rhs, 1);
                     self.asm.b_cond(Cond::NE, ok);
@@ -1567,6 +2247,188 @@ impl Codegen {
         self.finish_gpr(res, d);
     }
 
+    /// `d = x + k`.
+    fn add_const(&mut self, w64: bool, d: Gpr, x: Gpr, k: i64) {
+        if k == 0 {
+            self.asm.mov_reg(w64, d, x);
+        } else if let Some((imm, sh)) = arith_imm(k as u64) {
+            self.asm.add_imm(w64, d, x, imm, sh);
+        } else if let Some((imm, sh)) = arith_imm(k.unsigned_abs()).filter(|_| k < 0) {
+            self.asm.sub_imm(w64, d, x, imm, sh);
+        } else {
+            self.asm.mov_imm64(SCRATCH1, k as u64);
+            self.asm.add_reg(w64, d, x, SCRATCH1);
+        }
+    }
+
+    /// `d = x * k`, with shifts where they do.
+    fn mul_const(&mut self, w64: bool, d: Gpr, x: Gpr, k: i64) {
+        let k = if w64 { k } else { k as i32 as i64 };
+        match k {
+            0 => self.asm.mov_reg(w64, d, XZR),
+            1 => self.asm.mov_reg(w64, d, x),
+            -1 => self.asm.neg(w64, d, x),
+            _ if k > 0 && (k as u64).is_power_of_two() => {
+                self.asm.lsl_imm(w64, d, x, k.trailing_zeros() as u8);
+            }
+            _ if k > 2 && ((k - 1) as u64).is_power_of_two() => {
+                let s = (k - 1).trailing_zeros() as u8;
+                self.asm.alu_shifted(ADD_SH, w64, d, x, x, Shift::Lsl, s);
+            }
+            _ if k > 2 && ((k + 1) as u64).is_power_of_two() => {
+                let s = (k + 1).trailing_zeros() as u8;
+                self.asm.lsl_imm(w64, SCRATCH1, x, s);
+                self.asm.sub_reg(w64, d, SCRATCH1, x);
+            }
+            _ => {
+                self.asm.mov_imm64(SCRATCH1, k as u64);
+                self.asm.mul(w64, d, x, SCRATCH1);
+            }
+        }
+    }
+
+    /// Division (or remainder, `is_rem`) of `a` by the constant `k` into `d`
+    /// without a divide instruction, if `k` is not one it must trap on (0,
+    /// or -1 for a signed quotient). Gives whether it did.
+    fn divide_by_const(
+        &mut self,
+        w64: bool,
+        signed: bool,
+        is_rem: bool,
+        d: Gpr,
+        a: Value,
+        k: i64,
+    ) -> bool {
+        let bits: u32 = if w64 { 64 } else { 32 };
+        let k = if w64 { k } else { k as i32 as i64 };
+        let unit = if signed {
+            k == 1 || (k == -1 && is_rem)
+        } else {
+            (if w64 { k as u64 } else { k as u32 as u64 }) == 1
+        };
+        if unit {
+            let x = self.load_gpr(a, SCRATCH0);
+            if is_rem {
+                self.asm.mov_reg(w64, d, XZR);
+            } else {
+                self.asm.mov_reg(w64, d, x);
+            }
+            return true;
+        }
+        let x = self.load_gpr(a, SCRATCH0);
+        let q = if is_rem { SCRATCH1 } else { d };
+        if signed {
+            let Some(how) = divide::signed(k, bits) else {
+                return false;
+            };
+            match how {
+                divide::Signed::Pow2 { k: s, neg } => {
+                    // (x + (x < 0 ? 2^s - 1 : 0)) >> s, rounding toward zero.
+                    let s = s as u8;
+                    let b = bits as u8;
+                    self.asm.asr_imm(w64, SCRATCH2, x, b - 1);
+                    self.asm
+                        .alu_shifted(ADD_SH, w64, SCRATCH2, x, SCRATCH2, Shift::Lsr, b - s);
+                    if is_rem {
+                        // x - (t & -2^s)
+                        let mask = if w64 {
+                            (-(1i64 << s)) as u64
+                        } else {
+                            (-(1i64 << s)) as u32 as u64
+                        };
+                        let imm = encode_logical_imm(w64, mask).expect("mask");
+                        self.asm.logical_imm(AND_IMM, w64, SCRATCH2, SCRATCH2, imm);
+                        self.asm.sub_reg(w64, d, x, SCRATCH2);
+                        return true;
+                    }
+                    if neg {
+                        self.asm
+                            .alu_shifted(SUB_SH, w64, q, XZR, SCRATCH2, Shift::Asr, s);
+                    } else {
+                        self.asm.asr_imm(w64, q, SCRATCH2, s);
+                    }
+                }
+                divide::Signed::Magic {
+                    magic,
+                    shift,
+                    add,
+                    neg,
+                } => {
+                    if w64 {
+                        self.asm.mov_imm64(SCRATCH2, magic as u64);
+                        self.asm.smulh(SCRATCH2, x, SCRATCH2);
+                    } else {
+                        // The high half of the 64-bit product.
+                        self.asm.sxtw(SCRATCH1, x);
+                        self.asm.mov_imm64(SCRATCH2, magic as u64);
+                        self.asm.mul(true, SCRATCH2, SCRATCH1, SCRATCH2);
+                        self.asm.asr_imm(true, SCRATCH2, SCRATCH2, 32);
+                    }
+                    if add {
+                        if neg {
+                            self.asm.sub_reg(w64, SCRATCH2, SCRATCH2, x);
+                        } else {
+                            self.asm.add_reg(w64, SCRATCH2, SCRATCH2, x);
+                        }
+                    }
+                    if shift > 0 {
+                        self.asm.asr_imm(w64, SCRATCH2, SCRATCH2, shift as u8);
+                    }
+                    // Plus one if negative.
+                    let b = bits as u8;
+                    self.asm
+                        .alu_shifted(ADD_SH, w64, q, SCRATCH2, SCRATCH2, Shift::Lsr, b - 1);
+                }
+            }
+        } else {
+            let du = if w64 { k as u64 } else { k as u32 as u64 };
+            let Some(how) = divide::unsigned(du, bits) else {
+                return false;
+            };
+            match how {
+                divide::Unsigned::Pow2 { k: s } => {
+                    if is_rem {
+                        let imm = encode_logical_imm(w64, du - 1).expect("mask");
+                        self.asm.logical_imm(AND_IMM, w64, d, x, imm);
+                        return true;
+                    }
+                    self.asm.lsr_imm(w64, q, x, s as u8);
+                }
+                divide::Unsigned::Magic { magic, shift, add } => {
+                    if w64 {
+                        self.asm.mov_imm64(SCRATCH2, magic);
+                        self.asm.umulh(SCRATCH2, x, SCRATCH2);
+                    } else {
+                        self.asm.mov_reg(false, SCRATCH1, x);
+                        self.asm.mov_imm64(SCRATCH2, magic as u32 as u64);
+                        self.asm.mul(true, SCRATCH2, SCRATCH1, SCRATCH2);
+                        self.asm.lsr_imm(true, SCRATCH2, SCRATCH2, 32);
+                    }
+                    if add {
+                        // ((x - q) >> 1) + q
+                        self.asm.sub_reg(w64, SCRATCH1, x, SCRATCH2);
+                        self.asm.alu_shifted(
+                            ADD_SH,
+                            w64,
+                            SCRATCH2,
+                            SCRATCH2,
+                            SCRATCH1,
+                            Shift::Lsr,
+                            1,
+                        );
+                    }
+                    self.asm.lsr_imm(w64, q, SCRATCH2, shift as u8);
+                }
+            }
+        }
+        if is_rem {
+            // x - q * k
+            self.asm.mov_imm64(SCRATCH2, k as u64);
+            self.asm.msub(w64, d, q, SCRATCH2, x);
+        }
+        true
+    }
+
     fn emit_unary(&mut self, func: &Function, op: UnaryOp, res: Value, x: Value) {
         let ty = func.value_type(res);
         if op.is_float() {
@@ -1596,6 +2458,9 @@ impl Codegen {
         }
     }
 
+    /// An overflow check: the result into `val`, and the flag into `flag`,
+    /// or only into the flags when `fused` (for the `brif` after it).
+    #[allow(clippy::too_many_arguments)]
     fn emit_overflow(
         &mut self,
         func: &Function,
@@ -1604,37 +2469,74 @@ impl Codegen {
         flag: Value,
         a: Value,
         b: Value,
+        fused: bool,
     ) {
         let w64 = func.value_type(val) == Type::I64;
-        let ra = self.load_gpr(a, SCRATCH0);
-        let rb = self.load_gpr(b, SCRATCH1);
-        match op {
-            OverflowOp::Sadd => {
-                self.asm.adds_reg(w64, SCRATCH2, ra, rb);
-                self.asm.cset(false, SCRATCH1, Cond::VS);
-            }
-            OverflowOp::Ssub => {
-                self.asm.subs_reg(w64, SCRATCH2, ra, rb);
-                self.asm.cset(false, SCRATCH1, Cond::VS);
+        // A result in a register is computed there; flags survive the
+        // move or store of one that is not.
+        let d = if self.uses[val.index()] == 0 {
+            SCRATCH2
+        } else {
+            self.gpr_of(val).unwrap_or(SCRATCH2)
+        };
+        let cc = match op {
+            OverflowOp::Sadd | OverflowOp::Ssub => {
+                let (a, b) = if op == OverflowOp::Sadd
+                    && self.konst[a.index()].is_some()
+                    && self.konst[b.index()].is_none()
+                {
+                    (b, a)
+                } else {
+                    (a, b)
+                };
+                let ra = self.load_gpr(a, SCRATCH0);
+                // `x + k` overflows when `x - (-k)` does.
+                let k = self.konst[b.index()].map(|k| if op == OverflowOp::Ssub { -k } else { k });
+                if let Some((imm, sh)) = k.and_then(|k| arith_imm(k as u64)) {
+                    self.asm.adds_imm(w64, d, ra, imm, sh);
+                } else if let Some((imm, sh)) = k
+                    .filter(|&k| k < 0)
+                    .and_then(|k| arith_imm(k.unsigned_abs()))
+                {
+                    self.asm.subs_imm(w64, d, ra, imm, sh);
+                } else {
+                    let rb = self.src_gpr(b, SCRATCH1);
+                    if op == OverflowOp::Sadd {
+                        self.asm.adds_reg(w64, d, ra, rb);
+                    } else {
+                        self.asm.subs_reg(w64, d, ra, rb);
+                    }
+                }
+                Cond::VS
             }
             OverflowOp::Smul => {
+                let ra = self.load_gpr(a, SCRATCH0);
+                let rb = self.load_gpr(b, SCRATCH1);
                 if w64 {
                     self.asm.mul(true, SCRATCH2, ra, rb);
                     self.asm.smulh(SCRATCH1, ra, rb);
-                    self.asm.asr_imm(true, SCRATCH0, SCRATCH2, 63);
-                    self.asm.cmp_reg(true, SCRATCH1, SCRATCH0);
-                    self.asm.cset(false, SCRATCH1, Cond::NE);
+                    self.asm
+                        .cmp_shifted(true, SCRATCH1, SCRATCH2, Shift::Asr, 63);
                 } else {
                     self.asm.smull(SCRATCH2, ra, rb);
-                    self.asm.sxtw(SCRATCH0, SCRATCH2);
-                    self.asm.cmp_reg(true, SCRATCH2, SCRATCH0);
-                    self.asm.cset(false, SCRATCH1, Cond::NE);
+                    self.asm.cmp_extended_sxtw(SCRATCH2, SCRATCH2);
                 }
+                if d != SCRATCH2 {
+                    self.asm.mov_reg(w64, d, SCRATCH2);
+                }
+                Cond::NE
             }
+        };
+        if self.uses[val.index()] > 0 && self.gpr_of(val).is_none() {
+            self.store_gpr(val, d);
         }
-        // `store_gpr(val, SCRATCH2)` uses `SCRATCH0` as address scratch, keeping `SCRATCH1` intact.
-        self.store_gpr(val, SCRATCH2);
-        self.store_gpr(flag, SCRATCH1);
+        if fused {
+            self.flags = Some(Flags::Cond(flag, cc));
+        } else if self.uses[flag.index()] > 0 {
+            let f = self.dst_gpr(flag);
+            self.asm.cset(false, f, cc);
+            self.finish_gpr(flag, f);
+        }
     }
 
     fn emit_convert(&mut self, func: &Function, op: ConvertOp, res: Value, x: Value) {
@@ -2028,6 +2930,87 @@ impl Codegen {
                 _ => false,
             }
         }
+    }
+}
+
+/// How a branch decides.
+#[derive(Clone, Copy)]
+enum Test {
+    /// On the flags: taken if the condition holds.
+    Flags(Cond),
+    /// On a register (64-bit if the `bool`): taken if it is zero (`true`)
+    /// or not (`false`).
+    Zero(Gpr, bool, bool),
+}
+
+/// The compare of the same operands swapped: `a cc b` is `b swap_cc(cc) a`.
+fn swap_cc(cc: IntCC) -> IntCC {
+    match cc {
+        IntCC::Eq | IntCC::Ne => cc,
+        IntCC::Slt => IntCC::Sgt,
+        IntCC::Sgt => IntCC::Slt,
+        IntCC::Sle => IntCC::Sge,
+        IntCC::Sge => IntCC::Sle,
+        IntCC::Ult => IntCC::Ugt,
+        IntCC::Ugt => IntCC::Ult,
+        IntCC::Ule => IntCC::Uge,
+        IntCC::Uge => IntCC::Ule,
+    }
+}
+
+/// The bits of an integer type, as a mask.
+fn width_mask(ty: Type) -> u64 {
+    match ty {
+        Type::I8 => 0xff,
+        Type::I16 => 0xffff,
+        Type::I32 => 0xffff_ffff,
+        _ => u64::MAX,
+    }
+}
+
+/// Whether the code of `inst` leaves the condition flags as they were, so
+/// that a compare before it can still be read after it. Not an instruction
+/// that is itself a compare.
+fn keeps_flags(inst: &InstData) -> bool {
+    match *inst {
+        InstData::Iconst { .. }
+        | InstData::F64const { .. }
+        | InstData::Unary { .. }
+        | InstData::Convert { .. }
+        | InstData::Load { .. }
+        | InstData::Store { .. }
+        | InstData::StackAddr { .. }
+        | InstData::StackLoad { .. }
+        | InstData::StackStore { .. }
+        | InstData::GetFramePointer
+        | InstData::GetStackPointer => true,
+        InstData::Binary { op, .. } => !matches!(
+            op,
+            BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem
+        ),
+        _ => false,
+    }
+}
+
+/// Whether `x op y` is `y op x`.
+fn commutes(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Iadd | BinaryOp::Imul | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor
+    )
+}
+
+/// The constant `k` of type `ty` as a 64-bit integer, zero- or
+/// sign-extended from its width.
+fn ext(k: i64, ty: Type, signed: bool) -> i64 {
+    match (ty, signed) {
+        (Type::I8, true) => k as i8 as i64,
+        (Type::I8, false) => k as u8 as i64,
+        (Type::I16, true) => k as i16 as i64,
+        (Type::I16, false) => k as u16 as i64,
+        (Type::I32, true) => k as i32 as i64,
+        (Type::I32, false) => k as u32 as i64,
+        _ => k,
     }
 }
 

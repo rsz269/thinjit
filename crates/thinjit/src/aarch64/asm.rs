@@ -342,19 +342,6 @@ impl Asm {
     }
 
     #[inline]
-    pub(crate) fn and_imm_raw(&mut self, w64: bool, rd: Gpr, rn: Gpr, n: u8, immr: u8, imms: u8) {
-        self.emit(
-            sf(w64)
-                | 0x1200_0000
-                | ((n as u32) << 22)
-                | ((immr as u32) << 16)
-                | ((imms as u32) << 10)
-                | ((rn.0 as u32) << 5)
-                | rd.0 as u32,
-        );
-    }
-
-    #[inline]
     pub(crate) fn orr_imm_raw(&mut self, w64: bool, rd: Gpr, rn: Gpr, n: u8, immr: u8, imms: u8) {
         self.emit(
             sf(w64)
@@ -365,6 +352,147 @@ impl Asm {
                 | ((rn.0 as u32) << 5)
                 | rd.0 as u32,
         );
+    }
+
+    /// An add/sub/logical instruction on a shifted register:
+    /// `op rd, rn, rm, shift #amount`, `base` its opcode (`ADD_SH` and so on).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn alu_shifted(
+        &mut self,
+        base: u32,
+        w64: bool,
+        rd: Gpr,
+        rn: Gpr,
+        rm: Gpr,
+        shift: Shift,
+        amount: u8,
+    ) {
+        self.emit(
+            sf(w64)
+                | base
+                | ((shift as u32) << 22)
+                | ((rm.0 as u32) << 16)
+                | ((amount as u32) << 10)
+                | ((rn.0 as u32) << 5)
+                | rd.0 as u32,
+        );
+    }
+
+    /// `lsl rd, rn, #shift` (`ubfm`).
+    #[inline]
+    pub(crate) fn lsl_imm(&mut self, w64: bool, rd: Gpr, rn: Gpr, shift: u8) {
+        let bits = if w64 { 64 } else { 32 };
+        let s = shift & (bits - 1);
+        if s == 0 {
+            self.mov_reg(w64, rd, rn);
+        } else {
+            self.ubfm(w64, rd, rn, (bits - s) & (bits - 1), bits - 1 - s);
+        }
+    }
+
+    /// `lsr rd, rn, #shift` (`ubfm`).
+    #[inline]
+    pub(crate) fn lsr_imm(&mut self, w64: bool, rd: Gpr, rn: Gpr, shift: u8) {
+        let bits = if w64 { 64 } else { 32 };
+        let s = shift & (bits - 1);
+        if s == 0 {
+            self.mov_reg(w64, rd, rn);
+        } else {
+            self.ubfm(w64, rd, rn, s, bits - 1);
+        }
+    }
+
+    /// A logical instruction with a bitmask immediate: `base` is `AND_IMM`,
+    /// `ORR_IMM`, `EOR_IMM` or `ANDS_IMM`; `(n, immr, imms)` from
+    /// `encode_logical_imm`.
+    #[inline]
+    pub(crate) fn logical_imm(
+        &mut self,
+        base: u32,
+        w64: bool,
+        rd: Gpr,
+        rn: Gpr,
+        (n, immr, imms): (u8, u8, u8),
+    ) {
+        self.emit(
+            sf(w64)
+                | base
+                | ((n as u32) << 22)
+                | ((immr as u32) << 16)
+                | ((imms as u32) << 10)
+                | ((rn.0 as u32) << 5)
+                | rd.0 as u32,
+        );
+    }
+
+    /// `cmp rn, rm, shift #amount`.
+    #[inline]
+    pub(crate) fn cmp_shifted(&mut self, w64: bool, rn: Gpr, rm: Gpr, shift: Shift, amount: u8) {
+        self.alu_shifted(0x6b00_0000, w64, XZR, rn, rm, shift, amount);
+    }
+
+    /// `cmp xn, wm, sxtw`: `xn` against the sign extension of `wm`'s low half.
+    #[inline]
+    pub(crate) fn cmp_extended_sxtw(&mut self, rn: Gpr, rm: Gpr) {
+        self.emit(0xeb20_c000 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | 0x1f);
+    }
+
+    /// `tst rn, rm` (`ands xzr, rn, rm`).
+    #[inline]
+    pub(crate) fn tst_reg(&mut self, w64: bool, rn: Gpr, rm: Gpr) {
+        self.alu_shifted(ANDS_SH, w64, XZR, rn, rm, Shift::Lsl, 0);
+    }
+
+    /// `umulh rd, rn, rm`.
+    #[inline]
+    pub(crate) fn umulh(&mut self, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(0x9bc0_7c00 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32);
+    }
+
+    /// `csinc rd, rn, rm, cc`: `cc ? rn : rm + 1`.
+    #[inline]
+    pub(crate) fn csinc(&mut self, w64: bool, rd: Gpr, rn: Gpr, rm: Gpr, cc: Cond) {
+        self.emit(
+            sf(w64)
+                | 0x1a80_0400
+                | ((rm.0 as u32) << 16)
+                | ((cc.0 as u32) << 12)
+                | ((rn.0 as u32) << 5)
+                | rd.0 as u32,
+        );
+    }
+
+    /// `fmov dd, #imm` for a double `encode_fmov_imm` accepts.
+    #[inline]
+    pub(crate) fn fmov_imm(&mut self, dd: Fpr, imm8: u8) {
+        self.emit(0x1e60_1000 | ((imm8 as u32) << 13) | dd.0 as u32);
+    }
+
+    /// Stores `size` bytes from `rt` to `[rn + rm (<< size, if scaled)]`.
+    pub(crate) fn str_reg(&mut self, size: Size, rt: Gpr, rn: Gpr, rm: Gpr, scaled: bool) {
+        let sz = size as u32;
+        let s = if scaled { 1 << 12 } else { 0 };
+        self.emit(
+            (sz << 30)
+                | 0x3820_6800
+                | ((rm.0 as u32) << 16)
+                | s
+                | ((rn.0 as u32) << 5)
+                | rt.0 as u32,
+        );
+    }
+
+    /// `ldr dt, [rn + rm (<< 3, if scaled)]`.
+    pub(crate) fn fldr_reg(&mut self, dt: Fpr, rn: Gpr, rm: Gpr, scaled: bool) {
+        let s = if scaled { 1 << 12 } else { 0 };
+        self.emit(0xfc60_6800 | ((rm.0 as u32) << 16) | s | ((rn.0 as u32) << 5) | dt.0 as u32);
+    }
+
+    /// `str dt, [rn + rm (<< 3, if scaled)]`.
+    pub(crate) fn fstr_reg(&mut self, dt: Fpr, rn: Gpr, rm: Gpr, scaled: bool) {
+        let s = if scaled { 1 << 12 } else { 0 };
+        self.emit(0xfc20_6800 | ((rm.0 as u32) << 16) | s | ((rn.0 as u32) << 5) | dt.0 as u32);
     }
 
     // ---- Moves & immediates ----
@@ -580,7 +708,7 @@ impl Asm {
     }
 
     #[inline]
-    fn ubfm(&mut self, w64: bool, rd: Gpr, rn: Gpr, immr: u8, imms: u8) {
+    pub(crate) fn ubfm(&mut self, w64: bool, rd: Gpr, rn: Gpr, immr: u8, imms: u8) {
         let n = if w64 { 1 << 22 } else { 0 };
         self.emit(
             sf(w64)
@@ -594,7 +722,7 @@ impl Asm {
     }
 
     #[inline]
-    fn sbfm(&mut self, w64: bool, rd: Gpr, rn: Gpr, immr: u8, imms: u8) {
+    pub(crate) fn sbfm(&mut self, w64: bool, rd: Gpr, rn: Gpr, immr: u8, imms: u8) {
         let n = if w64 { 1 << 22 } else { 0 };
         self.emit(
             sf(w64)
@@ -1062,6 +1190,54 @@ impl Asm {
     }
 }
 
+/// Opcodes of shifted-register instructions, for `Asm::alu_shifted`.
+pub(crate) const ADD_SH: u32 = 0x0b00_0000;
+pub(crate) const SUB_SH: u32 = 0x4b00_0000;
+pub(crate) const AND_SH: u32 = 0x0a00_0000;
+pub(crate) const ORR_SH: u32 = 0x2a00_0000;
+pub(crate) const EOR_SH: u32 = 0x4a00_0000;
+pub(crate) const ANDS_SH: u32 = 0x6a00_0000;
+
+/// Opcodes of bitmask-immediate instructions, for `Asm::logical_imm`.
+pub(crate) const AND_IMM: u32 = 0x1200_0000;
+pub(crate) const ORR_IMM: u32 = 0x3200_0000;
+pub(crate) const EOR_IMM: u32 = 0x5200_0000;
+pub(crate) const ANDS_IMM: u32 = 0x7200_0000;
+
+/// The shift of a shifted-register operand.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Shift {
+    Lsl = 0,
+    Lsr = 1,
+    Asr = 2,
+}
+
+/// The 8-bit immediate `fmov d, #imm` takes for `bits`, if it has one: a
+/// double of the form ±(1 + m/16) × 2^e, with 0 ≤ m < 16 and -3 ≤ e ≤ 4.
+pub(crate) fn encode_fmov_imm(bits: u64) -> Option<u8> {
+    if bits & 0x0000_ffff_ffff_ffff != 0 {
+        return None;
+    }
+    let b = (bits >> 61) & 1;
+    let rep = (bits >> 54) & 0xff;
+    if rep != if b == 1 { 0xff } else { 0 } || (bits >> 62) & 1 == b {
+        return None;
+    }
+    let sign = (bits >> 63) as u8;
+    Some((sign << 7) | ((b as u8) << 6) | ((bits >> 48) & 0x3f) as u8)
+}
+
+/// The `add`/`sub` immediate for `v`: 12 bits, possibly shifted left by 12.
+pub(crate) fn arith_imm(v: u64) -> Option<(u32, bool)> {
+    if v < 4096 {
+        Some((v as u32, false))
+    } else if v & 0xfff == 0 && v < (4096 << 12) {
+        Some(((v >> 12) as u32, true))
+    } else {
+        None
+    }
+}
+
 /// Encodes a 32- or 64-bit AArch64 logical bitmask immediate as `(N, immr, imms)`.
 /// Returns `None` if `val` is all zeros, all ones, or not a rotated repeating
 /// contiguous run of 1-bits.
@@ -1149,6 +1325,96 @@ mod tests {
         a.finish_into(&mut out).unwrap();
         assert_eq!(out.len(), 4);
         u32::from_le_bytes(out.try_into().unwrap())
+    }
+
+    /// The instructions of the instruction selection, against `llvm-mc`.
+    #[test]
+    fn selection_encodings() {
+        type Emit<'a> = &'a dyn Fn(&mut Asm);
+        let cases: [(u32, Emit); 24] = [
+            (0x8b02_0c20, &|a| {
+                a.alu_shifted(ADD_SH, true, X0, X1, X2, Shift::Lsl, 3)
+            }), // add x0, x1, x2, lsl #3
+            (0x4b45_0483, &|a| {
+                a.alu_shifted(SUB_SH, false, X3, X4, X5, Shift::Lsr, 1)
+            }), // sub w3, w4, w5, lsr #1
+            (0x8b88_fce6, &|a| {
+                a.alu_shifted(ADD_SH, true, X6, X7, X8, Shift::Asr, 63)
+            }), // add x6, x7, x8, asr #63
+            (0xca0b_0149, &|a| {
+                a.alu_shifted(EOR_SH, true, X9, X10, X11, Shift::Lsl, 0)
+            }), // eor x9, x10, x11
+            (0xea02_003f, &|a| a.tst_reg(true, X1, X2)), // tst x1, x2
+            (0xd37b_e820, &|a| a.lsl_imm(true, X0, X1, 5)), // lsl x0, x1, #5
+            (0x5301_0020, &|a| a.lsl_imm(false, X0, X1, 31)), // lsl w0, w1, #31
+            (0xd347_fc62, &|a| a.lsr_imm(true, X2, X3, 7)), // lsr x2, x3, #7
+            (0x5301_7c62, &|a| a.lsr_imm(false, X2, X3, 1)), // lsr w2, w3, #1
+            (0x9240_1c20, &|a| {
+                a.logical_imm(
+                    AND_IMM,
+                    true,
+                    X0,
+                    X1,
+                    encode_logical_imm(true, 0xff).unwrap(),
+                )
+            }), // and x0, x1, #0xff
+            (0x321f_0462, &|a| {
+                a.logical_imm(
+                    ORR_IMM,
+                    false,
+                    X2,
+                    X3,
+                    encode_logical_imm(false, 6).unwrap(),
+                )
+            }), // orr w2, w3, #0x6
+            (0xd27c_eca4, &|a| {
+                a.logical_imm(
+                    EOR_IMM,
+                    true,
+                    X4,
+                    X5,
+                    encode_logical_imm(true, 0xffff_ffff_ffff_fff0).unwrap(),
+                )
+            }), // eor x4, x5, #-16
+            (0xeb82_fc3f, &|a| {
+                a.cmp_shifted(true, X1, X2, Shift::Asr, 63)
+            }), // cmp x1, x2, asr #63
+            (0xeb28_c21f, &|a| a.cmp_extended_sxtw(X16, X8)), // cmp x16, w8, sxtw
+            (0x9bc2_7c20, &|a| a.umulh(X0, X1, X2)),     // umulh x0, x1, x2
+            (0x1a9f_1420, &|a| a.csinc(false, X0, X1, XZR, Cond::NE)), // csinc w0, w1, wzr, ne
+            (0x9a85_b483, &|a| a.csinc(true, X3, X4, X5, Cond::LT)), // csinc x3, x4, x5, lt
+            (0x1e6e_1000, &|a| {
+                a.fmov_imm(D0, encode_fmov_imm(1.0f64.to_bits()).unwrap())
+            }), // fmov d0, #1.0
+            (0x1e70_9001, &|a| {
+                a.fmov_imm(D1, encode_fmov_imm((-2.5f64).to_bits()).unwrap())
+            }), // fmov d1, #-2.5
+            (0x1e68_1002, &|a| {
+                a.fmov_imm(D2, encode_fmov_imm(0.125f64.to_bits()).unwrap())
+            }), // fmov d2, #0.125
+            (0xb823_7841, &|a| a.str_reg(Size::S32, X1, X2, X3, true)), // str w1, [x2, x3, lsl #2]
+            (0x3823_6841, &|a| a.str_reg(Size::S8, X1, X2, X3, false)), // strb w1, [x2, x3]
+            (0xfc66_78a4, &|a| a.fldr_reg(D4, X5, X6, true)), // ldr d4, [x5, x6, lsl #3]
+            (0xfc29_6907, &|a| a.fstr_reg(D7, X8, X9, false)), // str d7, [x8, x9]
+        ];
+        for (want, f) in cases {
+            assert_eq!(enc(f), want, "{want:#x}");
+        }
+        // ands w6, w7, #0xff
+        assert_eq!(
+            enc(|a| a.logical_imm(
+                ANDS_IMM,
+                false,
+                X6,
+                X7,
+                encode_logical_imm(false, 0xff).unwrap()
+            )),
+            0x7200_1ce6
+        );
+        // Not encodable as `fmov` immediates.
+        for x in [0.0f64, 0.1, 1e10, 33.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(encode_fmov_imm(x.to_bits()), None, "{x}");
+        }
     }
 
     #[test]

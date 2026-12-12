@@ -36,6 +36,8 @@ compile_error!("thinjit generates code only for x86-64 and AArch64 on Unix so fa
 mod aarch64;
 pub mod builder;
 pub mod compiled;
+mod divide;
+mod fold;
 pub mod ir;
 pub mod module;
 pub mod verify;
