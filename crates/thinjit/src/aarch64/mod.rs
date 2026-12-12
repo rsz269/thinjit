@@ -148,6 +148,9 @@ enum Fold {
     /// On an integer `iadd`, `isub`, `band`, `bor` or `bxor`: its operands
     /// are the first `Value` and the second shifted by a constant.
     Shifted(Value, Value, Shift, u8),
+    /// On a `stack_load`: the value stored to the slot last, which it takes
+    /// instead (`forward_loads`).
+    Fwd(Value),
     /// On an `iadd`, `bor` or `bxor` of opposite shifts: the `Value`
     /// rotated right.
     Rot(Value, u8),
@@ -246,6 +249,21 @@ pub(crate) struct Codegen {
     fused_as: Vec<Option<(Value, bool)>>,
     /// Integers known to be 0 or 1 in the whole register (a `cset`'s).
     is_bool: Vec<bool>,
+    /// Per stack slot: addressed, or used other than whole.
+    slot_bad: Vec<bool>,
+    /// Per stack slot: its loads (with code), and those forwarded.
+    slot_nloads: Vec<u32>,
+    slot_fwd: Vec<u32>,
+    /// In `fold_insts`: the last store to each slot that reaches the
+    /// instruction (slot, value), at most 8.
+    fwd_live: Vec<(StackSlot, Value)>,
+    /// `fwd_live` at the end of each block: ranges of `fwd_end`.
+    fwd_end: Vec<(StackSlot, Value)>,
+    fwd_end_at: Vec<(u32, u32)>,
+    /// Loads that may take a stored value: the load, the value.
+    fwd_cands: Vec<(Inst, Value)>,
+    /// The stores to slots.
+    fwd_stores: Vec<Inst>,
     /// Results of shifts by a constant, for `fold_shifts`.
     is_shift: Vec<bool>,
     /// Instructions folded into this one.
@@ -278,6 +296,9 @@ pub(crate) struct Codegen {
     seen_from_before: Vec<bool>,
     /// Per block: the branches to it.
     preds: Vec<u32>,
+    /// Per block: the layout index of a block that branches to it (the
+    /// only one if `preds` is 1).
+    pred_pos: Vec<u32>,
     /// The last block ended by falling through to the next with no moves,
     /// and left the flags as they were.
     fell_through: bool,
@@ -663,14 +684,13 @@ impl Codegen {
             }
         }
 
-        self.fold_insts(func);
-        self.fold_shifts(func);
-
         // Dominance-order check (ignoring unreachable blocks).
         self.seen_from_before.clear();
         self.seen_from_before.resize(nb, false);
         self.preds.clear();
         self.preds.resize(nb, 0);
+        self.pred_pos.clear();
+        self.pred_pos.resize(nb, 0);
         if let Some(&entry) = func.layout().first() {
             self.seen_from_before[entry.index()] = true;
         }
@@ -686,6 +706,7 @@ impl Codegen {
             };
             for_each_target_block(func, last, |t| {
                 self.preds[t.index()] += 1;
+                self.pred_pos[t.index()] = bi as u32;
                 let ti = block_pos[t.index()] as usize;
                 if ti > bi {
                     if reachable {
@@ -696,6 +717,11 @@ impl Codegen {
                 }
             });
         }
+
+        self.fold_insts(func);
+        self.fold_shifts(func);
+
+        self.forward_loads(func);
 
         // Number positions in layout order and record intervals, calls, loops.
         let mut pos = 0u32;
@@ -716,7 +742,7 @@ impl Codegen {
                     self.touch(v, ord, b.index() as u32);
                 });
                 match self.fold[inst.index()] {
-                    Fold::Reg(x, _) | Fold::Rot(x, _) | Fold::Ubfx(x, ..) => {
+                    Fold::Reg(x, _) | Fold::Rot(x, _) | Fold::Ubfx(x, ..) | Fold::Fwd(x) => {
                         self.touch(x, ord, b.index() as u32)
                     }
                     Fold::Shifted(x, y, ..) => {
@@ -734,6 +760,8 @@ impl Codegen {
                 }
                 let in_entry = Some(b) == entry;
                 match *func.inst(inst) {
+                    InstData::StackLoad { .. }
+                        if matches!(self.fold[inst.index()], Fold::Fwd(_)) => {}
                     InstData::StackLoad { ty, slot, offset } => {
                         self.slot_use(func, slot, Some(ty), offset);
                         self.slot_reads[slot.index()] += 1;
@@ -903,7 +931,27 @@ impl Codegen {
     /// compare with 0 (`tst`), and a compare into the `brif` or `select` right
     /// after it, which then reads the flags.
     fn fold_insts(&mut self, func: &Function) {
-        for &b in func.layout() {
+        let ns = func.num_stack_slots();
+        self.slot_bad.clear();
+        self.slot_bad.resize(ns, false);
+        self.slot_nloads.clear();
+        self.slot_nloads.resize(ns, 0);
+        self.fwd_cands.clear();
+        self.fwd_stores.clear();
+        self.fwd_end.clear();
+        self.fwd_end_at.clear();
+        self.fwd_end_at.resize(func.num_blocks(), (0, 0));
+        let layout = func.layout();
+        for (bi, &b) in layout.iter().enumerate() {
+            // A block reached only from one before it starts with the
+            // stores that block ends with.
+            self.fwd_live.clear();
+            let p = self.pred_pos[b.index()] as usize;
+            if self.preds[b.index()] == 1 && p < bi {
+                let (lo, hi) = self.fwd_end_at[layout[p].index()];
+                self.fwd_live
+                    .extend_from_slice(&self.fwd_end[lo as usize..hi as usize]);
+            }
             let mut prev: Option<Inst> = None;
             // The instruction that set the flags before `prev`.
             let mut before: Option<Inst> = None;
@@ -925,6 +973,35 @@ impl Codegen {
                     } if self.konst[c.index()].is_some() => {
                         self.is_shift[func.inst_results(inst)[0].index()] = true;
                     }
+                    InstData::StackStore {
+                        value,
+                        slot,
+                        offset,
+                    } => {
+                        if offset != 0
+                            || func.value_type(value).bytes() != func.stack_slot_size(slot)
+                        {
+                            self.slot_bad[slot.index()] = true;
+                        }
+                        self.fwd_stores.push(inst);
+                        if let Some(e) = self.fwd_live.iter_mut().find(|e| e.0 == slot) {
+                            e.1 = value;
+                        } else if self.fwd_live.len() < 8 {
+                            self.fwd_live.push((slot, value));
+                        }
+                    }
+                    InstData::StackLoad { ty, slot, offset } => {
+                        if offset != 0 || ty.bytes() != func.stack_slot_size(slot) {
+                            self.slot_bad[slot.index()] = true;
+                        }
+                        self.slot_nloads[slot.index()] += 1;
+                        if let Some(&(_, v)) = self.fwd_live.iter().find(|e| e.0 == slot)
+                            && func.value_type(v) == ty
+                        {
+                            self.fwd_cands.push((inst, v));
+                        }
+                    }
+                    InstData::StackAddr { slot, .. } => self.slot_bad[slot.index()] = true,
                     // With an operand shifted by a constant before it.
                     InstData::Binary {
                         op:
@@ -1014,7 +1091,44 @@ impl Codegen {
                 }
                 last = Some(inst);
             }
+            let lo = self.fwd_end.len() as u32;
+            self.fwd_end.extend_from_slice(&self.fwd_live);
+            self.fwd_end_at[b.index()] = (lo, self.fwd_end.len() as u32);
         }
+    }
+
+    /// A load of a slot takes the value stored there last instead, when the
+    /// store is in its block or in one before it from which alone the
+    /// blocks in between are reached (`fold_insts` found these), and the
+    /// slot is never addressed or used other than whole. The load becomes a copy,
+    /// which usually takes the value's register, and the stores to a slot
+    /// all of whose loads are forwarded are left out. The host passes
+    /// values between blocks through such slots.
+    fn forward_loads(&mut self, func: &Function) {
+        let mut forwarded = std::mem::take(&mut self.slot_fwd);
+        forwarded.clear();
+        forwarded.resize(func.num_stack_slots(), 0);
+        for &(load, v) in &self.fwd_cands {
+            let InstData::StackLoad { slot, .. } = *func.inst(load) else {
+                continue;
+            };
+            if self.slot_bad[slot.index()] {
+                continue;
+            }
+            self.fold[load.index()] = Fold::Fwd(v);
+            self.hint[func.inst_results(load)[0].index()] = Some(v);
+            forwarded[slot.index()] += 1;
+        }
+        for &st in &self.fwd_stores {
+            let InstData::StackStore { slot, .. } = *func.inst(st) else {
+                continue;
+            };
+            let k = slot.index();
+            if !self.slot_bad[k] && forwarded[k] > 0 && forwarded[k] == self.slot_nloads[k] {
+                self.no_code[st.index()] = true;
+            }
+        }
+        self.slot_fwd = forwarded;
     }
 
     /// Folds a shift by a constant, used only once, into the integer
@@ -1153,6 +1267,7 @@ impl Codegen {
                 let Some(off) = o.checked_add(offset) else {
                     return;
                 };
+                self.slot_bad[slot.index()] = true;
                 Fold::Slot(slot, off)
             }
             InstData::Binary {
@@ -1183,6 +1298,7 @@ impl Codegen {
                             self.no_code[sd.index()] = true;
                             self.skip[base.index()] = true;
                         }
+                        self.slot_bad[slot.index()] = true;
                         Fold::Slot(slot, off)
                     } else {
                         Fold::Reg(base, off)
@@ -2013,9 +2129,12 @@ impl Codegen {
                 let index = self.load_gpr(y, scratch);
                 (base, Some((index, scaled)), 0)
             }
-            Fold::None | Fold::Tst(..) | Fold::Shifted(..) | Fold::Rot(..) | Fold::Ubfx(..) => {
-                (self.load_gpr(addr, SCRATCH0), None, offset)
-            }
+            Fold::None
+            | Fold::Tst(..)
+            | Fold::Shifted(..)
+            | Fold::Rot(..)
+            | Fold::Ubfx(..)
+            | Fold::Fwd(_) => (self.load_gpr(addr, SCRATCH0), None, offset),
         }
     }
 
@@ -2390,7 +2509,17 @@ impl Codegen {
                 let ty = func.value_type(v);
                 let off = self.slot_disp[slot.index()] + offset;
                 let r = self.var_reg[slot.index()];
-                if r != NO_REG && ty.is_int() {
+                if let Fold::Fwd(x) = self.fold[inst.index()] {
+                    if ty.is_int() {
+                        let d = self.dst_gpr(v);
+                        self.load_gpr_into(x, d);
+                        self.finish_gpr(v, d);
+                    } else {
+                        let d = self.dst_fpr(v);
+                        self.load_fpr_into(x, d);
+                        self.finish_fpr(v, d);
+                    }
+                } else if r != NO_REG && ty.is_int() {
                     let d = self.dst_gpr(v);
                     self.asm.mov_reg(true, d, Gpr(r));
                     self.finish_gpr(v, d);

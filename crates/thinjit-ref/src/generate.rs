@@ -183,8 +183,16 @@ pub fn generate(
             b.ins().return_(&[acc]);
         } else {
             if let Some(x) = detour {
+                // A variable set here and read first thing in the detour,
+                // which is laid out after another block: what that block
+                // stored must not reach the detour.
+                let (var, t) = g.rng.pick(&g.vars);
+                let v = g.value(&mut b, t);
+                b.def_var(var, v);
                 b.ins().jump(x, &[]);
                 b.switch_to_block(x);
+                let r = b.use_var(var);
+                g.push(r);
                 for _ in 0..1 + g.rng.below(4) {
                     g.inst(&mut b);
                 }
