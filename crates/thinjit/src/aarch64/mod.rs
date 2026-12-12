@@ -145,6 +145,15 @@ enum Fold {
     Index(Value, Value, bool),
     /// On an `icmp` of a `band` with 0: `tst` of the `band`'s operands.
     Tst(Value, Value),
+    /// On an integer `iadd`, `isub`, `band`, `bor` or `bxor`: its operands
+    /// are the first `Value` and the second shifted by a constant.
+    Shifted(Value, Value, Shift, u8),
+    /// On an `iadd`, `bor` or `bxor` of opposite shifts: the `Value`
+    /// rotated right.
+    Rot(Value, u8),
+    /// On a `band` of a shift right with a mask of low bits: `ubfx` of the
+    /// `Value` from the bit, of the width.
+    Ubfx(Value, u8, u8),
 }
 
 /// What the condition flags hold after a fused compare, for the branch or
@@ -648,6 +657,7 @@ impl Codegen {
         }
 
         self.fold_insts(func);
+        self.fold_shifts(func);
 
         // Dominance-order check (ignoring unreachable blocks).
         self.seen_from_before.clear();
@@ -699,7 +709,13 @@ impl Codegen {
                     self.touch(v, ord, b.index() as u32);
                 });
                 match self.fold[inst.index()] {
-                    Fold::Reg(x, _) => self.touch(x, ord, b.index() as u32),
+                    Fold::Reg(x, _) | Fold::Rot(x, _) | Fold::Ubfx(x, ..) => {
+                        self.touch(x, ord, b.index() as u32)
+                    }
+                    Fold::Shifted(x, y, ..) => {
+                        self.touch(x, ord, b.index() as u32);
+                        self.touch(y, ord, b.index() as u32);
+                    }
                     Fold::Index(x, y, _) | Fold::Tst(x, y) => {
                         self.touch(x, ord, b.index() as u32);
                         self.touch(y, ord, b.index() as u32);
@@ -974,6 +990,136 @@ impl Codegen {
                 last = Some(inst);
             }
         }
+    }
+
+    /// Folds a shift by a constant, used only once, into the integer
+    /// `iadd`, `isub`, `band`, `bor` or `bxor` that uses it: as a shifted
+    /// operand; with the opposite shift of the same value, as a rotation;
+    /// as `ubfx` for a `band` of a shift right with a mask of low bits.
+    /// After `fold_insts`, whose folds look through the instructions they
+    /// take and so come first.
+    fn fold_shifts(&mut self, func: &Function) {
+        for &b in func.layout() {
+            for &inst in func.block_insts(b) {
+                if self.no_code[inst.index()] || self.fold[inst.index()] != Fold::None {
+                    continue;
+                }
+                let InstData::Binary { op, args: [x, y] } = *func.inst(inst) else {
+                    continue;
+                };
+                if !matches!(
+                    op,
+                    BinaryOp::Iadd
+                        | BinaryOp::Isub
+                        | BinaryOp::Band
+                        | BinaryOp::Bor
+                        | BinaryOp::Bxor
+                ) {
+                    continue;
+                }
+                let ty = func.value_type(func.inst_results(inst)[0]);
+                if ty != Type::I64 && ty != Type::I32 {
+                    continue;
+                }
+                if let Some(fold) = self.shift_fold(func, op, ty.bits() as u8, x, y) {
+                    self.fold[inst.index()] = fold;
+                }
+            }
+        }
+    }
+
+    /// The fold of `fold_shifts` for `op` on `x` and `y`, if there is one,
+    /// with the shifts it takes marked as having no code.
+    fn shift_fold(
+        &mut self,
+        func: &Function,
+        op: BinaryOp,
+        bits: u8,
+        x: Value,
+        y: Value,
+    ) -> Option<Fold> {
+        // A shift by a constant, not 0, used only here: its instruction,
+        // kind, operand and amount.
+        let shift = |me: &Self, v: Value| -> Option<(Inst, Shift, Value, u8)> {
+            if me.uses[v.index()] != 1 || me.konst[v.index()].is_some() {
+                return None;
+            }
+            let ValueDef::Result(sd, 0) = func.value_def(v) else {
+                return None;
+            };
+            if me.no_code[sd.index()] {
+                return None;
+            }
+            let InstData::Binary { op, args: [a, c] } = *func.inst(sd) else {
+                return None;
+            };
+            let n = (me.konst[c.index()]? as u8) & (bits - 1);
+            let kind = match op {
+                BinaryOp::Ishl => Shift::Lsl,
+                BinaryOp::Ushr => Shift::Lsr,
+                BinaryOp::Sshr => Shift::Asr,
+                _ => return None,
+            };
+            (n != 0).then_some((sd, kind, a, n))
+        };
+        let (kx, ky) = (self.konst[x.index()], self.konst[y.index()]);
+        let take = |me: &mut Self, v: Value, sd: Inst| {
+            me.no_code[sd.index()] = true;
+            me.skip[v.index()] = true;
+            me.uses[v.index()] = 0;
+        };
+        if kx.is_some() || ky.is_some() {
+            // `band` with a mask of low bits, of a shift right.
+            let (v, k) = match (kx, ky) {
+                (_, Some(k)) => (x, k),
+                (Some(k), None) => (y, k),
+                _ => unreachable!(),
+            };
+            let m = if bits == 64 {
+                k as u64
+            } else {
+                k as u32 as u64
+            };
+            if op != BinaryOp::Band || m == 0 || m & m.wrapping_add(1) != 0 {
+                return None;
+            }
+            let (sd, kind, a, n) = shift(self, v)?;
+            if kind != Shift::Lsr {
+                return None;
+            }
+            take(self, v, sd);
+            let width = (m.count_ones() as u8).min(bits - n);
+            return Some(Fold::Ubfx(a, n, width));
+        }
+        let (sx, sy) = (shift(self, x), shift(self, y));
+        if op != BinaryOp::Isub
+            && op != BinaryOp::Band
+            && let (Some((dx, kx, ax, nx)), Some((dy, ky, ay, ny))) = (sx, sy)
+            && ax == ay
+            && nx + ny == bits
+        {
+            let r = match (kx, ky) {
+                (Shift::Lsl, Shift::Lsr) => Some(ny),
+                (Shift::Lsr, Shift::Lsl) => Some(nx),
+                _ => None,
+            };
+            if let Some(r) = r {
+                take(self, x, dx);
+                take(self, y, dy);
+                return Some(Fold::Rot(ax, r));
+            }
+        }
+        if let Some((sd, kind, a, n)) = sy {
+            take(self, y, sd);
+            return Some(Fold::Shifted(x, a, kind, n));
+        }
+        if op != BinaryOp::Isub
+            && let Some((sd, kind, a, n)) = sx
+        {
+            take(self, x, sd);
+            return Some(Fold::Shifted(y, a, kind, n));
+        }
+        None
     }
 
     /// Folds what makes the address of a load or store into it: a
@@ -1851,7 +1997,9 @@ impl Codegen {
                 let index = self.load_gpr(y, scratch);
                 (base, Some((index, scaled)), 0)
             }
-            Fold::None | Fold::Tst(..) => (self.load_gpr(addr, SCRATCH0), None, offset),
+            Fold::None | Fold::Tst(..) | Fold::Shifted(..) | Fold::Rot(..) | Fold::Ubfx(..) => {
+                (self.load_gpr(addr, SCRATCH0), None, offset)
+            }
         }
     }
 
@@ -2068,9 +2216,10 @@ impl Codegen {
                 }
                 self.finish_fpr(v, d);
             }
-            InstData::Binary { op, args: [a, b] } => {
-                self.emit_binary(func, op, res[0], a, b);
-            }
+            InstData::Binary { op, args: [a, b] } => match self.fold[inst.index()] {
+                Fold::None => self.emit_binary(func, op, res[0], a, b),
+                fold => self.emit_shift_fold(func, op, res[0], fold),
+            },
             InstData::Unary { op, arg: x } => {
                 self.emit_unary(func, op, res[0], x);
             }
@@ -2577,6 +2726,36 @@ impl Codegen {
         }
         self.asm.ldp_post(FP, LR, SP, 16);
         self.asm.ret();
+    }
+
+    /// An integer binary operation with a fold of `fold_shifts`.
+    fn emit_shift_fold(&mut self, func: &Function, op: BinaryOp, res: Value, fold: Fold) {
+        let w64 = func.value_type(res) == Type::I64;
+        let d = self.dst_gpr(res);
+        match fold {
+            Fold::Shifted(x, y, kind, n) => {
+                let base = match op {
+                    BinaryOp::Iadd => ADD_SH,
+                    BinaryOp::Isub => SUB_SH,
+                    BinaryOp::Band => AND_SH,
+                    BinaryOp::Bor => ORR_SH,
+                    _ => EOR_SH,
+                };
+                let rx = self.load_gpr(x, SCRATCH0);
+                let ry = self.load_gpr(y, SCRATCH1);
+                self.asm.alu_shifted(base, w64, d, rx, ry, kind, n);
+            }
+            Fold::Rot(x, r) => {
+                let rx = self.load_gpr(x, SCRATCH0);
+                self.asm.alu_shifted(ORR_SH, w64, d, XZR, rx, Shift::Ror, r);
+            }
+            Fold::Ubfx(x, lsb, width) => {
+                let rx = self.load_gpr(x, SCRATCH0);
+                self.asm.ubfm(w64, d, rx, lsb, lsb + width - 1);
+            }
+            _ => unreachable!(),
+        }
+        self.finish_gpr(res, d);
     }
 
     fn emit_binary(&mut self, func: &Function, op: BinaryOp, res: Value, a: Value, b: Value) {

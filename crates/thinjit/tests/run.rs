@@ -72,6 +72,158 @@ fn loop_sums() {
     assert_eq!(f(100_000), 4_999_950_000);
 }
 
+/// A shift by a constant combined with another value, which code
+/// generation may fold.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ShiftForm {
+    /// `x << c` with `x >> (bits - c)` by `iadd`, `bor` or `bxor`, maybe the
+    /// other way round: a rotation.
+    Rot(u8, bool),
+    /// `(x >> c) & (2^w - 1)`: a bit field.
+    Field(u32),
+    /// `iadd`, `isub`, `band`, `bor` or `bxor` of `y` and `x` shifted by
+    /// `ishl`, `ushr` or `sshr`, maybe the shifted one first.
+    Op(u8, u8, bool),
+}
+
+fn build_shift_form(b: &mut FunctionBuilder, p: &[Value], ty: Type, c: i64, form: ShiftForm) {
+    let bits = ty.bits() as i64;
+    let (x, y) = (p[0], p[1]);
+    let r = match form {
+        ShiftForm::Rot(op, swap) => {
+            let l = b.ins().ishl_imm(x, c);
+            let h = b.ins().ushr_imm(x, bits - c);
+            let (l, h) = if swap { (h, l) } else { (l, h) };
+            match op {
+                0 => b.ins().iadd(l, h),
+                1 => b.ins().bor(l, h),
+                _ => b.ins().bxor(l, h),
+            }
+        }
+        ShiftForm::Field(w) => {
+            let mask = if w == 64 { -1 } else { (1i64 << w) - 1 };
+            let mask = (mask << (64 - bits)) >> (64 - bits);
+            let f = b.ins().ushr_imm(x, c);
+            b.ins().band_imm(f, mask)
+        }
+        ShiftForm::Op(op, kind, shifted_first) => {
+            let s = match kind {
+                0 => b.ins().ishl_imm(x, c),
+                1 => b.ins().ushr_imm(x, c),
+                _ => b.ins().sshr_imm(x, c),
+            };
+            let (p, q) = if shifted_first { (s, y) } else { (y, s) };
+            match op {
+                0 => b.ins().iadd(p, q),
+                1 => b.ins().isub(p, q),
+                2 => b.ins().band(p, q),
+                3 => b.ins().bor(p, q),
+                _ => b.ins().bxor(p, q),
+            }
+        }
+    };
+    b.ins().return_(&[r]);
+}
+
+/// What `build_shift_form` computes, at `bits` bits, sign-extended.
+fn shift_form_model(bits: u32, c: u32, form: ShiftForm, x: i64, y: i64) -> i64 {
+    let mask = if bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
+    let sext = |v: u64| ((v << (64 - bits)) as i64) >> (64 - bits);
+    let (ux, uy) = (x as u64 & mask, y as u64 & mask);
+    let shl = |v: u64, n: u32| (v << n) & mask;
+    let r = match form {
+        ShiftForm::Rot(op, swap) => {
+            let (l, h) = (shl(ux, c), ux >> (bits - c));
+            let (p, q) = if swap { (h, l) } else { (l, h) };
+            match op {
+                0 => p.wrapping_add(q),
+                1 => p | q,
+                _ => p ^ q,
+            }
+        }
+        ShiftForm::Field(w) => (ux >> c) & if w == 64 { u64::MAX } else { (1 << w) - 1 },
+        ShiftForm::Op(op, kind, shifted_first) => {
+            let s = match kind {
+                0 => shl(ux, c),
+                1 => ux >> c,
+                _ => (sext(ux) >> c) as u64 & mask,
+            };
+            let (p, q) = if shifted_first { (s, uy) } else { (uy, s) };
+            match op {
+                0 => p.wrapping_add(q),
+                1 => p.wrapping_sub(q),
+                2 => p & q,
+                3 => p | q,
+                _ => p ^ q,
+            }
+        }
+    };
+    sext(r & mask)
+}
+
+#[test]
+fn shifts_by_constants_combined() {
+    let mut forms = Vec::new();
+    for op in 0..3 {
+        for swap in [false, true] {
+            forms.push(ShiftForm::Rot(op, swap));
+        }
+    }
+    for w in [1, 2, 8, 31, 32, 63, 64] {
+        forms.push(ShiftForm::Field(w));
+    }
+    for op in 0..5 {
+        for kind in 0..3 {
+            for first in [false, true] {
+                forms.push(ShiftForm::Op(op, kind, first));
+            }
+        }
+    }
+    let xs = [
+        0i64,
+        1,
+        -1,
+        0x0123_4567_89ab_cdef,
+        i64::MIN,
+        i64::MAX,
+        -0x7654_3210_fedc_ba98,
+    ];
+    let ys = [0i64, 5, -3, 0x5555_aaaa_5555_aaaa];
+    let mut m = Module::new();
+    for ty in [I64, I32] {
+        let bits = ty.bits();
+        for c in [1, 3, 31, bits - 1] {
+            for &form in &forms {
+                if matches!(form, ShiftForm::Field(w) if w > bits) {
+                    continue;
+                }
+                let k = c as i64;
+                let f: Box<dyn Fn(i64, i64) -> i64> = if ty == I64 {
+                    let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+                        build_shift_form(b, p, I64, k, form)
+                    });
+                    Box::new(move |x, y| f(x, y))
+                } else {
+                    let f = jit!(&mut m, fn(i32, i32) -> i32, &[I32, I32], &[I32], |b, p| {
+                        build_shift_form(b, p, I32, k, form)
+                    });
+                    Box::new(move |x, y| f(x as i32, y as i32) as i64)
+                };
+                for &x in &xs {
+                    for &y in &ys {
+                        let want = shift_form_model(bits, c, form, x, y);
+                        assert_eq!((ty, c, form, x, y, f(x, y)), (ty, c, form, x, y, want));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn branch_arguments_are_a_parallel_move() {
     // Fibonacci by swapping two block parameters: (a, b) -> (b, a + b).

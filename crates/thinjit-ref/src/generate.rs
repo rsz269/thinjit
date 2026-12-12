@@ -476,6 +476,59 @@ impl Gen<'_> {
                     self.push(r);
                 }
             }
+            0..=3 if self.rng.below(4) == 0 => {
+                // A shift by a constant combined with another value: a
+                // shifted operand, a rotation (`x << c` with
+                // `x >> (bits - c)`), or a bit field (`(x >> c) & mask`).
+                let bits = ty.bits() as i64;
+                let x = self.value(b, ty);
+                let c = 1 + self.rng.below(bits as usize - 1) as i64;
+                let r = match self.rng.below(4) {
+                    0 => {
+                        let l = b.ins().ishl_imm(x, c);
+                        let h = b.ins().ushr_imm(x, bits - c);
+                        let (l, h) = if self.rng.below(2) == 0 {
+                            (l, h)
+                        } else {
+                            (h, l)
+                        };
+                        match self.rng.below(3) {
+                            0 => b.ins().iadd(l, h),
+                            1 => b.ins().bor(l, h),
+                            _ => b.ins().bxor(l, h),
+                        }
+                    }
+                    1 => {
+                        let w = 1 + self.rng.below(bits as usize);
+                        let mask = if w == 64 { -1 } else { (1i64 << w) - 1 };
+                        // As a constant of the type: sign-extended.
+                        let mask = (mask << (64 - bits)) >> (64 - bits);
+                        let f = b.ins().ushr_imm(x, c);
+                        b.ins().band_imm(f, mask)
+                    }
+                    _ => {
+                        let y = self.value(b, ty);
+                        let s = match self.rng.below(3) {
+                            0 => b.ins().ishl_imm(x, c),
+                            1 => b.ins().ushr_imm(x, c),
+                            _ => b.ins().sshr_imm(x, c),
+                        };
+                        let (p, q) = if self.rng.below(2) == 0 {
+                            (y, s)
+                        } else {
+                            (s, y)
+                        };
+                        match self.rng.below(5) {
+                            0 => b.ins().iadd(p, q),
+                            1 => b.ins().isub(p, q),
+                            2 => b.ins().band(p, q),
+                            3 => b.ins().bor(p, q),
+                            _ => b.ins().bxor(p, q),
+                        }
+                    }
+                };
+                self.push(r);
+            }
             0..=3 => {
                 use BinaryOp::*;
                 let op = self

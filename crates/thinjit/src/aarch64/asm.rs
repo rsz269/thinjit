@@ -1263,6 +1263,8 @@ pub(crate) enum Shift {
     Lsl = 0,
     Lsr = 1,
     Asr = 2,
+    /// Logical operations only.
+    Ror = 3,
 }
 
 /// The 8-bit immediate `fmov d, #imm` takes for `bits`, if it has one: a
@@ -1400,7 +1402,17 @@ mod tests {
     #[test]
     fn selection_encodings() {
         type Emit<'a> = &'a dyn Fn(&mut Asm);
-        let cases: [(u32, Emit); 24] = [
+        let cases: [(u32, Emit); 28] = [
+            (0xaac1_f7e0, &|a| {
+                a.alu_shifted(ORR_SH, true, X0, XZR, X1, Shift::Ror, 61)
+            }), // orr x0, xzr, x1, ror #61
+            (0x2ac3_17e2, &|a| {
+                a.alu_shifted(ORR_SH, false, X2, XZR, X3, Shift::Ror, 5)
+            }), // orr w2, wzr, w3, ror #5
+            (0xd37d_f8a4, &|a| a.ubfm(true, X4, X5, 61, 62)), // ubfx x4, x5, #61, #2
+            (0x8a4a_1d28, &|a| {
+                a.alu_shifted(AND_SH, true, X8, X9, X10, Shift::Lsr, 7)
+            }), // and x8, x9, x10, lsr #7
             (0x8b02_0c20, &|a| {
                 a.alu_shifted(ADD_SH, true, X0, X1, X2, Shift::Lsl, 3)
             }), // add x0, x1, x2, lsl #3
@@ -1413,11 +1425,11 @@ mod tests {
             (0xca0b_0149, &|a| {
                 a.alu_shifted(EOR_SH, true, X9, X10, X11, Shift::Lsl, 0)
             }), // eor x9, x10, x11
-            (0xea02_003f, &|a| a.tst_reg(true, X1, X2)), // tst x1, x2
-            (0xd37b_e820, &|a| a.lsl_imm(true, X0, X1, 5)), // lsl x0, x1, #5
+            (0xea02_003f, &|a| a.tst_reg(true, X1, X2)),      // tst x1, x2
+            (0xd37b_e820, &|a| a.lsl_imm(true, X0, X1, 5)),   // lsl x0, x1, #5
             (0x5301_0020, &|a| a.lsl_imm(false, X0, X1, 31)), // lsl w0, w1, #31
-            (0xd347_fc62, &|a| a.lsr_imm(true, X2, X3, 7)), // lsr x2, x3, #7
-            (0x5301_7c62, &|a| a.lsr_imm(false, X2, X3, 1)), // lsr w2, w3, #1
+            (0xd347_fc62, &|a| a.lsr_imm(true, X2, X3, 7)),   // lsr x2, x3, #7
+            (0x5301_7c62, &|a| a.lsr_imm(false, X2, X3, 1)),  // lsr w2, w3, #1
             (0x9240_1c20, &|a| {
                 a.logical_imm(
                     AND_IMM,
@@ -1449,7 +1461,7 @@ mod tests {
                 a.cmp_shifted(true, X1, X2, Shift::Asr, 63)
             }), // cmp x1, x2, asr #63
             (0xeb28_c21f, &|a| a.cmp_extended_sxtw(X16, X8)), // cmp x16, w8, sxtw
-            (0x9bc2_7c20, &|a| a.umulh(X0, X1, X2)),     // umulh x0, x1, x2
+            (0x9bc2_7c20, &|a| a.umulh(X0, X1, X2)),          // umulh x0, x1, x2
             (0x1a9f_1420, &|a| a.csinc(false, X0, X1, XZR, Cond::NE)), // csinc w0, w1, wzr, ne
             (0x9a85_b483, &|a| a.csinc(true, X3, X4, X5, Cond::LT)), // csinc x3, x4, x5, lt
             (0x1e6e_1000, &|a| {
