@@ -993,16 +993,30 @@ impl Codegen {
             }
         }
 
-        // Active sets for GPR and FPR linear scan.
-        let mut gpr_active: [Option<(u32, Value)>; INT_REGS.len()] = [None; INT_REGS.len()];
-        let mut fpr_active: [Option<(u32, Value)>; FLT_REGS.len()] = [None; FLT_REGS.len()];
-        let mut gpr_used_mask = 0u32;
-        let mut fpr_used_mask = 0u32;
+        // Linear scan. `active[k]` is the value in pool register `k` and
+        // where it ends; `busy` has a bit for each register in use.
+        let mut gpr_active: [(u32, Value); INT_REGS.len()] =
+            [(0, Value::from_index(0)); INT_REGS.len()];
+        let mut fpr_active: [(u32, Value); FLT_REGS.len()] =
+            [(0, Value::from_index(0)); FLT_REGS.len()];
+        let (mut gpr_busy, mut fpr_busy) = (0u64, 0u64);
+        let mut gpr_used_mask = 0u64;
+        let mut fpr_used_mask = 0u64;
 
         let pinned_active = self.pinned.is_some();
         if pinned_active {
             gpr_used_mask |= 1 << PINNED_POOL_IDX;
         }
+        // The argument registers, as masks over the pools.
+        let gpr_args = ((1u64 << NUM_GPR_BEFORE_SAVED) - 1) & !((1u64 << NUM_CALLER_GPR) - 1);
+        let fpr_args = ((1u64 << NUM_FPR_BEFORE_SAVED) - 1) & !((1u64 << NUM_CALLER_FPR) - 1);
+        let gpr_all = ((1u64 << INT_REGS.len()) - 1)
+            & !if pinned_active {
+                1 << PINNED_POOL_IDX
+            } else {
+                0
+            };
+        let fpr_all = (1u64 << FLT_REGS.len()) - 1;
 
         for i in 0..self.early.len() {
             let v = self.early[i];
@@ -1011,18 +1025,20 @@ impl Codegen {
             let hi = sp.hi;
 
             // Expire ended intervals.
-            for slot in &mut gpr_active {
-                if let Some((end, _)) = *slot
-                    && end < lo
-                {
-                    *slot = None;
+            let mut m = gpr_busy;
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if gpr_active[k].0 < lo {
+                    gpr_busy &= !(1 << k);
                 }
             }
-            for slot in &mut fpr_active {
-                if let Some((end, _)) = *slot
-                    && end < lo
-                {
-                    *slot = None;
+            let mut m = fpr_busy;
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if fpr_active[k].0 < lo {
+                    fpr_busy &= !(1 << k);
                 }
             }
 
@@ -1032,104 +1048,75 @@ impl Codegen {
             }
 
             let crosses_call = crosses(&self.calls, lo, hi);
-            let args_ok = !crosses_call && self.args_ok(v, lo, hi);
             let int = func.value_type(v).is_int();
-            let (caller, before_saved, n) = if int {
-                (NUM_CALLER_GPR, NUM_GPR_BEFORE_SAVED, INT_REGS.len())
+            let (caller, before_saved, all, args) = if int {
+                (NUM_CALLER_GPR, NUM_GPR_BEFORE_SAVED, gpr_all, gpr_args)
             } else {
-                (NUM_CALLER_FPR, NUM_FPR_BEFORE_SAVED, FLT_REGS.len())
+                (NUM_CALLER_FPR, NUM_FPR_BEFORE_SAVED, fpr_all, fpr_args)
             };
-            // The registers `v` may have, as a mask over the pool.
-            let all = (1u64 << n) - 1;
-            let saved = all & !((1u64 << before_saved) - 1);
-            let mut allowed = if crosses_call {
-                saved
-            } else if args_ok {
+            let is_param = self.param_reg[v.index()] != NO_REG;
+            // The registers `v` may have.
+            let allowed = if crosses_call {
+                all & !((1u64 << before_saved) - 1)
+            } else if self.args_ok(v, lo, hi) {
                 all
             } else {
-                all & !(((1u64 << before_saved) - 1) & !((1u64 << caller) - 1))
+                all & !args
             };
-            if int && pinned_active {
-                allowed &= !(1 << PINNED_POOL_IDX);
-            }
-            let active: &mut [Option<(u32, Value)>] = if int {
-                &mut gpr_active
+            let (active, busy) = if int {
+                (&mut gpr_active[..], &mut gpr_busy)
             } else {
-                &mut fpr_active
+                (&mut fpr_active[..], &mut fpr_busy)
             };
-            let free = active
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.is_none())
-                .fold(0u64, |m, (k, _)| m | 1 << k)
-                & allowed;
-            // A parameter that may stay in its argument register does; a call's
-            // result goes to the first argument register if it can.
-            let want = if self.param_reg[v.index()] != NO_REG {
-                Some(self.param_reg[v.index()] as usize)
+            let free = allowed & !*busy;
+            // A parameter that may stay in its argument register does; a
+            // call's result goes to the first argument register if it can.
+            // A parameter never takes another one's argument register.
+            let want = if is_param {
+                self.param_reg[v.index()] as usize
             } else if self.call_result[v.index()] {
-                Some(caller)
+                caller
             } else {
-                None
+                64
             };
-            let chosen = match want {
-                Some(k) if free & (1 << k) != 0 => Some(k),
-                _ if free != 0 => {
-                    // Never another parameter's argument register while
-                    // parameters are still being placed.
-                    let free = if self.param_reg[v.index()] != NO_REG {
-                        free & !(((1u64 << before_saved) - 1) & !((1u64 << caller) - 1))
-                    } else {
-                        free
-                    };
-                    (free != 0).then(|| free.trailing_zeros() as usize)
-                }
-                _ => None,
-            };
-            let idx = match chosen {
-                Some(k) => Some(k),
-                None => {
-                    // Evict the active value it may take the register of
-                    // that ends furthest, if after `v`.
-                    let mut best: Option<(usize, u32, Value)> = None;
-                    for (idx, slot) in active.iter().enumerate() {
-                        if allowed & (1 << idx) == 0 {
-                            continue;
-                        }
-                        if self.param_reg[v.index()] != NO_REG
-                            && (caller..before_saved).contains(&idx)
-                        {
-                            continue;
-                        }
-                        if let Some((end, ov)) = *slot
-                            && end > hi
-                            && best.is_none_or(|(_, be, _)| end > be)
-                        {
-                            best = Some((idx, end, ov));
-                        }
-                    }
-                    if let Some((idx, _, ov)) = best {
-                        if int {
-                            self.reg[ov.index()] = NO_REG;
-                        } else {
-                            self.freg[ov.index()] = NO_REG;
-                        }
-                        self.spilled.push(ov);
-                        Some(idx)
-                    } else {
-                        None
+            let others = if is_param { free & !args } else { free };
+            let idx = if want < 64 && free & (1 << want) != 0 {
+                Some(want)
+            } else if others != 0 {
+                Some(others.trailing_zeros() as usize)
+            } else {
+                // Evict the active value it may take the register of that
+                // ends furthest, if after `v`.
+                let mut best: Option<(usize, u32, Value)> = None;
+                let mut m = *busy & allowed & if is_param { !args } else { !0 };
+                while m != 0 {
+                    let k = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let (end, ov) = active[k];
+                    if end > hi && best.is_none_or(|(_, be, _)| end > be) {
+                        best = Some((k, end, ov));
                     }
                 }
+                best.map(|(k, _, ov)| {
+                    if int {
+                        self.reg[ov.index()] = NO_REG;
+                    } else {
+                        self.freg[ov.index()] = NO_REG;
+                    }
+                    self.spilled.push(ov);
+                    k
+                })
             };
             match idx {
-                Some(idx) => {
-                    active[idx] = Some((hi, v));
+                Some(k) => {
+                    active[k] = (hi, v);
+                    *busy |= 1 << k;
                     if int {
-                        self.reg[v.index()] = INT_REGS[idx].0;
-                        gpr_used_mask |= 1 << idx;
+                        self.reg[v.index()] = INT_REGS[k].0;
+                        gpr_used_mask |= 1 << k;
                     } else {
-                        self.freg[v.index()] = FLT_REGS[idx].0;
-                        fpr_used_mask |= 1 << idx;
+                        self.freg[v.index()] = FLT_REGS[k].0;
+                        fpr_used_mask |= 1 << k;
                     }
                 }
                 None => self.spilled.push(v),
