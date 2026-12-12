@@ -3,7 +3,7 @@
 //! Frame layout (16-byte aligned SP at all times):
 //!   [FP + 8]          caller's LR (x30)
 //!   [FP + 0]          caller's FP (x29)
-//!   [FP - ...]        stack slots, value spill slots, scratch area, pinned
+//!   [FP - ...]        stack slots, value spill slots, the pinned
 //!                     parameter save slot, and callee-saved GPRs/FPRs.
 //!
 //! `x18` is never allocated so the generated code is safe on Linux, macOS,
@@ -245,7 +245,6 @@ pub(crate) struct Codegen {
     saved_fpr: Vec<Fpr>,
     saved_gpr_disp: i32,
     saved_fpr_disp: i32,
-    scratch_disp: i32,
     ret_disp: i32,
     frame: i32,
     relocs: Vec<Reloc>,
@@ -259,6 +258,8 @@ pub(crate) struct Codegen {
     // Scratch for parallel moves
     pm_src: Vec<Value>,
     pm_dst: Vec<Value>,
+    /// Per pending move: its source is in `x8` or `d17` (a broken cycle).
+    pm_tmp: Vec<bool>,
     // Scratch for dom_order check
     seen_from_before: Vec<bool>,
     /// Per block: the branches to it.
@@ -1600,21 +1601,6 @@ impl Codegen {
             };
             self.disp[v.index()] = d;
             self.slot_heap.push((Reverse(sp.hi), d));
-        }
-
-        // 3. Parallel-move scratch area (only if any block has > 1 param).
-        let most_params = func
-            .layout()
-            .iter()
-            .map(|&b| func.block_params(b).len())
-            .max()
-            .unwrap_or(0);
-        if most_params > 0 {
-            size += 8 * most_params as i64;
-            check(size)?;
-            self.scratch_disp = -size as i32;
-        } else {
-            self.scratch_disp = 0;
         }
 
         // 4. `try_call` return save slot.
@@ -3392,65 +3378,65 @@ impl Codegen {
         }
     }
 
+    /// Moves `args` into `params`, all at once. Moves whose destination no
+    /// other move still reads go first; a cycle is broken by keeping what
+    /// one destination holds in `x8` or `d17` for the moves that read it.
     fn emit_parallel_move(&mut self, func: &Function, args: &[Value], params: &[Value]) {
         self.pm_src.clear();
         self.pm_dst.clear();
+        self.pm_tmp.clear();
         for (&a, &p) in args.iter().zip(params) {
-            if a == p {
+            if a == p || self.same_place(func, a, p) {
                 continue;
             }
             self.pm_src.push(a);
             self.pm_dst.push(p);
+            self.pm_tmp.push(false);
         }
-        if self.pm_src.is_empty() {
-            return;
-        }
-        // Check if any source shares a location (register or slot) with any destination.
-        let mut overlap = false;
-        'outer: for &s in &self.pm_src {
-            for &d in &self.pm_dst {
-                if self.same_place(func, s, d) {
-                    overlap = true;
-                    break 'outer;
-                }
-            }
-        }
-        let n = self.pm_src.len();
-        if !overlap {
-            for i in 0..n {
-                let s = self.pm_src[i];
+        while !self.pm_dst.is_empty() {
+            let n = self.pm_dst.len();
+            let ready = (0..n).find(|&i| {
                 let d = self.pm_dst[i];
-                if func.value_type(d).is_int() {
-                    let r = self.load_gpr(s, SCRATCH0);
-                    self.store_gpr(d, r);
-                } else {
-                    let f = self.load_fpr(s, FSCRATCH0);
-                    self.store_fpr(d, f);
+                !(0..n)
+                    .any(|j| j != i && !self.pm_tmp[j] && self.same_place(func, self.pm_src[j], d))
+            });
+            match ready {
+                Some(i) => {
+                    let (s, d, tmp) = (self.pm_src[i], self.pm_dst[i], self.pm_tmp[i]);
+                    if func.value_type(d).is_int() {
+                        let r = if tmp {
+                            SCRATCH2
+                        } else {
+                            self.load_gpr(s, SCRATCH0)
+                        };
+                        self.store_gpr(d, r);
+                    } else {
+                        let f = if tmp {
+                            FSCRATCH1
+                        } else {
+                            self.load_fpr(s, FSCRATCH0)
+                        };
+                        self.store_fpr(d, f);
+                    }
+                    self.pm_src.swap_remove(i);
+                    self.pm_dst.swap_remove(i);
+                    self.pm_tmp.swap_remove(i);
                 }
-            }
-        } else {
-            // Stage all sources into the scratch area, then load into destinations.
-            for i in 0..n {
-                let s = self.pm_src[i];
-                let off = self.scratch_disp + (i as i32) * 8;
-                if func.value_type(s).is_int() {
-                    let r = self.load_gpr(s, SCRATCH0);
-                    self.asm.str_off(Size::S64, r, FP, off, SCRATCH1);
-                } else {
-                    let f = self.load_fpr(s, FSCRATCH0);
-                    self.asm.fstr_off(f, FP, off, SCRATCH0);
-                }
-            }
-            for i in 0..n {
-                let d = self.pm_dst[i];
-                let off = self.scratch_disp + (i as i32) * 8;
-                if func.value_type(d).is_int() {
-                    self.asm
-                        .ldr_off(Size::S64, false, SCRATCH0, FP, off, SCRATCH0);
-                    self.store_gpr(d, SCRATCH0);
-                } else {
-                    self.asm.fldr_off(FSCRATCH0, FP, off, SCRATCH0);
-                    self.store_fpr(d, FSCRATCH0);
+                None => {
+                    // Every destination is read by another move: a cycle.
+                    let d = self.pm_dst[0];
+                    if func.value_type(d).is_int() {
+                        let r = self.load_gpr(d, SCRATCH0);
+                        self.asm.mov_reg(true, SCRATCH2, r);
+                    } else {
+                        let f = self.load_fpr(d, FSCRATCH0);
+                        self.asm.fmov_reg(FSCRATCH1, f);
+                    }
+                    for j in 0..n {
+                        if !self.pm_tmp[j] && self.same_place(func, self.pm_src[j], d) {
+                            self.pm_tmp[j] = true;
+                        }
+                    }
                 }
             }
         }

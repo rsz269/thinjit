@@ -198,13 +198,24 @@ pub fn generate(
                 .collect();
             if i > 0 && g.rng.below(6) == 0 {
                 // A loop: back to an earlier block, not the entry (which nothing
-                // branches to), with values of this one.
-                let head = blocks[1 + g.rng.below(i)];
+                // branches to), with values of this one. Sometimes back to
+                // this block, with its parameters rotated within each type:
+                // the branch's moves then form cycles.
+                let to_self = g.rng.below(3) == 0;
+                let head = if to_self {
+                    blk
+                } else {
+                    blocks[1 + g.rng.below(i)]
+                };
                 let counter = b.declare_var(Type::I64);
                 let c = b.use_var(counter);
                 let c = b.ins().iadd_imm(c, 1);
                 b.def_var(counter, c);
-                let back_args = g.args(&mut b, head);
+                let back_args = if to_self {
+                    g.rotated(&mut b, blk)
+                } else {
+                    g.args(&mut b, head)
+                };
                 let next_args = g.args(&mut b, next);
                 let limit = 1 + g.rng.below(3) as i64;
                 let more = b.ins().icmp_imm(IntCC::Ult, c, limit);
@@ -325,6 +336,23 @@ impl Gen<'_> {
             .map(|&p| b.value_type(p))
             .collect();
         types.into_iter().map(|t| self.value(b, t)).collect()
+    }
+
+    /// Arguments for `block`, from inside it: each parameter gets the next
+    /// one of its type, so the moves form cycles; a parameter alone of its
+    /// type gets any value.
+    fn rotated(&mut self, b: &mut FunctionBuilder, block: thinjit::Block) -> Vec<Value> {
+        let params = b.block_params(block).to_vec();
+        let n = params.len();
+        (0..n)
+            .map(|k| {
+                let ty = b.value_type(params[k]);
+                (1..n)
+                    .map(|d| params[(k + d) % n])
+                    .find(|&p| b.value_type(p) == ty)
+                    .unwrap_or_else(|| self.value(b, ty))
+            })
+            .collect()
     }
 
     /// A condition for a `brif` or `select` built right after: a value from
