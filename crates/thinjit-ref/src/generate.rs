@@ -42,12 +42,14 @@ impl Rng {
         xs[self.below(xs.len())]
     }
 
-    /// An interesting 64-bit integer: small, a power of two near a boundary, or
-    /// anything.
+    /// An interesting 64-bit integer: small, a power of two near a boundary, a
+    /// mask (all bits but one, or the high bits), or anything.
     pub fn int(&mut self) -> i64 {
-        match self.below(4) {
+        match self.below(5) {
             0 => self.below(17) as i64 - 8,
             1 => (1i64 << self.below(64)).wrapping_add(self.below(3) as i64 - 1),
+            2 if self.below(2) == 0 => !(1i64 << self.below(64)),
+            2 => (1i64 << self.below(64)).wrapping_neg(),
             _ => self.next_u64() as i64,
         }
     }

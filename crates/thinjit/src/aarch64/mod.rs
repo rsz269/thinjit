@@ -460,22 +460,26 @@ impl Codegen {
         self.fold.clear();
         self.fold.resize(ni, Fold::None);
 
-        // Defer small integer constants so they emit no code at definition and
-        // fold as immediates at uses (or materialize into scratch when needed).
+        // Defer integer constants that fit in 32 bits or take at most two
+        // instructions to build, so they emit no code at definition and fold
+        // as immediates at uses (or are built into scratch when needed).
         // Narrow constants are kept sign-extended from 32 bits: their upper
-        // bits are unspecified. Arithmetic and compares of two constants fold.
+        // bits are unspecified. Arithmetic and compares of two constants that
+        // fit in 32 bits fold.
         for &b in func.layout() {
             for &inst in func.block_insts(b) {
                 match *func.inst(inst) {
                     InstData::Iconst { ty, imm } => {
-                        if let Ok(c) = i32::try_from(stored_const(ty, imm)) {
-                            self.konst[func.inst_results(inst)[0].index()] = Some(c as i64);
+                        let c = stored_const(ty, imm);
+                        if i32::try_from(c).is_ok() || imm64_insts(c as u64) <= 2 {
+                            self.konst[func.inst_results(inst)[0].index()] = Some(c);
                             self.no_code[inst.index()] = true;
                         }
                     }
                     InstData::Binary { op, args: [x, y] } => {
                         if let (Some(a), Some(b)) = (self.konst[x.index()], self.konst[y.index()])
-                            && let Some(c) = fold_binary(op, func.value_type(x), a as i32, b as i32)
+                            && let (Ok(a), Ok(b)) = (i32::try_from(a), i32::try_from(b))
+                            && let Some(c) = fold_binary(op, func.value_type(x), a, b)
                         {
                             self.konst[func.inst_results(inst)[0].index()] = Some(c as i64);
                             self.no_code[inst.index()] = true;
@@ -483,7 +487,8 @@ impl Codegen {
                     }
                     InstData::Icmp { cc, args: [x, y] } => {
                         if let (Some(a), Some(b)) = (self.konst[x.index()], self.konst[y.index()])
-                            && let Some(c) = fold_icmp(cc, func.value_type(x), a as i32, b as i32)
+                            && let (Ok(a), Ok(b)) = (i32::try_from(a), i32::try_from(b))
+                            && let Some(c) = fold_icmp(cc, func.value_type(x), a, b)
                         {
                             self.konst[func.inst_results(inst)[0].index()] = Some(c as i64);
                             self.no_code[inst.index()] = true;
@@ -2075,7 +2080,11 @@ impl Codegen {
         match op {
             BinaryOp::Iadd | BinaryOp::Isub => {
                 if let Some((x, k)) = with_const {
-                    let k = if op == BinaryOp::Isub { -k } else { k };
+                    let k = if op == BinaryOp::Isub {
+                        k.wrapping_neg()
+                    } else {
+                        k
+                    };
                     let rx = self.load_gpr(x, SCRATCH0);
                     self.add_const(w64, d, rx, k);
                 } else {
@@ -2262,8 +2271,8 @@ impl Codegen {
                 let s = (k - 1).trailing_zeros() as u8;
                 self.asm.alu_shifted(ADD_SH, w64, d, x, x, Shift::Lsl, s);
             }
-            _ if k > 2 && ((k + 1) as u64).is_power_of_two() => {
-                let s = (k + 1).trailing_zeros() as u8;
+            _ if k > 2 && (k as u64 + 1).is_power_of_two() => {
+                let s = (k as u64 + 1).trailing_zeros() as u8;
                 self.asm.lsl_imm(w64, SCRATCH1, x, s);
                 self.asm.sub_reg(w64, d, SCRATCH1, x);
             }
@@ -2319,9 +2328,9 @@ impl Codegen {
                     if is_rem {
                         // x - (t & -2^s)
                         let mask = if w64 {
-                            (-(1i64 << s)) as u64
+                            (1i64 << s).wrapping_neg() as u64
                         } else {
-                            (-(1i64 << s)) as u32 as u64
+                            (1i64 << s).wrapping_neg() as u32 as u64
                         };
                         let imm = encode_logical_imm(w64, mask).expect("mask");
                         self.asm.logical_imm(AND_IMM, w64, SCRATCH2, SCRATCH2, imm);
@@ -2478,7 +2487,18 @@ impl Codegen {
                 };
                 let ra = self.load_gpr(a, SCRATCH0);
                 // `x + k` overflows when `x - (-k)` does.
-                let k = self.konst[b.index()].map(|k| if op == OverflowOp::Ssub { -k } else { k });
+                // (Not for `i64::MIN`, which has no negation.)
+                let k = self.konst[b.index()].and_then(|k| {
+                    if op == OverflowOp::Ssub {
+                        if w64 {
+                            k.checked_neg()
+                        } else {
+                            (k as i32).checked_neg().map(i64::from)
+                        }
+                    } else {
+                        Some(k)
+                    }
+                });
                 if let Some((imm, sh)) = k.and_then(|k| arith_imm(k as u64)) {
                     self.asm.adds_imm(w64, d, ra, imm, sh);
                 } else if let Some((imm, sh)) = k

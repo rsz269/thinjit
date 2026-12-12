@@ -535,6 +535,7 @@ impl Asm {
 
     /// Materializes any 64-bit constant into `rd` in 1..=4 instructions.
     pub(crate) fn mov_imm64(&mut self, rd: Gpr, val: u64) {
+        debug_assert!(imm64_insts(val) >= 1);
         if let Some((n, immr, imms)) = encode_logical_imm(true, val) {
             self.orr_imm_raw(true, rd, XZR, n, immr, imms);
             return;
@@ -1236,6 +1237,22 @@ pub(crate) fn arith_imm(v: u64) -> Option<(u32, bool)> {
     } else {
         None
     }
+}
+
+/// How many instructions `Asm::mov_imm64` takes to build `val`.
+pub(crate) fn imm64_insts(val: u64) -> u32 {
+    if encode_logical_imm(true, val).is_some() {
+        return 1;
+    }
+    let chunks = [
+        val as u16,
+        (val >> 16) as u16,
+        (val >> 32) as u16,
+        (val >> 48) as u16,
+    ];
+    let zeros = chunks.iter().filter(|&&c| c == 0).count() as u32;
+    let ones = chunks.iter().filter(|&&c| c == 0xffff).count() as u32;
+    (4 - zeros.max(ones)).max(1)
 }
 
 /// Encodes a 32- or 64-bit AArch64 logical bitmask immediate as `(N, immr, imms)`.
