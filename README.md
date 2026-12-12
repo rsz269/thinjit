@@ -2,11 +2,11 @@
 
 A small compiler backend in Rust for JIT compilers, such as those of dynamic-language runtimes. It turns a low-level SSA IR into x86-64 or AArch64 machine code in executable memory, and is built to compile fast. Its API follows Cranelift's, so a front end written for Cranelift is easy to move to it.
 
-- **It compiles 14–20 times faster than Cranelift** (75–82 ns per IR instruction), without verifying the IR; verifying it makes compiling take 1.4–1.5 times as long.
-- **Its code runs about as fast as Cranelift's optimized code,** though thinjit does only cheap optimizations ([below](#how-it-compiles)).
-- **In a real JIT,** a bytecode VM's, programs take about 3% less time than with Cranelift's optimized code, compiling included (geometric mean of 65 benchmarks, 2026-12-10; Cranelift compiled in the background).
+- **It compiles 14–20 times faster than Cranelift** on x86-64 (75–82 ns per IR instruction) and **16–20 times faster** on AArch64 (207–225 ns per instruction on a 2.0 GHz Cortex-A76), without verifying the IR; verifying it makes compiling take 1.3–1.5 times as long.
+- **Its x86-64 code runs about as fast as Cranelift's optimized code,** though thinjit does only cheap optimizations ([below](#how-it-compiles)). The newer AArch64 backend has not yet received those instruction-selection optimizations and runs 1.6–3.1× slower on random functions.
+- **In a real JIT,** a bytecode VM's 65 benchmarks take about 3% less time than with Cranelift's optimized code on x86-64 (geometric mean, 2026-12-10; Cranelift compiled in the background), and 6% more time (1.4% more total time) on AArch64 (Cortex-A76, 2026-12-12, compiling included).
 
-The first two are measured on random functions (2026-12-11); [docs/design.md](docs/design.md#measurements) has the numbers, and the design.
+The random-function figures are from `compare` (x86-64: 2026-12-11; AArch64: 2026-12-12); [docs/design.md](docs/design.md#measurements) has the numbers, and the design.
 
 ## Example
 
