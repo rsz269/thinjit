@@ -84,10 +84,30 @@ const FLT_REGS: [Fpr; 30] = [
 const NUM_CALLER_FPR: usize = 14;
 const NUM_FPR_BEFORE_SAVED: usize = NUM_CALLER_FPR + FLOAT_ARGS.len();
 
+/// The register numbers of `INT_REGS` and `FLT_REGS`.
+const INT_REG_NUMS: [u8; INT_REGS.len()] = {
+    let mut n = [0; INT_REGS.len()];
+    let mut k = 0;
+    while k < n.len() {
+        n[k] = INT_REGS[k].0;
+        k += 1;
+    }
+    n
+};
+const FLT_REG_NUMS: [u8; FLT_REGS.len()] = {
+    let mut n = [0; FLT_REGS.len()];
+    let mut k = 0;
+    while k < n.len() {
+        n[k] = FLT_REGS[k].0;
+        k += 1;
+    }
+    n
+};
+
 /// Registers for variables (`choose_vars`), most used first, as indices into
-/// `INT_REGS` and `FLT_REGS`: `x28`..`x25` and `d15`..`d13`.
-const VAR_GPRS: [usize; 4] = [24, 23, 22, 21];
-const VAR_FPRS: [usize; 3] = [29, 28, 27];
+/// `INT_REGS` and `FLT_REGS`: `x28`..`x24` and `d15`..`d10`.
+const VAR_GPRS: [usize; 5] = [24, 23, 22, 21, 20];
+const VAR_FPRS: [usize; 6] = [29, 28, 27, 26, 25, 24];
 
 #[derive(Clone, Copy)]
 struct Span {
@@ -165,6 +185,9 @@ pub(crate) struct Codegen {
     clobbers: Vec<u32>,
     /// The results of calls.
     call_result: Vec<bool>,
+    /// For a block parameter, a value a branch passes for it (the first
+    /// met): its register is the one the parameter prefers.
+    hint: Vec<Option<Value>>,
     /// Per stack slot: its loads and stores, `u32::MAX` if it is used other
     /// than whole at one 8-byte type (or addressed).
     slot_uses: Vec<u32>,
@@ -415,6 +438,7 @@ impl Codegen {
         for (bi, &block) in layout.iter().enumerate() {
             let next_block = layout.get(bi + 1).copied();
             self.asm.bind(self.labels[block.index()]);
+            self.flags = None;
             for &inst in func.block_insts(block) {
                 if self.no_code[inst.index()] {
                     continue;
@@ -492,6 +516,8 @@ impl Codegen {
         self.clobbers.clear();
         self.call_result.clear();
         self.call_result.resize(nv, false);
+        self.hint.clear();
+        self.hint.resize(nv, None);
         let ns = func.num_stack_slots();
         self.slot_uses.clear();
         self.slot_uses.resize(ns, 0);
@@ -1165,8 +1191,11 @@ impl Codegen {
         let start = usize::from(
             skip_first_param && !params.is_empty() && func.list(args).len() < params.len(),
         );
-        for &p in &params[start..] {
+        for (k, &p) in params[start..].iter().enumerate() {
             self.touch(p, ord, target.index() as u32);
+            if self.hint[p.index()].is_none() {
+                self.hint[p.index()] = func.list(args).get(k).copied();
+            }
         }
     }
 
@@ -1316,11 +1345,30 @@ impl Codegen {
                 self.param_reg[v.index()] as usize
             } else if self.call_result[v.index()] {
                 caller
+            } else if let Some(a) = self.hint[v.index()] {
+                // A block parameter: the register of a value passed for it,
+                // if that is free, saves the move.
+                let r = if int {
+                    self.reg[a.index()]
+                } else {
+                    self.freg[a.index()]
+                };
+                let pool: &[u8] = if int { &INT_REG_NUMS } else { &FLT_REG_NUMS };
+                pool.iter()
+                    .position(|&x| x == r && r != NO_REG)
+                    .unwrap_or(64)
             } else {
                 64
             };
             let others = if is_param { free & !args } else { free };
-            let idx = if want < 64 && free & (1 << want) != 0 {
+            // The register of the value passed for a block parameter, which
+            // ends at the branch where the parameter starts: taken over, the
+            // move at that branch has nothing to do.
+            let take = want < 64
+                && allowed & (1 << want) != 0
+                && *busy & (1 << want) != 0
+                && self.hint[v.index()].is_some_and(|a| active[want] == (lo, a));
+            let idx = if want < 64 && (free & (1 << want) != 0 || take) {
                 Some(want)
             } else if others != 0 {
                 Some(others.trailing_zeros() as usize)
@@ -1892,6 +1940,9 @@ impl Codegen {
                     let d = self.dst_gpr(res[0]);
                     self.asm.cset(false, d, c);
                     self.finish_gpr(res[0], d);
+                    // A `select` or `brif` of the bool soon after can still
+                    // read the flags.
+                    self.flags = Some(Flags::Cond(res[0], c));
                 }
             }
             InstData::Fcmp { cc, args: [a, b] } => {
@@ -1907,6 +1958,7 @@ impl Codegen {
                     let d = self.dst_gpr(res[0]);
                     self.asm.cset(false, d, float_cond(cc));
                     self.finish_gpr(res[0], d);
+                    self.flags = Some(Flags::Cond(res[0], float_cond(cc)));
                 }
             }
             InstData::Select { cond, args: [a, b] } => {
@@ -2859,6 +2911,7 @@ impl Codegen {
             let f = self.dst_gpr(flag);
             self.asm.cset(false, f, cc);
             self.finish_gpr(flag, f);
+            self.flags = Some(Flags::Cond(flag, cc));
         }
     }
 
