@@ -989,6 +989,34 @@ impl Asm {
 
     // ---- Float memory & arithmetic (`f64`) ----
 
+    /// `stp dt1, dt2, [rn, #offset]` (signed offset multiple of 8 in -512..=504).
+    #[inline]
+    pub(crate) fn fstp_off(&mut self, dt1: Fpr, dt2: Fpr, rn: Gpr, offset: i32) {
+        debug_assert!(offset % 8 == 0 && (-512..=504).contains(&offset));
+        let imm7 = ((offset / 8) as u32) & 0x7f;
+        self.emit(
+            0x6d00_0000
+                | (imm7 << 15)
+                | ((dt2.0 as u32) << 10)
+                | ((rn.0 as u32) << 5)
+                | dt1.0 as u32,
+        );
+    }
+
+    /// `ldp dt1, dt2, [rn, #offset]` (signed offset multiple of 8 in -512..=504).
+    #[inline]
+    pub(crate) fn fldp_off(&mut self, dt1: Fpr, dt2: Fpr, rn: Gpr, offset: i32) {
+        debug_assert!(offset % 8 == 0 && (-512..=504).contains(&offset));
+        let imm7 = ((offset / 8) as u32) & 0x7f;
+        self.emit(
+            0x6d40_0000
+                | (imm7 << 15)
+                | ((dt2.0 as u32) << 10)
+                | ((rn.0 as u32) << 5)
+                | dt1.0 as u32,
+        );
+    }
+
     pub(crate) fn fldr_off(&mut self, dt: Fpr, rn: Gpr, offset: i32, scratch: Gpr) {
         if offset >= 0 && (offset % 8) == 0 && (offset / 8) < 4096 {
             let imm12 = (offset / 8) as u32;
@@ -1402,7 +1430,10 @@ mod tests {
     #[test]
     fn selection_encodings() {
         type Emit<'a> = &'a dyn Fn(&mut Asm);
-        let cases: [(u32, Emit); 28] = [
+        let cases: [(u32, Emit); 31] = [
+            (0x6d36_a7a8, &|a| a.fstp_off(D8, D9, FP, -152)), // stp d8, d9, [x29, #-152]
+            (0x6d77_afaa, &|a| a.fldp_off(D10, D11, FP, -136)), // ldp d10, d11, [x29, #-136]
+            (0x6d1f_bc2e, &|a| a.fstp_off(D14, D15, X1, 504)), // stp d14, d15, [x1, #504]
             (0xaac1_f7e0, &|a| {
                 a.alu_shifted(ORR_SH, true, X0, XZR, X1, Shift::Ror, 61)
             }), // orr x0, xzr, x1, ror #61

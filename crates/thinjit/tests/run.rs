@@ -1089,6 +1089,151 @@ fn a_value_live_in_a_block_laid_out_before_its_own() {
     }
 }
 
+/// Defines `g(x)`, the xor of `x * k` for k in 1..=8, which keeps its eight
+/// products in registers at once and so overwrites the caller's temporaries.
+fn define_clobberer(m: &mut Module) -> FuncId {
+    let (g, func) = build(m, "g", &[I64], &[I64], |b, p| {
+        let ws: Vec<Value> = (1..=8).map(|k| b.ins().imul_imm(p[0], k)).collect();
+        let s = ws[1..].iter().fold(ws[0], |s, &w| b.ins().bxor(s, w));
+        b.ins().return_(&[s]);
+    });
+    m.define_function(g, &func).unwrap();
+    g
+}
+
+fn clobberer_model(x: i64) -> i64 {
+    (1..=8).fold(0, |s, k| s ^ x.wrapping_mul(k))
+}
+
+extern "C" fn weigh6(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+    [a, b, c, d, e, f]
+        .iter()
+        .enumerate()
+        .fold(0i64, |s, (k, &x)| {
+            s.wrapping_add(x.wrapping_mul(k as i64 + 1))
+        })
+}
+
+#[test]
+fn a_callee_made_where_argument_registers_are_free() {
+    // Seven products hold the temporary registers when the callee's address
+    // is made, so it may get an argument register: it must be out of the way
+    // before the arguments are set up.
+    let mut m = Module::new();
+    let sig = Signature::new(&[I64; 6], &[I64]);
+    let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        let sr = b.import_signature(sig.clone());
+        let ws: Vec<Value> = (1..=7).map(|k| b.ins().imul_imm(p[0], k)).collect();
+        let callee = b.ins().bnot(p[1]);
+        let mut args: Vec<Value> = ws[..4].iter().map(|&w| b.ins().iadd_imm(w, 1)).collect();
+        let s = b.ins().iadd(ws[4], ws[5]);
+        args.push(b.ins().iadd(s, ws[6]));
+        args.push(p[0]);
+        let r = b.ins().call_indirect(sr, callee, &args);
+        let r = b.inst_results(r)[0];
+        b.ins().return_(&[r]);
+    });
+    let not_addr = !(weigh6 as usize as i64);
+    for x in [0i64, 3, -5, 1 << 33] {
+        let a: Vec<i64> = (1..=4).map(|k| x.wrapping_mul(k).wrapping_add(1)).collect();
+        let e = x.wrapping_mul(5 + 6 + 7);
+        let want = weigh6(a[0], a[1], a[2], a[3], e, x);
+        assert_eq!((x, f(x, not_addr)), (x, want));
+    }
+}
+
+#[test]
+fn a_loop_head_parameter_read_in_an_inner_loop_with_a_call() {
+    // `p`, a parameter of the outer loop's head, is read in the inner loop
+    // before a call: the next inner iteration reads it again, after the call.
+    let mut m = Module::new();
+    let g = define_clobberer(&mut m);
+    let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+        let callee = b.import_function(g, Signature::new(&[I64], &[I64]));
+        let (head, inner, exit) = (b.create_block(), b.create_block(), b.create_block());
+        let hp = b.append_block_param(head, I64);
+        let hacc = b.append_block_param(head, I64);
+        let i = b.append_block_param(inner, I64);
+        let acc = b.append_block_param(inner, I64);
+        let r = b.append_block_param(exit, I64);
+        let n = p[0];
+        let zero = b.ins().iconst(I64, 0);
+        b.ins().jump(head, &[zero, zero]);
+        b.switch_to_block(head);
+        let more = b.ins().icmp(IntCC::Slt, hp, n);
+        b.ins().brif(more, inner, &[zero, hacc], exit, &[hacc]);
+        b.switch_to_block(inner);
+        let u = b.ins().imul_imm(hp, 7);
+        let u = b.ins().iadd(acc, u);
+        let c = b.ins().call(callee, &[i]);
+        let c = b.inst_results(c)[0];
+        let acc = b.ins().iadd(u, c);
+        let i2 = b.ins().iadd_imm(i, 1);
+        let three = b.ins().iconst(I64, 3);
+        let again = b.ins().icmp(IntCC::Slt, i2, three);
+        let p2 = b.ins().iadd_imm(hp, 1);
+        b.ins().brif(again, inner, &[i2, acc], head, &[p2, acc]);
+        b.switch_to_block(exit);
+        b.ins().return_(&[r]);
+    });
+    for n in [0i64, 1, 4] {
+        let mut acc = 0i64;
+        for p in 0..n {
+            for i in 0..3 {
+                acc = acc.wrapping_add(p * 7).wrapping_add(clobberer_model(i));
+            }
+        }
+        assert_eq!((n, f(n)), (n, acc));
+    }
+}
+
+#[test]
+fn a_loop_head_parameter_read_before_its_block_in_layout() {
+    // Laid out: entry, back, head, work, exit; run: entry, head, work, back,
+    // head, ... `back` reads `head`'s parameter after `work`'s call, but is
+    // laid out before both, so the layout is not in dominance order.
+    let mut m = Module::new();
+    let g = define_clobberer(&mut m);
+    let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+        let callee = b.import_function(g, Signature::new(&[I64], &[I64]));
+        let (back, head, work, exit) = (
+            b.create_block(),
+            b.create_block(),
+            b.create_block(),
+            b.create_block(),
+        );
+        let bc = b.append_block_param(back, I64);
+        let hp = b.append_block_param(head, I64);
+        let hacc = b.append_block_param(head, I64);
+        let r = b.append_block_param(exit, I64);
+        let n = p[0];
+        let zero = b.ins().iconst(I64, 0);
+        b.ins().jump(head, &[zero, zero]);
+        b.switch_to_block(back);
+        b.switch_to_block(head);
+        let more = b.ins().icmp(IntCC::Slt, hp, n);
+        b.ins().brif(more, work, &[], exit, &[hacc]);
+        b.switch_to_block(work);
+        let c = b.ins().call(callee, &[hacc]);
+        let c = b.inst_results(c)[0];
+        b.ins().jump(back, &[c]);
+        b.switch_to_block(back);
+        let u = b.ins().imul_imm(hp, 5);
+        let acc = b.ins().iadd(bc, u);
+        let p2 = b.ins().iadd_imm(hp, 1);
+        b.ins().jump(head, &[p2, acc]);
+        b.switch_to_block(exit);
+        b.ins().return_(&[r]);
+    });
+    for n in [0i64, 1, 5] {
+        let mut acc = 0i64;
+        for p in 0..n {
+            acc = clobberer_model(acc).wrapping_add(p * 5);
+        }
+        assert_eq!((n, f(n)), (n, acc));
+    }
+}
+
 mod unwinding {
     //! A minimal unwinder, as a runtime would write one: walk the frame
     //! pointers from the raising frame to a call site with a landing pad, then

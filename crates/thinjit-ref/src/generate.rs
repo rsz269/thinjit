@@ -286,16 +286,23 @@ pub fn generate(
             {
                 // A try_call of the helper; its result goes to next's first
                 // parameter. Nothing raises, so the pad is never reached.
-                let (x, y) = (g.value(&mut b, Type::I64), g.value(&mut b, Type::I64));
+                let (x, y) = g.call_args(&mut b);
                 let mut rest: Vec<Value> = next_types[1..]
                     .iter()
                     .map(|&t| g.value(&mut b, t))
                     .collect();
+                // Sometimes an argument of the call that `next` gets too,
+                // so it is read after the call.
+                if g.rng.below(3) == 0
+                    && let Some(k) = next_types[1..].iter().position(|&t| t == Type::I64)
+                {
+                    rest[k] = x;
+                }
                 let pad_args = g.args(&mut b, other);
                 let indirect = g.rng.below(2) == 0;
                 let callee = indirect.then(|| {
                     let sig = b.import_signature(helper_signature());
-                    (sig, b.ins().iconst(Type::I64, helper_address()))
+                    (sig, g.callee(&mut b))
                 });
                 // Sometimes an argument for `next` made right before the call,
                 // which must not take it from `rax`.
@@ -507,6 +514,35 @@ impl Gen<'_> {
                 b.ins().bitcast(Type::F64, bits)
             }
             _ => b.ins().bnot(v),
+        }
+    }
+
+    /// Two `i64` arguments for the helper. Sometimes they are made right
+    /// before the call, which is their last use, in either order, so they
+    /// may be in argument registers, the other one's among them.
+    fn call_args(&mut self, b: &mut FunctionBuilder) -> (Value, Value) {
+        let (x, y) = (self.value(b, Type::I64), self.value(b, Type::I64));
+        match self.rng.below(3) {
+            0 => (x, y),
+            1 => {
+                let x = self.fresh(b, x);
+                (x, self.fresh(b, y))
+            }
+            _ => {
+                let y = self.fresh(b, y);
+                (self.fresh(b, x), y)
+            }
+        }
+    }
+
+    /// The helper's address to call it through: a constant, or computed,
+    /// so it is in a register.
+    fn callee(&mut self, b: &mut FunctionBuilder) -> Value {
+        if self.rng.below(2) == 0 {
+            b.ins().iconst(Type::I64, helper_address())
+        } else {
+            let a = b.ins().iconst(Type::I64, !helper_address());
+            b.ins().bnot(a)
         }
     }
 
@@ -945,12 +981,12 @@ impl Gen<'_> {
             }
             14 => {
                 if let Some(h) = self.helper {
-                    let (x, y) = (self.value(b, Type::I64), self.value(b, Type::I64));
+                    let (x, y) = self.call_args(b);
                     let c = if self.rng.below(2) == 0 {
                         b.ins().call(h, &[x, y])
                     } else {
                         let sig = b.import_signature(helper_signature());
-                        let callee = b.ins().iconst(Type::I64, helper_address());
+                        let callee = self.callee(b);
                         b.ins().call_indirect(sig, callee, &[x, y])
                     };
                     let r = b.inst_results(c)[0];

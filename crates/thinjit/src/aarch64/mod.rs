@@ -116,6 +116,11 @@ struct Span {
     home: u32,
     lo: u32,
     hi: u32,
+    /// The last read of the value, then where its value may still be read:
+    /// up to `hi`, less the end of a loop whose head writes the value
+    /// again, as a back edge to it does for a block parameter. A call
+    /// between `use_hi` and `hi` may clobber its register.
+    use_hi: u32,
 }
 
 impl Default for Span {
@@ -126,6 +131,7 @@ impl Default for Span {
             home: UNSEEN,
             lo: UNSEEN,
             hi: 0,
+            use_hi: 0,
         }
     }
 }
@@ -180,6 +186,9 @@ pub(crate) struct Codegen {
     block_start: Vec<u32>,
     loops: Vec<(u32, u32)>,
     calls: Vec<u32>,
+    /// The ords of `call` and `call_indirect`, whose operands may end in
+    /// argument registers (`args_ok`).
+    plain_calls: Vec<u32>,
     try_calls: Vec<u32>,
     has_internal_calls: bool,
     dom_order: bool,
@@ -200,6 +209,9 @@ pub(crate) struct Codegen {
     /// For a block parameter, a value a branch passes for it (the first
     /// met): its register is the one the parameter prefers.
     hint: Vec<Option<Value>>,
+    /// For a value passed to a `call` or `call_indirect`: the ord of the
+    /// last such call and the pool index of its argument register there.
+    call_hint: Vec<(u32, u8)>,
     /// Per stack slot: its loads and stores, `u32::MAX` if it is used other
     /// than whole at one 8-byte type (or addressed).
     slot_uses: Vec<u32>,
@@ -441,10 +453,18 @@ impl Codegen {
                 i += 1;
             }
         }
-        // Save callee-saved FPRs.
-        for (k, &d) in self.saved_fpr.iter().enumerate() {
-            let off = self.saved_fpr_disp + (k as i32) * 8;
-            self.asm.fstr_off(d, FP, off, SCRATCH0);
+        // Save callee-saved FPRs in pairs.
+        let mut i = 0;
+        while i < self.saved_fpr.len() {
+            let off = self.saved_fpr_disp + (i as i32) * 8;
+            if i + 1 < self.saved_fpr.len() && (-512..=504).contains(&off) {
+                self.asm
+                    .fstp_off(self.saved_fpr[i], self.saved_fpr[i + 1], FP, off);
+                i += 2;
+            } else {
+                self.asm.fstr_off(self.saved_fpr[i], FP, off, SCRATCH0);
+                i += 1;
+            }
         }
 
         // Zero stack slots that need zeroing.
@@ -578,6 +598,7 @@ impl Codegen {
         self.block_start.resize(nb, UNSEEN);
         self.loops.clear();
         self.calls.clear();
+        self.plain_calls.clear();
         self.try_calls.clear();
         self.has_internal_calls = false;
         self.uses.clear();
@@ -594,6 +615,8 @@ impl Codegen {
         self.call_result.resize(nv, false);
         self.hint.clear();
         self.hint.resize(nv, None);
+        self.call_hint.clear();
+        self.call_hint.resize(nv, (UNSEEN, NO_REG));
         let ns = func.num_stack_slots();
         self.slot_uses.clear();
         self.slot_uses.resize(ns, 0);
@@ -827,6 +850,27 @@ impl Codegen {
                     for &r in func.inst_results(inst) {
                         self.call_result[r.index()] = true;
                     }
+                    self.plain_calls.push(ord);
+                    let (args, sig) = match *func.inst(inst) {
+                        InstData::Call { func: f, args } => {
+                            (func.list(args), &func.func_ref(f).sig)
+                        }
+                        InstData::CallIndirect { sig, args, .. } => {
+                            (func.list(args), func.sig_ref(sig))
+                        }
+                        _ => unreachable!(),
+                    };
+                    let (mut gi, mut fi) = (0, 0);
+                    for (&a, &t) in args.iter().zip(&sig.params) {
+                        let k = if t.is_int() {
+                            gi += 1;
+                            NUM_CALLER_GPR + gi - 1
+                        } else {
+                            fi += 1;
+                            NUM_CALLER_FPR + fi - 1
+                        };
+                        self.call_hint[a.index()] = (ord, k as u8);
+                    }
                 }
                 match *func.inst(inst) {
                     InstData::Call { func: f, .. } => {
@@ -922,19 +966,36 @@ impl Codegen {
             let sp = &mut self.spans[v.index()];
             sp.lo = sp.first;
             sp.hi = sp.last;
+            // `use_hi` is `last` but for a block parameter, whose reads are
+            // all after the write of each entry to its block when they are
+            // in that block.
             if sp.home != SHARED {
                 continue;
             }
+            // In dominance order, a loop whose head is `v`'s block writes a
+            // parameter `v` on every back edge: it is not read after the
+            // last read before them, whatever is in its register.
+            let own = match func.value_def(v) {
+                ValueDef::Param(b, _) if self.dom_order => self.block_start[b.index()],
+                _ => UNSEEN,
+            };
+            let read_last = sp.use_hi;
             for &(ls, le) in &self.loops {
                 if self.dom_order {
                     // Defined before loop header and used inside or after loop.
                     if sp.first <= ls && sp.last >= ls && sp.hi < le {
                         sp.hi = le;
                     }
+                    if ls != own && sp.first <= ls && read_last >= ls && sp.use_hi < le {
+                        sp.use_hi = le;
+                    }
                 } else if sp.lo <= le && sp.hi >= ls {
                     sp.lo = sp.lo.min(ls);
                     sp.hi = sp.hi.max(le);
                 }
+            }
+            if own == UNSEEN {
+                sp.use_hi = sp.hi;
             }
         }
     }
@@ -1648,7 +1709,15 @@ impl Codegen {
         }
     }
 
+    /// Records a read or the definition of `v` at `ord`.
     fn touch(&mut self, v: Value, ord: u32, block_idx: u32) {
+        self.touch_at::<true>(v, ord, block_idx);
+    }
+
+    /// Records `v` at `ord`: a read or definition if `READ`, else a write
+    /// of a block parameter by an edge, which leaves `use_hi` alone.
+    #[inline(always)]
+    fn touch_at<const READ: bool>(&mut self, v: Value, ord: u32, block_idx: u32) {
         if self.skip[v.index()] {
             return;
         }
@@ -1657,6 +1726,7 @@ impl Codegen {
             sp.first = ord;
             sp.last = ord;
             sp.home = block_idx;
+            sp.use_hi = if READ { ord } else { 0 };
             self.order.push(v);
         } else {
             if ord < sp.first {
@@ -1664,6 +1734,9 @@ impl Codegen {
             }
             if ord > sp.last {
                 sp.last = ord;
+            }
+            if READ && ord > sp.use_hi {
+                sp.use_hi = ord;
             }
             if sp.home != block_idx {
                 sp.home = SHARED;
@@ -1683,8 +1756,9 @@ impl Codegen {
         let start = usize::from(
             skip_first_param && !params.is_empty() && func.list(args).len() < params.len(),
         );
+        // The edge writes the parameters.
         for (k, &p) in params[start..].iter().enumerate() {
-            self.touch(p, ord, target.index() as u32);
+            self.touch_at::<false>(p, ord, target.index() as u32);
             if self.hint[p.index()].is_none() {
                 self.hint[p.index()] = func.list(args).get(k).copied();
             }
@@ -1803,12 +1877,14 @@ impl Codegen {
                 }
             }
 
-            if must_spill[v.index()] || crosses(&self.try_calls, lo, hi) {
+            // Calls matter up to `use_hi`, where the value is still read.
+            let use_hi = sp.use_hi;
+            if must_spill[v.index()] || crosses(&self.try_calls, lo, use_hi) {
                 self.spilled.push(v);
                 continue;
             }
 
-            let crosses_call = crosses(&self.calls, lo, hi);
+            let crosses_call = crosses(&self.calls, lo, use_hi);
             let int = func.value_type(v).is_int();
             let (caller, before_saved, all, args) = if int {
                 (NUM_CALLER_GPR, NUM_GPR_BEFORE_SAVED, gpr_all, gpr_args)
@@ -1819,7 +1895,7 @@ impl Codegen {
             // The registers `v` may have.
             let allowed = if crosses_call {
                 all & !((1u64 << before_saved) - 1)
-            } else if self.args_ok(v, lo, hi) {
+            } else if self.args_ok(v, lo, use_hi) {
                 all
             } else {
                 all & !args
@@ -1837,6 +1913,9 @@ impl Codegen {
                 self.param_reg[v.index()] as usize
             } else if self.call_result[v.index()] {
                 caller
+            } else if self.call_hint[v.index()].0 == use_hi {
+                // Read last as a call's argument: its argument register.
+                self.call_hint[v.index()].1 as usize
             } else if let Some(a) = self.hint[v.index()] {
                 // A block parameter: the register of a value passed for it,
                 // if that is free, saves the move.
@@ -1853,6 +1932,16 @@ impl Codegen {
                 64
             };
             let others = if is_param { free & !args } else { free };
+            // A value whose interval crosses a call where it is not read
+            // after (`use_hi`) may have a caller-saved register, but takes a
+            // callee-saved one first, as before: it holds the register for
+            // all of its interval.
+            let saved = others & !((1u64 << before_saved) - 1);
+            let others = if saved != 0 && use_hi < hi && crosses(&self.calls, lo, hi) {
+                saved
+            } else {
+                others
+            };
             // The register of the value passed for a block parameter, which
             // ends at the branch where the parameter starts: taken over, the
             // move at that branch has nothing to do.
@@ -1918,7 +2007,11 @@ impl Codegen {
 
     /// Whether `v`, live over `lo..=hi`, may be in an argument register: no
     /// call or atomic read-modify-write writes them in that stretch. A
-    /// call's result may start at its call.
+    /// call's result may start at its call, and a value used last by a
+    /// `call` or `call_indirect` (as an argument or the callee) may end
+    /// there (not a `try_call`, whose normal edge reads values after it): `emit_call_args` moves
+    /// the arguments as one parallel move, and `call_target` takes the
+    /// callee out of the way first.
     fn args_ok(&self, v: Value, lo: u32, hi: u32) -> bool {
         let k = self.clobbers.partition_point(|&c| c < lo);
         let k = if self.call_result[v.index()] && self.clobbers.get(k) == Some(&lo) {
@@ -1926,7 +2019,9 @@ impl Codegen {
         } else {
             k
         };
-        self.clobbers.get(k).is_none_or(|&c| c > hi)
+        self.clobbers
+            .get(k)
+            .is_none_or(|&c| c > hi || (c == hi && self.plain_calls.binary_search(&c).is_ok()))
     }
 
     fn layout_frame(&mut self, func: &Function) -> Result<(), Error> {
@@ -2882,10 +2977,18 @@ impl Codegen {
     }
 
     fn emit_epilogue(&mut self) {
-        // Restore callee-saved FPRs.
-        for (k, &d) in self.saved_fpr.iter().enumerate() {
-            let off = self.saved_fpr_disp + (k as i32) * 8;
-            self.asm.fldr_off(d, FP, off, SCRATCH0);
+        // Restore callee-saved FPRs in pairs.
+        let mut i = 0;
+        while i < self.saved_fpr.len() {
+            let off = self.saved_fpr_disp + (i as i32) * 8;
+            if i + 1 < self.saved_fpr.len() && (-512..=504).contains(&off) {
+                self.asm
+                    .fldp_off(self.saved_fpr[i], self.saved_fpr[i + 1], FP, off);
+                i += 2;
+            } else {
+                self.asm.fldr_off(self.saved_fpr[i], FP, off, SCRATCH0);
+                i += 1;
+            }
         }
         // Restore callee-saved GPRs in pairs.
         let mut i = 0;
@@ -3626,10 +3729,11 @@ impl Codegen {
 
     /// The register to call `callee` through: its own, or `x8`. Setting up
     /// the arguments writes only the argument registers, which hold no value
-    /// live at a call (`args_ok`).
+    /// live after the call (`args_ok`), so a callee in one moves to `x8`.
     fn call_target(&mut self, callee: Value) -> Gpr {
         if let Some(r) = self.gpr_of(callee)
             && self.konst[callee.index()].is_none()
+            && !INT_ARGS.contains(&r)
         {
             return r;
         }
@@ -3637,18 +3741,97 @@ impl Codegen {
         SCRATCH2
     }
 
+    /// Moves `args` into the argument registers. A value in an argument
+    /// register is used last by the call (`args_ok`); when there are such,
+    /// the moves are made as one parallel move: those into a register no
+    /// pending move reads first, a cycle through `x17` or `d17`.
     fn emit_call_args(&mut self, args: &[Value], sig: &Signature) {
-        // The argument registers (`x0`..`x7`, `d0`..`d7`) hold no value live
-        // at a call (`args_ok`): writing them clobbers nothing still needed.
+        let in_args = args.iter().any(|&v| {
+            self.gpr_of(v).is_some_and(|r| INT_ARGS.contains(&r))
+                || self.fpr_of(v).is_some_and(|r| FLOAT_ARGS.contains(&r))
+        });
         let mut gi = 0usize;
         let mut fi = 0usize;
+        if !in_args {
+            for (&v, &t) in args.iter().zip(&sig.params) {
+                if t.is_int() {
+                    self.load_gpr_into(v, INT_ARGS[gi]);
+                    gi += 1;
+                } else {
+                    self.load_fpr_into(v, FLOAT_ARGS[fi]);
+                    fi += 1;
+                }
+            }
+            return;
+        }
+        // Pending moves: destination register number, whether a float, the
+        // value, and its register now if one (`x17`/`d17` once a cycle is
+        // broken), else `NO_REG`.
+        // At most 8 integer and 8 float arguments.
+        let mut buf = [(0u8, false, Value::from_index(0), 0u8); 16];
+        let mut n = 0;
         for (&v, &t) in args.iter().zip(&sig.params) {
-            if t.is_int() {
-                self.load_gpr_into(v, INT_ARGS[gi]);
+            let (dst, float) = if t.is_int() {
                 gi += 1;
+                (INT_ARGS[gi - 1].0, false)
             } else {
-                self.load_fpr_into(v, FLOAT_ARGS[fi]);
                 fi += 1;
+                (FLOAT_ARGS[fi - 1].0, true)
+            };
+            let at = if float {
+                self.fpr_of(v).map_or(NO_REG, |r| r.0)
+            } else if self.konst[v.index()].is_some() {
+                NO_REG
+            } else {
+                self.gpr_of(v).map_or(NO_REG, |r| r.0)
+            };
+            if at != dst {
+                buf[n] = (dst, float, v, at);
+                n += 1;
+            }
+        }
+        while n > 0 {
+            let moves = &buf[..n];
+            let ready = (0..n).find(|&i| {
+                let (d, f, ..) = moves[i];
+                !moves
+                    .iter()
+                    .enumerate()
+                    .any(|(j, m)| j != i && m.1 == f && m.3 == d)
+            });
+            match ready {
+                Some(i) => {
+                    let (d, f, v, at) = buf[i];
+                    n -= 1;
+                    buf[i] = buf[n];
+                    if f {
+                        if at == NO_REG {
+                            self.load_fpr_into(v, Fpr(d));
+                        } else {
+                            self.asm.fmov_reg(Fpr(d), Fpr(at));
+                        }
+                    } else if at == NO_REG {
+                        self.load_gpr_into(v, Gpr(d));
+                    } else {
+                        self.asm.mov_reg(true, Gpr(d), Gpr(at));
+                    }
+                }
+                None => {
+                    // Every destination is read by another move: a cycle.
+                    let (d, f, ..) = buf[0];
+                    let tmp = if f {
+                        self.asm.fmov_reg(FSCRATCH1, Fpr(d));
+                        FSCRATCH1.0
+                    } else {
+                        self.asm.mov_reg(true, SCRATCH1, Gpr(d));
+                        SCRATCH1.0
+                    };
+                    for m in buf[..n].iter_mut() {
+                        if m.1 == f && m.3 == d {
+                            m.3 = tmp;
+                        }
+                    }
+                }
             }
         }
     }

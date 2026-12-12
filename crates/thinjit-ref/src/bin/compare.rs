@@ -155,6 +155,15 @@ fn main() {
             })
             .collect();
         let insts: usize = funcs.iter().map(Function::num_insts).sum();
+        // COMPARE_ONLY=large: compile only that workload, with thinjit only,
+        // for profiling (under qemu with a trace, say).
+        if let Ok(only) = std::env::var("COMPARE_ONLY") {
+            if only == w.name {
+                let r = thinjit(&funcs, false);
+                println!("{} {:?}", w.name, r.time);
+            }
+            continue;
+        }
         let ours = thinjit(&funcs, false);
         let cl_none = cranelift(&funcs, "none", false);
         let cl_speed = cranelift(&funcs, "speed", false);
