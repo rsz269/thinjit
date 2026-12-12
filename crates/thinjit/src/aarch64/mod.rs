@@ -640,9 +640,12 @@ impl Codegen {
         // use costs more than a register in a loop.
         // Narrow constants are kept sign-extended from 32 bits: their upper
         // bits are unspecified. Arithmetic and compares of two constants that
-        // fit in 32 bits fold.
+        // fit in 32 bits fold. The same walk counts uses.
         for &b in func.layout() {
             for &inst in func.block_insts(b) {
+                for_each_operand(func, inst, |v| {
+                    self.uses[v.index()] += 1;
+                });
                 match *func.inst(inst) {
                     InstData::Iconst { ty, imm } => {
                         let c = stored_const(ty, imm);
@@ -684,14 +687,7 @@ impl Codegen {
             self.pinned = Some(v);
         }
 
-        // First pass: count uses and mark dead pure instructions.
-        for &b in func.layout() {
-            for &inst in func.block_insts(b) {
-                for_each_operand(func, inst, |v| {
-                    self.uses[v.index()] += 1;
-                });
-            }
-        }
+        // Mark dead pure instructions.
         for &b in func.layout().iter().rev() {
             for &inst in func.block_insts(b).iter().rev() {
                 let res = func.inst_results(inst);
