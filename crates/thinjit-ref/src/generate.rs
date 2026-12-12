@@ -119,6 +119,10 @@ pub fn generate(
         pool: Vec::new(),
     };
     let mut entry_values = Vec::new();
+    // Variables set at the end of a block and read in a later one, as front
+    // ends pass values between blocks: the variable and the index of the
+    // block that reads it.
+    let mut temps = Vec::new();
     for (i, &blk) in blocks.iter().enumerate() {
         // Sometimes a detour: a block only this one jumps to, which goes on
         // as this one would, laid out before it. It reads this block's values,
@@ -139,6 +143,24 @@ pub fn generate(
         g.pool.clear();
         g.pool.extend_from_slice(&entry_values);
         g.pool.extend_from_slice(b.block_params(blk));
+        // Read here; where another predecessor did not set it, it holds what
+        // it held before (0 at first). Sometimes read again in a later block.
+        let mut k = 0;
+        while k < temps.len() {
+            let (tv, at) = temps[k];
+            if at != i {
+                k += 1;
+                continue;
+            }
+            let r = b.use_var(tv);
+            g.push(r);
+            if i + 2 < n && g.rng.below(3) == 0 {
+                temps[k].1 = i + 1 + g.rng.below(n - i - 1);
+                k += 1;
+            } else {
+                temps.swap_remove(k);
+            }
+        }
         if i == 0 {
             // Zero the stack slot, so every load reads something defined.
             let base = b.ins().stack_addr(slot, 0);
@@ -196,6 +218,13 @@ pub fn generate(
                 for _ in 0..1 + g.rng.below(4) {
                     g.inst(&mut b);
                 }
+            }
+            if g.rng.below(3) == 0 {
+                let t = g.rng.pick(&VAR_TYPES);
+                let tv = b.declare_var(t);
+                let v = g.value(&mut b, t);
+                b.def_var(tv, v);
+                temps.push((tv, i + 1));
             }
             let next = blocks[i + 1];
             let other = blocks[i + 1 + g.rng.below(n - i - 1)];

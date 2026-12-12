@@ -256,8 +256,10 @@ pub(crate) struct Codegen {
     is_bool: Vec<bool>,
     /// Per stack slot: addressed, or used other than whole.
     slot_bad: Vec<bool>,
-    /// Per stack slot: its loads (with code), and those forwarded.
+    /// Per stack slot: its loads and stores (with code), and the loads
+    /// forwarded.
     slot_nloads: Vec<u32>,
+    slot_nstores: Vec<u32>,
     slot_fwd: Vec<u32>,
     /// In `fold_insts`: the last store to each slot that reaches the
     /// instruction (slot, value), at most 8.
@@ -947,6 +949,8 @@ impl Codegen {
         self.slot_bad.resize(ns, false);
         self.slot_nloads.clear();
         self.slot_nloads.resize(ns, 0);
+        self.slot_nstores.clear();
+        self.slot_nstores.resize(ns, 0);
         self.fwd_cands.clear();
         self.fwd_stores.clear();
         self.fwd_end.clear();
@@ -995,6 +999,7 @@ impl Codegen {
                             self.slot_bad[slot.index()] = true;
                         }
                         self.fwd_stores.push(inst);
+                        self.slot_nstores[slot.index()] += 1;
                         if let Some(e) = self.fwd_live.iter_mut().find(|e| e.0 == slot) {
                             e.1 = value;
                         } else if self.fwd_live.len() < 8 {
@@ -1111,10 +1116,13 @@ impl Codegen {
     /// A load of a slot takes the value stored there last instead, when the
     /// store is in its block or in one before it from which alone the
     /// blocks in between are reached (`fold_insts` found these), and the
-    /// slot is never addressed or used other than whole. The load becomes a copy,
-    /// which usually takes the value's register, and the stores to a slot
-    /// all of whose loads are forwarded are left out. The host passes
-    /// values between blocks through such slots.
+    /// slot is never addressed or used other than whole. The load becomes a
+    /// copy, which usually takes the value's register, and the stores to a
+    /// slot all of whose loads are forwarded are left out. The host passes
+    /// values between blocks through such slots. Not for a slot used 4
+    /// times or more, which may be a variable in a register (`choose_vars`):
+    /// a load of that is usually no code, and a value stored is computed in
+    /// its register.
     fn forward_loads(&mut self, func: &Function) {
         let mut forwarded = std::mem::take(&mut self.slot_fwd);
         forwarded.clear();
@@ -1123,7 +1131,8 @@ impl Codegen {
             let InstData::StackLoad { slot, .. } = *func.inst(load) else {
                 continue;
             };
-            if self.slot_bad[slot.index()] {
+            let k = slot.index();
+            if self.slot_bad[k] || self.slot_nloads[k] + self.slot_nstores[k] >= 4 {
                 continue;
             }
             self.fold[load.index()] = Fold::Fwd(v);
