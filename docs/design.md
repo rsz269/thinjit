@@ -269,6 +269,32 @@ Cranelift's code takes 1.10–1.12 times as long as thinjit's on the host's benc
 
 Compile time paid for it: 220 / 201 / 215 ns per instruction before (small / medium / large random functions, same functions), 238 / 255 / 322 after. The analyses per loop (variables' liveness at block boundaries, forwarding, the widening of intervals) cost most on large functions. A difference of 1–2% between two builds of `compare` can come from where the compiler's own code lands; building both with `RUSTFLAGS="-C llvm-args=-align-all-functions=6 -C llvm-args=-align-all-nofallthru-blocks=6"` removes most of that.
 
+**Compile time, afterwards (2026-12-12).** Work aimed at compile time alone, measured on aligned builds (ns per instruction for small / medium / large functions, then the compiler's own instructions per IR instruction from the PMU, which do not move with placement):
+
+| Change | ns/inst | instructions/IR inst |
+|---|---|---|
+| after the run-time work (070bfbd) | 239 / 252 / 307 | 849 / 763 / 660 |
+| linear scan with forward cursors instead of a binary search per value | 241 / 244 / 297 | 834 / 716 / 605 |
+| calls' signatures checked in the numbering pass; cursors in `alias_vars` | 236 / 239 / 291 | 815 / 698 / 587 |
+| variables' liveness from the recorded loads, stores and calls, not a walk over every instruction | 240 / 239 / 283 | 818 / 683 / 567 |
+| use counts in the walk that defers constants | 247 / 237 / 275 | 812 / 677 / 563 |
+
+Small functions do not get faster in time with fewer instructions: their cost is mostly per function (clearing and sizing buffers), and the last row's small figure moves by 2% between builds of the same code.
+
+### x86-64: the AArch64 techniques (2026-12-12)
+
+Before this, the host's benchmarks already ran 1.12 times as fast with thinjit's x86-64 code as with Cranelift's (geomean of cycles, an i7-13620H, one P-core). The losers were ackermann and fib (0.90), the call-heavy ones. Of the AArch64 list, the x86-64 backend already had variables in registers, address folds and argument hints. Ported:
+
+- Variables' liveness: around a call that clobbers their registers, only variables live after it are stored and loaded (internal calls for `r13`–`r15`, every call for `xmm13`–`xmm15`; before a `try_call`, those live into its pad). In fib, a store and a reload of `r15` per recursive call go: 2% fewer instructions on fib, ackermann and tak.
+- A value stored to a variable is computed in its register: up to 1.6% fewer instructions on float benchmarks.
+- New on x86-64: `base + constant` folded into every load and store that uses it, not only when it has one use. The host's call sequence addresses a frame as `p - 40` twice. 1% fewer instructions on fib, ackermann, tak.
+
+After them: Cranelift's code takes 1.130 times as long as thinjit's (geomean of cycles), 1.070 times as many instructions. Cycles barely moved with the instruction counts: fib ran 10% slower with 2% fewer instructions after the first change, its time going into the front end (delivery from the decoded-instruction cache). Padding the removed instructions with NOPs of the same size brought the time back. So where the hot code falls in 32- and 64-byte windows decides more than these instructions do. Compile time stayed within 1–2% (instructions per IR instruction 700 / 629 / 566 before the address fold, 700 / 626 / 572 after).
+
+Not done, and open: doubles live across a call get no register on x86-64 (System V keeps no `xmm` register), even when the call is on a cold path inside a loop. In newton_sqrt, the loop's doubles go through stack slots and `rax`. Saving them around the call instead would need a slot for each and liveness at each call. Not ported yet: forwarding stores to loads, jump threading with blocks left out of the layout, a `brif` straight to a block whose edge needs no moves, edge moves in order, `use_hi`, and values ending at a call kept in argument registers.
+
+The differential test did not reach several of these before: its only callee, a Rust function, preserved more registers than the conventions require, and no generated load or store had a computed address. The helper is now reached through an assembly stub that overwrites every register a callee may (and, for an internal-convention extern, the callee-saved ones too), and loads and stores go through `slot + constant` and `slot + index * 8` addresses. Planted bugs in variables' liveness and in the address folds now fail it, on both platforms.
+
 ### Compiling apart from installing (2026-12-08)
 
 `Compiler::compile(&Function) -> CompiledFunction` needs no module. The result holds no addresses: each call of a module function is `movabs rax, 0; call [rax]`, with a relocation (`Reloc { offset, func }`) at the immediate. `Module::install(id, &compiled)` checks the declaration, the signature and that every callee is declared, copies the code into the pending batch, and patches each call: for a function of the module, the address of its cell, called through (`call [rax]`, `FF 10`); for an external function, its address, called directly (`call rax`, `FF D0`, by changing the ModRM byte). `define_function` is `compile` and `install` in one, reusing the module's buffers, and returns the `CompiledFunction` it made. `Module::relocated(&compiled)` gives the code with the calls patched as `install` writes them, without reading executable memory; the host's listings use it.
