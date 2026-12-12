@@ -1798,7 +1798,8 @@ mod listing {
         let local = m.declare_function("local", sig.clone());
         let id = m.declare_function("f", sig.clone());
         // f(x): loc 1: y = helper(x); loc 2: z = local(y); loc 3: br_table on
-        // x over two blocks, each loc 4 and 5, returning z + 10 or z + 20.
+        // x over two blocks, each loc 4 and 5, returning z + 10 or z + 20. Six
+        // entries, as AArch64 compares and branches for up to four.
         let mut func = Function::new("f", sig.clone());
         let mut b = FunctionBuilder::new(&mut func);
         let hr = b.import_function(h, sig.clone());
@@ -1815,7 +1816,8 @@ mod listing {
         let z = b.inst_results(c)[0];
         b.set_srcloc(SourceLoc::new(3));
         let (one, two) = (b.create_block(), b.create_block());
-        let jt = b.create_jump_table((two, &[]), &[(one, &[]), (two, &[])]);
+        let entries = [(one, &[][..]), (two, &[][..])].repeat(3);
+        let jt = b.create_jump_table((two, &[]), &entries);
         b.ins().br_table(x, jt);
         for (n, blk) in [(4, one), (5, two)] {
             b.switch_to_block(blk);
@@ -1870,13 +1872,13 @@ mod listing {
             assert_eq!(span.loc.bits(), loc);
         }
 
-        // The jump table: two 4-byte entries, in loc 3's span.
+        // The jump table: six 4-byte entries, in loc 3's span.
         assert_eq!(
             code.data_ranges().len(),
             if cfg!(target_arch = "aarch64") { 2 } else { 1 }
         );
         let (start, end) = code.data_ranges()[0];
-        assert_eq!(end - start, 8);
+        assert_eq!(end - start, 24);
         let span = spans
             .iter()
             .find(|s| s.start <= start && end <= s.end)

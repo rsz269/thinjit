@@ -84,6 +84,11 @@ const FLT_REGS: [Fpr; 30] = [
 const NUM_CALLER_FPR: usize = 14;
 const NUM_FPR_BEFORE_SAVED: usize = NUM_CALLER_FPR + FLOAT_ARGS.len();
 
+/// Registers for variables (`choose_vars`), most used first, as indices into
+/// `INT_REGS` and `FLT_REGS`: `x28`..`x25` and `d15`..`d13`.
+const VAR_GPRS: [usize; 4] = [24, 23, 22, 21];
+const VAR_FPRS: [usize; 3] = [29, 28, 27];
+
 #[derive(Clone, Copy)]
 struct Span {
     first: u32,
@@ -160,6 +165,25 @@ pub(crate) struct Codegen {
     clobbers: Vec<u32>,
     /// The results of calls.
     call_result: Vec<bool>,
+    /// Per stack slot: its loads and stores, `u32::MAX` if it is used other
+    /// than whole at one 8-byte type (or addressed).
+    slot_uses: Vec<u32>,
+    /// Per stack slot: its loads.
+    slot_reads: Vec<u32>,
+    /// Per stack slot: the type it is used at.
+    slot_ty: Vec<Option<Type>>,
+    /// Per stack slot: the register of the variable it holds (`choose_vars`),
+    /// or `NO_REG`.
+    var_reg: Vec<u8>,
+    /// The slots of variables in registers.
+    var_slots: Vec<StackSlot>,
+    /// The pool registers variables have (`INT_REGS`, `FLT_REGS` indices).
+    var_gpr_mask: u64,
+    var_fpr_mask: u64,
+    /// Loads of slots: the load, its result, the slot, its position.
+    slot_loads: Vec<(Inst, Value, StackSlot, u32)>,
+    /// Stores to slots: position and slot.
+    slot_stores: Vec<(u32, StackSlot)>,
     /// For each entry-block parameter, the pool index of its argument
     /// register.
     param_reg: Vec<u8>,
@@ -300,7 +324,9 @@ impl Codegen {
         }
 
         self.analyze(func);
+        self.choose_vars(func);
         self.place_values(func);
+        self.alias_vars(func);
         self.layout_frame(func)?;
 
         // ---- Prologue ----
@@ -334,6 +360,15 @@ impl Codegen {
 
         // Zero stack slots that need zeroing.
         for &ss in func.zeroed_stack_slots() {
+            let r = self.var_reg[ss.index()];
+            if r != NO_REG {
+                if self.slot_ty[ss.index()] == Some(Type::F64) {
+                    self.asm.fmov_from_gpr(Fpr(r), XZR);
+                } else {
+                    self.asm.mov_reg(true, Gpr(r), XZR);
+                }
+                continue;
+            }
             let base = self.slot_disp[ss.index()];
             let size = func.stack_slot_size(ss) as i32;
             let mut off = 0;
@@ -453,6 +488,15 @@ impl Codegen {
         self.clobbers.clear();
         self.call_result.clear();
         self.call_result.resize(nv, false);
+        let ns = func.num_stack_slots();
+        self.slot_uses.clear();
+        self.slot_uses.resize(ns, 0);
+        self.slot_reads.clear();
+        self.slot_reads.resize(ns, 0);
+        self.slot_ty.clear();
+        self.slot_ty.resize(ns, None);
+        self.slot_loads.clear();
+        self.slot_stores.clear();
         self.fused.clear();
         self.fused.resize(ni, false);
         self.adjacent.clear();
@@ -464,9 +508,10 @@ impl Codegen {
         self.fold.clear();
         self.fold.resize(ni, Fold::None);
 
-        // Defer integer constants that fit in 32 bits or take at most two
-        // instructions to build, so they emit no code at definition and fold
-        // as immediates at uses (or are built into scratch when needed).
+        // Defer integer constants that fit in 32 bits or take one instruction
+        // to build, so they emit no code at definition and fold as immediates
+        // at uses (or are built into scratch when needed). One built at every
+        // use costs more than a register in a loop.
         // Narrow constants are kept sign-extended from 32 bits: their upper
         // bits are unspecified. Arithmetic and compares of two constants that
         // fit in 32 bits fold.
@@ -475,7 +520,7 @@ impl Codegen {
                 match *func.inst(inst) {
                     InstData::Iconst { ty, imm } => {
                         let c = stored_const(ty, imm);
-                        if i32::try_from(c).is_ok() || imm64_insts(c as u64) <= 2 {
+                        if i32::try_from(c).is_ok() || imm64_insts(c as u64) == 1 {
                             self.konst[func.inst_results(inst)[0].index()] = Some(c);
                             self.no_code[inst.index()] = true;
                         }
@@ -594,6 +639,27 @@ impl Codegen {
                 }
                 for &r in func.inst_results(inst) {
                     self.touch(r, ord, b.index() as u32);
+                }
+                match *func.inst(inst) {
+                    InstData::StackLoad { ty, slot, offset } => {
+                        self.slot_use(func, slot, Some(ty), offset);
+                        self.slot_reads[slot.index()] += 1;
+                        let r = func.inst_results(inst)[0];
+                        self.slot_loads.push((inst, r, slot, ord));
+                    }
+                    InstData::StackStore {
+                        value,
+                        slot,
+                        offset,
+                    } => {
+                        self.slot_use(func, slot, Some(func.value_type(value)), offset);
+                        self.slot_stores.push((ord, slot));
+                    }
+                    InstData::StackAddr { slot, .. } => self.slot_use(func, slot, None, 0),
+                    _ => {}
+                }
+                if let Fold::Slot(slot, _) = self.fold[inst.index()] {
+                    self.slot_use(func, slot, None, 0);
                 }
                 if matches!(
                     func.inst(inst),
@@ -920,6 +986,112 @@ impl Codegen {
         self.fold[inst.index()] = fold;
     }
 
+    /// Counts a use of `slot` at type `ty` (`None`: by address) and
+    /// `offset`: a variable is used only whole, at one 8-byte type.
+    fn slot_use(&mut self, func: &Function, slot: StackSlot, ty: Option<Type>, offset: i32) {
+        let k = slot.index();
+        let whole = offset == 0
+            && func.stack_slot_size(slot) == 8
+            && ty.is_some_and(|t| t.bytes() == 8)
+            && self.slot_ty[k].is_none_or(|t| Some(t) == ty);
+        if whole && self.slot_uses[k] != u32::MAX {
+            self.slot_uses[k] += 1;
+            self.slot_ty[k] = ty;
+        } else {
+            self.slot_uses[k] = u32::MAX;
+        }
+    }
+
+    /// Gives the most used variables registers for the whole function, kept
+    /// from values: slots read and written only whole at one type, used at
+    /// least four times.
+    fn choose_vars(&mut self, func: &Function) {
+        self.var_reg.clear();
+        self.var_reg.resize(func.num_stack_slots(), NO_REG);
+        self.var_slots.clear();
+        self.var_gpr_mask = 0;
+        self.var_fpr_mask = 0;
+        let mut best = [(0u32, 0usize); VAR_GPRS.len()];
+        let mut best_f = [(0u32, 0usize); VAR_FPRS.len()];
+        for k in 0..func.num_stack_slots() {
+            let u = self.slot_uses[k];
+            if u == u32::MAX || u < 4 || self.slot_reads[k] == 0 {
+                continue;
+            }
+            let b: &mut [(u32, usize)] = if self.slot_ty[k] == Some(Type::F64) {
+                &mut best_f
+            } else {
+                &mut best
+            };
+            let n = b.len();
+            if u > b[n - 1].0 {
+                b[n - 1] = (u, k);
+                b.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            }
+        }
+        for (&(u, k), &idx) in best.iter().zip(&VAR_GPRS) {
+            if u > 0 {
+                self.var_reg[k] = INT_REGS[idx].0;
+                self.var_gpr_mask |= 1 << idx;
+                self.var_slots.push(StackSlot::from_index(k));
+            }
+        }
+        for (&(u, k), &idx) in best_f.iter().zip(&VAR_FPRS) {
+            if u > 0 {
+                self.var_reg[k] = FLT_REGS[idx].0;
+                self.var_fpr_mask |= 1 << idx;
+                self.var_slots.push(StackSlot::from_index(k));
+            }
+        }
+    }
+
+    /// Puts the result of a load of a variable that lives in a register in
+    /// that same register, with no code, if it is used only in its block and
+    /// nothing writes the variable before its last use.
+    fn alias_vars(&mut self, func: &Function) {
+        if self.var_slots.is_empty() {
+            return;
+        }
+        for &(inst, v, slot, ord) in &self.slot_loads {
+            let r = self.var_reg[slot.index()];
+            let Span { last, home, .. } = self.spans[v.index()];
+            if r == NO_REG || home == SHARED {
+                continue;
+            }
+            let after = self.slot_stores.partition_point(|&(at, _)| at <= ord);
+            let written = self.slot_stores[after..]
+                .iter()
+                .take_while(|&&(at, _)| at < last)
+                .any(|&(_, s)| s == slot);
+            if !written {
+                if func.value_type(v).is_int() {
+                    self.reg[v.index()] = r;
+                } else {
+                    self.freg[v.index()] = r;
+                }
+                self.no_code[inst.index()] = true;
+            }
+        }
+    }
+
+    /// Variables in registers to their slots (`store`), before a call that
+    /// clobbers the registers, or back, after it.
+    fn sync_vars(&mut self, store: bool) {
+        for k in 0..self.var_slots.len() {
+            let ss = self.var_slots[k];
+            let r = self.var_reg[ss.index()];
+            let off = self.slot_disp[ss.index()];
+            match (self.slot_ty[ss.index()] == Some(Type::F64), store) {
+                (false, true) => self.asm.str_off(Size::S64, Gpr(r), FP, off, SCRATCH0),
+                (false, false) => self
+                    .asm
+                    .ldr_off(Size::S64, false, Gpr(r), FP, off, SCRATCH0),
+                (true, true) => self.asm.fstr_off(Fpr(r), FP, off, SCRATCH0),
+                (true, false) => self.asm.fldr_off(Fpr(r), FP, off, SCRATCH0),
+            }
+        }
+    }
+
     fn touch(&mut self, v: Value, ord: u32, block_idx: u32) {
         if self.skip[v.index()] {
             return;
@@ -1038,13 +1210,15 @@ impl Codegen {
         // The argument registers, as masks over the pools.
         let gpr_args = ((1u64 << NUM_GPR_BEFORE_SAVED) - 1) & !((1u64 << NUM_CALLER_GPR) - 1);
         let fpr_args = ((1u64 << NUM_FPR_BEFORE_SAVED) - 1) & !((1u64 << NUM_CALLER_FPR) - 1);
-        let gpr_all = ((1u64 << INT_REGS.len()) - 1)
-            & !if pinned_active {
-                1 << PINNED_POOL_IDX
-            } else {
-                0
-            };
-        let fpr_all = (1u64 << FLT_REGS.len()) - 1;
+        let pinned_mask = if pinned_active {
+            1 << PINNED_POOL_IDX
+        } else {
+            0
+        };
+        let gpr_all = ((1u64 << INT_REGS.len()) - 1) & !pinned_mask & !self.var_gpr_mask;
+        let fpr_all = ((1u64 << FLT_REGS.len()) - 1) & !self.var_fpr_mask;
+        gpr_used_mask |= self.var_gpr_mask;
+        fpr_used_mask |= self.var_fpr_mask;
 
         for i in 0..self.early.len() {
             let v = self.early[i];
@@ -1796,7 +1970,16 @@ impl Codegen {
                 let v = res[0];
                 let ty = func.value_type(v);
                 let off = self.slot_disp[slot.index()] + offset;
-                if ty.is_int() {
+                let r = self.var_reg[slot.index()];
+                if r != NO_REG && ty.is_int() {
+                    let d = self.dst_gpr(v);
+                    self.asm.mov_reg(true, d, Gpr(r));
+                    self.finish_gpr(v, d);
+                } else if r != NO_REG {
+                    let d = self.dst_fpr(v);
+                    self.asm.fmov_reg(d, Fpr(r));
+                    self.finish_fpr(v, d);
+                } else if ty.is_int() {
                     let d = self.dst_gpr(v);
                     self.asm.ldr_off(type_size(ty), false, d, FP, off, SCRATCH1);
                     self.finish_gpr(v, d);
@@ -1813,7 +1996,12 @@ impl Codegen {
             } => {
                 let ty = func.value_type(value);
                 let off = self.slot_disp[slot.index()] + offset;
-                if ty.is_int() {
+                let r = self.var_reg[slot.index()];
+                if r != NO_REG && ty.is_int() {
+                    self.load_gpr_into(value, Gpr(r));
+                } else if r != NO_REG {
+                    self.load_fpr_into(value, Fpr(r));
+                } else if ty.is_int() {
                     let rv = self.src_gpr(value, SCRATCH0);
                     self.asm.str_off(type_size(ty), rv, FP, off, SCRATCH1);
                 } else {
@@ -1877,23 +2065,27 @@ impl Codegen {
             InstData::Call { func: fref, args } => {
                 let f = func.func_ref(fref);
                 let is_internal = f.sig.call_conv == CallConv::Internal;
+                if is_internal {
+                    self.sync_vars(true);
+                }
                 self.emit_call_args(func.list(args), &f.sig);
                 self.emit_call_direct(f.id);
-                if is_internal && self.pinned_saved {
-                    self.asm
-                        .ldr_off(Size::S64, false, PINNED_GPR, FP, self.pinned_disp, SCRATCH0);
+                if is_internal {
+                    self.after_internal_call();
                 }
                 self.store_call_result(func, res);
             }
             InstData::CallIndirect { sig, callee, args } => {
                 let s = func.sig_ref(sig);
                 let is_internal = s.call_conv == CallConv::Internal;
+                if is_internal {
+                    self.sync_vars(true);
+                }
                 self.load_gpr_into(callee, SCRATCH2);
                 self.emit_call_args(func.list(args), s);
                 self.asm.blr(SCRATCH2);
-                if is_internal && self.pinned_saved {
-                    self.asm
-                        .ldr_off(Size::S64, false, PINNED_GPR, FP, self.pinned_disp, SCRATCH0);
+                if is_internal {
+                    self.after_internal_call();
                 }
                 self.store_call_result(func, res);
             }
@@ -1906,6 +2098,7 @@ impl Codegen {
                 let is_internal = f.sig.call_conv == CallConv::Internal;
                 let has_ret = !f.sig.returns.is_empty();
                 let ret_ty = f.sig.returns.first().copied();
+                self.sync_vars(true);
                 self.emit_call_args(func.list(args), &f.sig);
                 self.emit_call_direct(f.id);
                 let ret_addr = self.asm.pos();
@@ -1929,6 +2122,7 @@ impl Codegen {
                 let is_internal = s.call_conv == CallConv::Internal;
                 let has_ret = !s.returns.is_empty();
                 let ret_ty = s.returns.first().copied();
+                self.sync_vars(true);
                 self.load_gpr_into(callee, SCRATCH2);
                 self.emit_call_args(func.list(args), s);
                 self.asm.blr(SCRATCH2);
@@ -1995,6 +2189,37 @@ impl Codegen {
                 let len = jt.targets.len() as u64;
                 let def_stub = self.asm.new_label();
                 if len == 0 {
+                    self.emit_edge(func, jt.default.block, jt.default.args, next_block);
+                } else if len <= 4 {
+                    // A few targets: compare and branch, as a jump table's
+                    // indirect branch is the harder one to predict. Targets
+                    // with arguments go through stubs after the chain.
+                    let mut stubs = [None; 4];
+                    for (k, t) in jt.targets.iter().enumerate() {
+                        let l = if func.list(t.args).is_empty() {
+                            self.labels[t.block.index()]
+                        } else {
+                            let l = self.asm.new_label();
+                            stubs[k] = Some(l);
+                            l
+                        };
+                        if k == 0 {
+                            self.asm.cbz(true, ri, l);
+                        } else {
+                            self.asm.cmp_imm(true, ri, k as u32);
+                            self.asm.b_cond(Cond::EQ, l);
+                        }
+                    }
+                    if stubs.iter().any(Option::is_some) {
+                        self.asm.b(def_stub);
+                        for (k, t) in jt.targets.iter().enumerate() {
+                            if let Some(l) = stubs[k] {
+                                self.asm.bind(l);
+                                self.emit_edge(func, t.block, t.args, None);
+                            }
+                        }
+                        self.asm.bind(def_stub);
+                    }
                     self.emit_edge(func, jt.default.block, jt.default.args, next_block);
                 } else {
                     if len < 4096 {
@@ -2781,6 +3006,16 @@ impl Codegen {
         self.asm.blr(X16);
     }
 
+    /// After a call that clobbers the callee-saved registers: the pinned
+    /// parameter and the variables in registers come back.
+    fn after_internal_call(&mut self) {
+        if self.pinned_saved {
+            self.asm
+                .ldr_off(Size::S64, false, PINNED_GPR, FP, self.pinned_disp, SCRATCH0);
+        }
+        self.sync_vars(false);
+    }
+
     fn store_call_result(&mut self, func: &Function, res: &[Value]) {
         if let Some(&v) = res.first() {
             if func.value_type(v).is_int() {
@@ -2809,9 +3044,8 @@ impl Codegen {
         let pad_args = d.pad.args;
 
         // Normal return path.
-        if is_internal && self.pinned_saved {
-            self.asm
-                .ldr_off(Size::S64, false, PINNED_GPR, FP, self.pinned_disp, SCRATCH0);
+        if is_internal {
+            self.after_internal_call();
         }
         let normal_params = func.block_params(normal_block);
         let extra = func.list(normal_args);
@@ -2860,6 +3094,7 @@ impl Codegen {
             self.asm
                 .ldr_off(Size::S64, false, PINNED_GPR, FP, self.pinned_disp, SCRATCH0);
         }
+        self.sync_vars(false);
         let pad_params = func.block_params(pad_block);
         let pargs = func.list(pad_args);
         if !pargs.is_empty() {
