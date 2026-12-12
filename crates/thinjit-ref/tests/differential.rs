@@ -3,7 +3,9 @@
 
 use thinjit::{Function, Module};
 use thinjit_ref::Reference;
-use thinjit_ref::generate::{Rng, Shape, generate, helper, helper_signature, signature};
+use thinjit_ref::generate::{
+    Rng, Shape, declare_helpers, declare_reference_helpers, generate, reference_externs, signature,
+};
 
 type F = extern "C" fn(i64, i64) -> i64;
 
@@ -14,9 +16,9 @@ fn same_results_as_cranelift() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(400);
     let mut ours = Module::new();
-    let mut theirs = Reference::new("speed", &[("helper", helper as *const u8)]);
-    let h = ours.declare_extern("helper", helper_signature(), helper as *const u8);
-    theirs.declare_extern("helper", &helper_signature());
+    let mut theirs = Reference::new("speed", &reference_externs());
+    let h = declare_helpers(&mut ours);
+    declare_reference_helpers(&mut theirs);
     let mut funcs = Vec::new();
     let mut rng = Rng::new(1);
     for seed in 0..cases {

@@ -186,6 +186,8 @@ pub(crate) struct Codegen {
     block_start: Vec<u32>,
     loops: Vec<(u32, u32)>,
     calls: Vec<u32>,
+    /// The instruction of each of `calls`.
+    call_insts: Vec<Inst>,
     /// A call with more arguments or results than are supported (`analyze`).
     bad_call: bool,
     /// The ords of `call` and `call_indirect`, whose operands may end in
@@ -581,6 +583,7 @@ impl Codegen {
         self.block_start.resize(nb, UNSEEN);
         self.loops.clear();
         self.calls.clear();
+        self.call_insts.clear();
         self.bad_call = false;
         self.plain_calls.clear();
         self.try_calls.clear();
@@ -859,6 +862,7 @@ impl Codegen {
                 match *func.inst(inst) {
                     InstData::Call { func: f, .. } => {
                         self.calls.push(ord);
+                        self.call_insts.push(inst);
                         self.bad_call |= unsupported_call(&func.func_ref(f).sig);
                         if func.func_ref(f).sig.call_conv == CallConv::Internal {
                             self.has_internal_calls = true;
@@ -867,6 +871,7 @@ impl Codegen {
                     }
                     InstData::CallIndirect { sig, .. } => {
                         self.calls.push(ord);
+                        self.call_insts.push(inst);
                         self.bad_call |= unsupported_call(func.sig_ref(sig));
                         if func.sig_ref(sig).call_conv == CallConv::Internal {
                             self.has_internal_calls = true;
@@ -875,6 +880,7 @@ impl Codegen {
                     }
                     InstData::TryCall { func: f, dests, .. } => {
                         self.calls.push(ord);
+                        self.call_insts.push(inst);
                         self.try_calls.push(ord);
                         self.bad_call |= unsupported_call(&func.func_ref(f).sig);
                         if func.func_ref(f).sig.call_conv == CallConv::Internal {
@@ -886,6 +892,7 @@ impl Codegen {
                     }
                     InstData::TryCallIndirect { sig, dests, .. } => {
                         self.calls.push(ord);
+                        self.call_insts.push(inst);
                         self.try_calls.push(ord);
                         self.bad_call |= unsupported_call(func.sig_ref(sig));
                         if func.sig_ref(sig).call_conv == CallConv::Internal {
@@ -1646,38 +1653,50 @@ impl Codegen {
         self.var_live_in.resize(func.num_blocks(), 0);
         self.live_after.clear();
         self.live_after.resize(func.num_insts(), 0);
-        // Each block once: a load reads its variable, a store kills it. (A
-        // dead load still counts as a read.) Walked backward, the block
-        // takes `live` to `gen | (live & !kill)`.
+        // From the loads and stores of slots with code (`slot_loads`,
+        // `slot_stores`) and the calls, all in order of position: each
+        // block's events are those from its start to the next block's. A
+        // load reads its variable, a store kills it: the block takes `live`
+        // to `gen | (live & !kill)`.
         self.var_block.clear();
         self.var_block.resize(func.num_blocks(), (0, 0, false));
-        for &b in func.layout() {
-            let (mut gen_, mut kill, mut call) = (0u16, 0u16, false);
-            for &inst in func.block_insts(b).iter().rev() {
-                match *func.inst(inst) {
-                    InstData::StackStore { slot, .. } => {
-                        let k = self.var_index[slot.index()];
-                        if k != u8::MAX {
-                            gen_ &= !(1 << k);
-                            kill |= 1 << k;
-                        }
+        let layout = func.layout();
+        let (mut li, mut si, mut ci) = (0, 0, 0);
+        for (n, &b) in layout.iter().enumerate() {
+            let end = layout
+                .get(n + 1)
+                .map_or(u32::MAX, |&nb| self.block_start[nb.index()]);
+            let (mut gen_, mut kill) = (0u16, 0u16);
+            loop {
+                let lo = self.slot_loads.get(li).map_or(u32::MAX, |l| l.3);
+                let so = self.slot_stores.get(si).map_or(u32::MAX, |s| s.0);
+                if lo.min(so) >= end {
+                    break;
+                }
+                if lo < so {
+                    let k = self.var_index[self.slot_loads[li].2.index()];
+                    if k != u8::MAX && kill & (1 << k) == 0 {
+                        gen_ |= 1 << k;
                     }
-                    InstData::StackLoad { slot, .. } => {
-                        let k = self.var_index[slot.index()];
-                        if k != u8::MAX {
-                            gen_ |= 1 << k;
-                        }
+                    li += 1;
+                } else {
+                    let k = self.var_index[self.slot_stores[si].1.index()];
+                    if k != u8::MAX {
+                        kill |= 1 << k;
                     }
-                    InstData::Call { .. } | InstData::CallIndirect { .. } => call = true,
-                    _ => {}
+                    si += 1;
                 }
             }
-            self.var_block[b.index()] = (gen_, kill, call);
+            let c0 = ci;
+            while self.calls.get(ci).is_some_and(|&c| c < end) {
+                ci += 1;
+            }
+            self.var_block[b.index()] = (gen_, kill, ci > c0);
         }
         // Over the blocks, until nothing changes.
         loop {
             let mut changed = false;
-            for &b in func.layout().iter().rev() {
+            for &b in layout.iter().rev() {
                 let mut live = 0u16;
                 if let Some(&last) = func.block_insts(b).last() {
                     for_each_target_block(func, last, |t| live |= self.var_live_in[t.index()]);
@@ -1693,34 +1712,50 @@ impl Codegen {
                 break;
             }
         }
-        // What is live after each call.
-        for &b in func.layout() {
-            if !self.var_block[b.index()].2 {
+        // What is live after each call: the blocks with calls, backward
+        // over their events.
+        let (mut li, mut si, mut ci) = (0, 0, 0);
+        for (n, &b) in layout.iter().enumerate() {
+            let end = layout
+                .get(n + 1)
+                .map_or(u32::MAX, |&nb| self.block_start[nb.index()]);
+            let (l0, s0, c0) = (li, si, ci);
+            while self.slot_loads.get(li).is_some_and(|l| l.3 < end) {
+                li += 1;
+            }
+            while self.slot_stores.get(si).is_some_and(|s| s.0 < end) {
+                si += 1;
+            }
+            while self.calls.get(ci).is_some_and(|&c| c < end) {
+                ci += 1;
+            }
+            if ci == c0 {
                 continue;
             }
-            let insts = func.block_insts(b);
             let mut live = 0u16;
-            if let Some(&last) = insts.last() {
+            if let Some(&last) = func.block_insts(b).last() {
                 for_each_target_block(func, last, |t| live |= self.var_live_in[t.index()]);
             }
-            for &inst in insts.iter().rev() {
-                match *func.inst(inst) {
-                    InstData::StackStore { slot, .. } => {
-                        let k = self.var_index[slot.index()];
-                        if k != u8::MAX {
-                            live &= !(1 << k);
-                        }
+            let (mut l, mut s, mut c) = (li, si, ci);
+            while c > c0 {
+                let lo = if l > l0 { self.slot_loads[l - 1].3 } else { 0 };
+                let so = if s > s0 { self.slot_stores[s - 1].0 } else { 0 };
+                let co = self.calls[c - 1];
+                if co > lo && co > so {
+                    self.live_after[self.call_insts[c - 1].index()] = live;
+                    c -= 1;
+                } else if lo > so {
+                    let k = self.var_index[self.slot_loads[l - 1].2.index()];
+                    if k != u8::MAX {
+                        live |= 1 << k;
                     }
-                    InstData::StackLoad { slot, .. } => {
-                        let k = self.var_index[slot.index()];
-                        if k != u8::MAX {
-                            live |= 1 << k;
-                        }
+                    l -= 1;
+                } else {
+                    let k = self.var_index[self.slot_stores[s - 1].1.index()];
+                    if k != u8::MAX {
+                        live &= !(1 << k);
                     }
-                    InstData::Call { .. } | InstData::CallIndirect { .. } => {
-                        self.live_after[inst.index()] = live;
-                    }
-                    _ => {}
+                    s -= 1;
                 }
             }
         }

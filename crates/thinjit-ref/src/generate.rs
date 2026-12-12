@@ -15,8 +15,11 @@
 
 use thinjit::ir::BinaryOp;
 use thinjit::{
-    FloatCC, FuncId, Function, FunctionBuilder, IntCC, Signature, StackSlot, Type, Value, Variable,
+    CallConv, FloatCC, FuncId, Function, FunctionBuilder, IntCC, Module, Signature, StackSlot,
+    Type, Value, Variable,
 };
+
+use crate::Reference;
 
 /// A small, fast, deterministic random number generator (xorshift64*).
 pub struct Rng(u64);
@@ -82,11 +85,100 @@ pub extern "C" fn helper(a: i64, b: i64) -> i64 {
     a.wrapping_mul(31) ^ b.rotate_left(7)
 }
 
+/// The helper with the internal convention, which keeps no register.
+pub fn helper_internal_signature() -> Signature {
+    let mut sig = helper_signature();
+    sig.call_conv = CallConv::Internal;
+    sig
+}
+
+// `clobbering_helper`: calls `helper`, then overwrites every register the
+// platform's convention keeps, as a callee with the internal convention may.
+// thinjit calls it for `helper_internal`; Cranelift, which knows no such
+// convention, calls `helper` itself.
+#[cfg(target_arch = "aarch64")]
+std::arch::global_asm!(
+    ".globl thinjit_ref_clobbering_helper",
+    "thinjit_ref_clobbering_helper:",
+    "stp x29, x30, [sp, #-16]!",
+    "mov x29, sp",
+    "bl {h}",
+    "mov x19, #0x1919",
+    "mov x20, #0x2020",
+    "mov x21, #0x2121",
+    "mov x22, #0x2222",
+    "mov x23, #0x2323",
+    "mov x24, #0x2424",
+    "mov x25, #0x2525",
+    "mov x26, #0x2626",
+    "mov x27, #0x2727",
+    "mov x28, #0x2828",
+    "fmov d8, x19",
+    "fmov d9, x20",
+    "fmov d10, x21",
+    "fmov d11, x22",
+    "fmov d12, x23",
+    "fmov d13, x24",
+    "fmov d14, x25",
+    "fmov d15, x26",
+    "ldp x29, x30, [sp], #16",
+    "ret",
+    h = sym helper,
+);
+#[cfg(target_arch = "x86_64")]
+std::arch::global_asm!(
+    ".globl thinjit_ref_clobbering_helper",
+    "thinjit_ref_clobbering_helper:",
+    "push rbp",
+    "mov rbp, rsp",
+    "call {h}",
+    "mov rbx, 0x1b1b",
+    "mov r12, 0x1212",
+    "mov r13, 0x1313",
+    "mov r14, 0x1414",
+    "mov r15, 0x1515",
+    "pop rbp",
+    "ret",
+    h = sym helper,
+);
+
+unsafe extern "C" {
+    fn thinjit_ref_clobbering_helper(a: i64, b: i64) -> i64;
+}
+
+/// Declares the externs generated functions call in a thinjit module, first
+/// in it: `helper` (whose id is returned, for `generate`) and right after it
+/// `helper_internal`.
+pub fn declare_helpers(m: &mut Module) -> FuncId {
+    let h = m.declare_extern("helper", helper_signature(), helper as *const u8);
+    m.declare_extern(
+        "helper_internal",
+        helper_internal_signature(),
+        thinjit_ref_clobbering_helper as *const u8,
+    );
+    h
+}
+
+/// The externs for `Reference::new`: both names are `helper` there.
+pub fn reference_externs() -> [(&'static str, *const u8); 2] {
+    [
+        ("helper", helper as *const u8),
+        ("helper_internal", helper as *const u8),
+    ]
+}
+
+/// Declares the externs in a reference module, as `declare_helpers` does.
+pub fn declare_reference_helpers(r: &mut Reference) {
+    r.declare_extern("helper", &helper_signature());
+    r.declare_extern("helper_internal", &helper_signature());
+}
+
 const INTS: [Type; 4] = [Type::I8, Type::I16, Type::I32, Type::I64];
 const BLOCK_PARAM_TYPES: [Type; 4] = [Type::I8, Type::I32, Type::I64, Type::F64];
 
 /// Builds a random function of roughly `shape` into `func`. `helper` is the
-/// helper's id in the module, if calls to it are wanted.
+/// helper's id in the module, if calls to it are wanted; `helper_internal`
+/// must come right after it (`declare_helpers`).
 pub fn generate(
     rng: &mut Rng,
     name: &str,
@@ -108,6 +200,12 @@ pub fn generate(
             b.append_block_param(blk, rng.pick(&BLOCK_PARAM_TYPES));
         }
     }
+    let helper_internal = helper.map(|id| {
+        b.import_function(
+            FuncId::from_index(id.index() + 1),
+            helper_internal_signature(),
+        )
+    });
     let helper = helper.map(|id| b.import_function(id, helper_signature()));
     let slot = b.create_stack_slot(64);
     let vars = VAR_TYPES.map(|t| (b.declare_var(t), t));
@@ -115,6 +213,7 @@ pub fn generate(
         rng,
         slot,
         helper,
+        helper_internal,
         vars,
         pool: Vec::new(),
     };
@@ -301,7 +400,7 @@ pub fn generate(
                 let pad_args = g.args(&mut b, other);
                 let indirect = g.rng.below(2) == 0;
                 let callee = indirect.then(|| {
-                    let sig = b.import_signature(helper_signature());
+                    let sig = g.helper_sig(&mut b);
                     (sig, g.callee(&mut b))
                 });
                 // Sometimes an argument for `next` made right before the call,
@@ -311,6 +410,10 @@ pub fn generate(
                 {
                     *last = g.fresh(&mut b, *last);
                 }
+                let h = match g.helper_internal {
+                    Some(hi) if g.rng.below(2) == 0 => hi,
+                    _ => h,
+                };
                 match callee {
                     None => b.ins().try_call(h, &[x, y], next, &rest, other, &pad_args),
                     Some((sig, callee)) => b.ins().try_call_indirect(
@@ -362,6 +465,8 @@ struct Gen<'r> {
     rng: &'r mut Rng,
     slot: StackSlot,
     helper: Option<thinjit::FuncRef>,
+    /// The helper with the internal convention, which keeps no register.
+    helper_internal: Option<thinjit::FuncRef>,
     /// Variables, set and read in any block: they start at zero, so every read
     /// is defined.
     vars: [(Variable, Type); 4],
@@ -533,6 +638,18 @@ impl Gen<'_> {
                 (self.fresh(b, x), y)
             }
         }
+    }
+
+    /// The helper's signature for an indirect call: sometimes with the
+    /// internal convention, after which no register is kept (the helper
+    /// saves what it must anyway), so variables in registers are stored
+    /// before and loaded after if they are live.
+    fn helper_sig(&mut self, b: &mut FunctionBuilder) -> thinjit::SigRef {
+        let mut sig = helper_signature();
+        if self.rng.below(2) == 0 {
+            sig.call_conv = thinjit::CallConv::Internal;
+        }
+        b.import_signature(sig)
     }
 
     /// The helper's address to call it through: a constant, or computed,
@@ -983,9 +1100,13 @@ impl Gen<'_> {
                 if let Some(h) = self.helper {
                     let (x, y) = self.call_args(b);
                     let c = if self.rng.below(2) == 0 {
+                        let h = match self.helper_internal {
+                            Some(hi) if self.rng.below(2) == 0 => hi,
+                            _ => h,
+                        };
                         b.ins().call(h, &[x, y])
                     } else {
-                        let sig = b.import_signature(helper_signature());
+                        let sig = self.helper_sig(b);
                         let callee = self.callee(b);
                         b.ins().call_indirect(sig, callee, &[x, y])
                     };

@@ -13,7 +13,9 @@
 use std::time::{Duration, Instant};
 use thinjit::{FuncId, Function, Module};
 use thinjit_ref::Reference;
-use thinjit_ref::generate::{Rng, Shape, generate, helper, helper_signature, signature};
+use thinjit_ref::generate::{
+    Rng, Shape, declare_helpers, declare_reference_helpers, generate, reference_externs, signature,
+};
 
 const RUNS: usize = 5;
 
@@ -63,7 +65,7 @@ fn thinjit(funcs: &[Function], verify: bool) -> Result {
     best(|| {
         let mut m = Module::new();
         m.set_verify(verify);
-        let h = m.declare_extern("helper", helper_signature(), helper as *const u8);
+        let h = declare_helpers(&mut m);
         let ids: Vec<FuncId> = funcs
             .iter()
             .map(|f| m.declare_function(&f.name, signature()))
@@ -84,15 +86,15 @@ fn thinjit(funcs: &[Function], verify: bool) -> Result {
 
 fn cranelift(funcs: &[Function], opt: &str, translate_only: bool) -> Result {
     best(|| {
-        let mut r = Reference::new(opt, &[("helper", helper as *const u8)]);
-        r.declare_extern("helper", &helper_signature());
+        let mut r = Reference::new(opt, &reference_externs());
+        declare_reference_helpers(&mut r);
         for f in funcs {
             r.declare_function(&f.name, &signature());
         }
         let start = Instant::now();
         let mut code = 0;
         for (n, f) in funcs.iter().enumerate() {
-            let id = FuncId::from_index(n + 1);
+            let id = FuncId::from_index(n + 2);
             if translate_only {
                 r.translate_only(f);
             } else {
@@ -143,7 +145,7 @@ fn main() {
         let funcs: Vec<Function> = (0..w.count)
             .map(|n| {
                 let mut f = Function::default();
-                // The helper is declared first in both modules: FuncId 0.
+                // The helpers are declared first in both modules: FuncId 0 and 1.
                 generate(
                     &mut Rng::new(rng.next_u64()),
                     &format!("{}{n}", w.name),
@@ -211,7 +213,7 @@ fn main() {
     }
     for (w, funcs) in &generated {
         let mut m = Module::new();
-        m.declare_extern("helper", helper_signature(), helper as *const u8);
+        declare_helpers(&mut m);
         let ids: Vec<FuncId> = funcs
             .iter()
             .map(|f| m.declare_function(&f.name, signature()))
@@ -228,15 +230,15 @@ fn main() {
             t_ours.as_secs_f64() * 1e3
         );
         for opt in ["none", "speed"] {
-            let mut c = Reference::new(opt, &[("helper", helper as *const u8)]);
-            c.declare_extern("helper", &helper_signature());
+            let mut c = Reference::new(opt, &reference_externs());
+            declare_reference_helpers(&mut c);
             for (n, f) in funcs.iter().enumerate() {
                 c.declare_function(&f.name, &signature());
-                c.define(FuncId::from_index(n + 1), f);
+                c.define(FuncId::from_index(n + 2), f);
             }
             c.finalize();
             let theirs: Vec<*const u8> = (0..funcs.len())
-                .map(|n| c.get(FuncId::from_index(n + 1)))
+                .map(|n| c.get(FuncId::from_index(n + 2)))
                 .collect();
             let t = run_time(&theirs, &inputs);
             print!(
