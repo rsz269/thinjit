@@ -186,6 +186,8 @@ pub(crate) struct Codegen {
     block_start: Vec<u32>,
     loops: Vec<(u32, u32)>,
     calls: Vec<u32>,
+    /// A call with more arguments or results than are supported (`analyze`).
+    bad_call: bool,
     /// The ords of `call` and `call_indirect`, whose operands may end in
     /// argument registers (`args_ok`).
     plain_calls: Vec<u32>,
@@ -380,33 +382,6 @@ impl Codegen {
             }
         }
 
-        // Check callee signatures for unsupported arg/return counts.
-        for &b in func.layout() {
-            for &i in func.block_insts(b) {
-                let sig = match *func.inst(i) {
-                    InstData::Call { func: f, .. } | InstData::TryCall { func: f, .. } => {
-                        &func.func_ref(f).sig
-                    }
-                    InstData::CallIndirect { sig: s, .. }
-                    | InstData::TryCallIndirect { sig: s, .. } => func.sig_ref(s),
-                    _ => continue,
-                };
-                let (mut ci, mut cf) = (0usize, 0usize);
-                for &t in &sig.params {
-                    if t.is_int() {
-                        ci += 1;
-                    } else {
-                        cf += 1;
-                    }
-                }
-                if ci > INT_ARGS.len() || cf > FLOAT_ARGS.len() || sig.returns.len() > 1 {
-                    return Err(Error::Unsupported(
-                        "call with more than 8 int/float arguments or more than one return value is not supported yet".into(),
-                    ));
-                }
-            }
-        }
-
         out.clear();
         out.name.push_str(&func.name);
         out.signature = func.signature.clone();
@@ -425,6 +400,11 @@ impl Codegen {
         }
 
         self.analyze(func);
+        if self.bad_call {
+            return Err(Error::Unsupported(
+                "call with more than 8 int/float arguments or more than one return value is not supported yet".into(),
+            ));
+        }
         self.thread_jumps(func);
         self.choose_vars(func);
         self.place_values(func);
@@ -601,6 +581,7 @@ impl Codegen {
         self.block_start.resize(nb, UNSEEN);
         self.loops.clear();
         self.calls.clear();
+        self.bad_call = false;
         self.plain_calls.clear();
         self.try_calls.clear();
         self.has_internal_calls = false;
@@ -878,6 +859,7 @@ impl Codegen {
                 match *func.inst(inst) {
                     InstData::Call { func: f, .. } => {
                         self.calls.push(ord);
+                        self.bad_call |= unsupported_call(&func.func_ref(f).sig);
                         if func.func_ref(f).sig.call_conv == CallConv::Internal {
                             self.has_internal_calls = true;
                             self.try_calls.push(ord);
@@ -885,6 +867,7 @@ impl Codegen {
                     }
                     InstData::CallIndirect { sig, .. } => {
                         self.calls.push(ord);
+                        self.bad_call |= unsupported_call(func.sig_ref(sig));
                         if func.sig_ref(sig).call_conv == CallConv::Internal {
                             self.has_internal_calls = true;
                             self.try_calls.push(ord);
@@ -893,6 +876,7 @@ impl Codegen {
                     InstData::TryCall { func: f, dests, .. } => {
                         self.calls.push(ord);
                         self.try_calls.push(ord);
+                        self.bad_call |= unsupported_call(&func.func_ref(f).sig);
                         if func.func_ref(f).sig.call_conv == CallConv::Internal {
                             self.has_internal_calls = true;
                         }
@@ -903,6 +887,7 @@ impl Codegen {
                     InstData::TryCallIndirect { sig, dests, .. } => {
                         self.calls.push(ord);
                         self.try_calls.push(ord);
+                        self.bad_call |= unsupported_call(func.sig_ref(sig));
                         if func.sig_ref(sig).call_conv == CallConv::Internal {
                             self.has_internal_calls = true;
                         }
@@ -1549,13 +1534,22 @@ impl Codegen {
         if self.var_slots.is_empty() {
             return;
         }
+        // The loads come in order: the first store and the first call
+        // after each only move forward.
+        let (mut after, mut k) = (0, 0);
         for &(inst, v, slot, ord) in &self.slot_loads {
             let r = self.var_reg[slot.index()];
             let Span { last, home, .. } = self.spans[v.index()];
             if r == NO_REG || home == SHARED {
                 continue;
             }
-            let after = self.slot_stores.partition_point(|&(at, ..)| at <= ord);
+            while self
+                .slot_stores
+                .get(after)
+                .is_some_and(|&(at, ..)| at <= ord)
+            {
+                after += 1;
+            }
             let written = self.slot_stores[after..]
                 .iter()
                 .take_while(|&&(at, ..)| at < last)
@@ -1563,7 +1557,9 @@ impl Codegen {
             // Nor over a call, after which the register is kept only if the
             // variable is read (`var_liveness`); a try_call's edge arguments
             // are read after it.
-            let k = self.calls.partition_point(|&c| c <= ord);
+            while self.calls.get(k).is_some_and(|&c| c <= ord) {
+                k += 1;
+            }
             let call = self.calls.get(k).is_some_and(|&c| c <= last);
             if !written && !call {
                 if func.value_type(v).is_int() {
@@ -4230,6 +4226,13 @@ fn ext(k: i64, ty: Type, signed: bool) -> i64 {
         (Type::I32, false) => k as u32 as i64,
         _ => k,
     }
+}
+
+/// Whether a call with `sig` has more than 8 integer or 8 float arguments,
+/// or more than one result.
+fn unsupported_call(sig: &Signature) -> bool {
+    let ints = sig.params.iter().filter(|t| t.is_int()).count();
+    ints > INT_ARGS.len() || sig.params.len() - ints > FLOAT_ARGS.len() || sig.returns.len() > 1
 }
 
 fn type_size(t: Type) -> Size {

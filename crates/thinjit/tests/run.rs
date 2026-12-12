@@ -2814,6 +2814,23 @@ fn oversized_stack_frame_returns_unsupported() {
 }
 
 #[test]
+fn a_call_with_too_many_arguments_returns_unsupported() {
+    // Nine integer arguments: more than either target passes in registers.
+    let mut m = Module::new();
+    let sig = Signature::new(&[I64; 9], &[I64]);
+    let callee = m.declare_function("callee", sig.clone());
+    let (_, func) = build(&mut m, "f", &[I64], &[I64], |b, p| {
+        let fr = b.import_function(callee, sig.clone());
+        let args = [p[0]; 9];
+        let c = b.ins().call(fr, &args);
+        let r = b.inst_results(c)[0];
+        b.ins().return_(&[r]);
+    });
+    let err = thinjit::Compiler::new().compile(&func).unwrap_err();
+    assert!(matches!(err, thinjit::Error::Unsupported(_)), "{err}");
+}
+
+#[test]
 fn max_register_arguments_int_and_float() {
     extern "C" fn combine(
         i0: i64,
