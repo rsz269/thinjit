@@ -1895,6 +1895,11 @@ impl Codegen {
         gpr_used_mask |= self.var_gpr_mask;
         fpr_used_mask |= self.var_fpr_mask;
 
+        // The values come in order of `lo`, so the first call, try_call and
+        // clobber after `lo` only move forward. `expire_at` is at most the
+        // earliest end among the active intervals: before it, none ends.
+        let (mut ci, mut ti, mut ki) = (0, 0, 0);
+        let mut expire_at = 0u32;
         for i in 0..self.early.len() {
             let v = self.early[i];
             let sp = self.spans[v.index()];
@@ -1902,31 +1907,51 @@ impl Codegen {
             let hi = sp.hi;
 
             // Expire ended intervals.
-            let mut m = gpr_busy;
-            while m != 0 {
-                let k = m.trailing_zeros() as usize;
-                m &= m - 1;
-                if gpr_active[k].0 < lo {
-                    gpr_busy &= !(1 << k);
+            if lo > expire_at {
+                expire_at = u32::MAX;
+                let mut m = gpr_busy;
+                while m != 0 {
+                    let k = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let end = gpr_active[k].0;
+                    if end < lo {
+                        gpr_busy &= !(1 << k);
+                    } else {
+                        expire_at = expire_at.min(end);
+                    }
+                }
+                let mut m = fpr_busy;
+                while m != 0 {
+                    let k = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let end = fpr_active[k].0;
+                    if end < lo {
+                        fpr_busy &= !(1 << k);
+                    } else {
+                        expire_at = expire_at.min(end);
+                    }
                 }
             }
-            let mut m = fpr_busy;
-            while m != 0 {
-                let k = m.trailing_zeros() as usize;
-                m &= m - 1;
-                if fpr_active[k].0 < lo {
-                    fpr_busy &= !(1 << k);
-                }
+            while self.calls.get(ci).is_some_and(|&c| c <= lo) {
+                ci += 1;
             }
+            while self.try_calls.get(ti).is_some_and(|&c| c <= lo) {
+                ti += 1;
+            }
+            while self.clobbers.get(ki).is_some_and(|&c| c < lo) {
+                ki += 1;
+            }
+            // Whether a call is strictly inside `lo..end`.
+            let call_before = |end: u32| self.calls.get(ci).is_some_and(|&c| c < end);
 
             // Calls matter up to `use_hi`, where the value is still read.
             let use_hi = sp.use_hi;
-            if must_spill[v.index()] || crosses(&self.try_calls, lo, use_hi) {
+            if must_spill[v.index()] || self.try_calls.get(ti).is_some_and(|&c| c < use_hi) {
                 self.spilled.push(v);
                 continue;
             }
 
-            let crosses_call = crosses(&self.calls, lo, use_hi);
+            let crosses_call = call_before(use_hi);
             let int = func.value_type(v).is_int();
             let (caller, before_saved, all, args) = if int {
                 (NUM_CALLER_GPR, NUM_GPR_BEFORE_SAVED, gpr_all, gpr_args)
@@ -1937,7 +1962,7 @@ impl Codegen {
             // The registers `v` may have.
             let allowed = if crosses_call {
                 all & !((1u64 << before_saved) - 1)
-            } else if self.args_ok(v, lo, use_hi) {
+            } else if self.args_ok(v, ki, lo, use_hi) {
                 all
             } else {
                 all & !args
@@ -1979,7 +2004,7 @@ impl Codegen {
             // callee-saved one first, as before: it holds the register for
             // all of its interval.
             let saved = others & !((1u64 << before_saved) - 1);
-            let others = if saved != 0 && use_hi < hi && crosses(&self.calls, lo, hi) {
+            let others = if saved != 0 && use_hi < hi && call_before(hi) {
                 saved
             } else {
                 others
@@ -2021,6 +2046,7 @@ impl Codegen {
             match idx {
                 Some(k) => {
                     active[k] = (hi, v);
+                    expire_at = expire_at.min(hi);
                     *busy |= 1 << k;
                     if int {
                         self.reg[v.index()] = INT_REGS[k].0;
@@ -2051,11 +2077,11 @@ impl Codegen {
     /// call or atomic read-modify-write writes them in that stretch. A
     /// call's result may start at its call, and a value used last by a
     /// `call` or `call_indirect` (as an argument or the callee) may end
-    /// there (not a `try_call`, whose normal edge reads values after it): `emit_call_args` moves
-    /// the arguments as one parallel move, and `call_target` takes the
-    /// callee out of the way first.
-    fn args_ok(&self, v: Value, lo: u32, hi: u32) -> bool {
-        let k = self.clobbers.partition_point(|&c| c < lo);
+    /// there (not a `try_call`, whose normal edge reads values after it):
+    /// `emit_call_args` moves the arguments as one parallel move, and
+    /// `call_target` takes the callee out of the way first. `k` is the
+    /// index of the first clobber at or after `lo`.
+    fn args_ok(&self, v: Value, k: usize, lo: u32, hi: u32) -> bool {
         let k = if self.call_result[v.index()] && self.clobbers.get(k) == Some(&lo) {
             k + 1
         } else {
@@ -4204,11 +4230,6 @@ fn ext(k: i64, ty: Type, signed: bool) -> i64 {
         (Type::I32, false) => k as u32 as i64,
         _ => k,
     }
-}
-
-fn crosses(points: &[u32], lo: u32, hi: u32) -> bool {
-    let i = points.partition_point(|&p| p <= lo);
-    points.get(i).is_some_and(|&p| p < hi)
 }
 
 fn type_size(t: Type) -> Size {
