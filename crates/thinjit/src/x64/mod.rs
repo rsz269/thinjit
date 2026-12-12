@@ -245,9 +245,9 @@ pub struct Codegen {
     /// registers.
     var_mask: u8,
     /// Every `stack_load` of a whole slot: the instruction, its result, the
-    /// slot and the position; and every `stack_store`'s slot and position.
+    /// slot and the position; and every `stack_store`'s position, slot and value.
     slot_loads: Vec<(Inst, Value, u32, u32)>,
-    slot_stores: Vec<(u32, u32)>,
+    slot_stores: Vec<(u32, u32, Value)>,
     /// Each variable in a register, as a bit of the masks below: integer
     /// variables 0-2, `xmm` ones 3-5 (`var_bit` by slot, `var_slot_of` by
     /// bit).
@@ -670,7 +670,7 @@ impl Codegen {
                     } => {
                         let ty = f.value_type(value);
                         slot_use(slot, Some(ty), offset == 0);
-                        slot_stores.push((ord, slot.index() as u32));
+                        slot_stores.push((ord, slot.index() as u32, value));
                         let whole = offset == 0 && ty.bytes() == f.stack_slot_size(slot);
                         if Some(b) == entry_block && whole && !read_first[slot.index()] {
                             set_first[slot.index()] = true;
@@ -994,11 +994,11 @@ impl Codegen {
             if g == x || home >= SHARED || self.slot_only[v.index()] {
                 continue;
             }
-            let after = self.slot_stores.partition_point(|&(at, _)| at <= ord);
+            let after = self.slot_stores.partition_point(|&(at, ..)| at <= ord);
             let written = self.slot_stores[after..]
                 .iter()
-                .take_while(|&&(at, _)| at < last)
-                .any(|&(_, s)| s == slot);
+                .take_while(|&&(at, ..)| at < last)
+                .any(|&(_, s, _)| s == slot);
             if !written {
                 self.reg[v.index()] = g;
                 self.xreg[v.index()] = x;
@@ -1007,6 +1007,68 @@ impl Codegen {
             }
         }
         self.alias_reads.sort_unstable_by_key(|&(at, _)| at);
+    }
+
+    /// Puts a value whose last use is a store to a variable in a register
+    /// in that register, so that it is computed there and the store needs
+    /// no code: when the value is made by an instruction in the store's
+    /// block, and from there to the store nothing reads the variable (a
+    /// load, or a load aliased to its register whose result is still
+    /// live), writes it, or calls. No operand of an instruction is in a
+    /// variable's register but such aliased results, so the instruction
+    /// may write its result before it has read its operands, as others do.
+    fn compute_into_vars(&mut self, f: &Function) {
+        if self.var_mask == 0 && self.var_xmms == 0 {
+            return;
+        }
+        for i in 0..self.slot_stores.len() {
+            let (at, slot, v) = self.slot_stores[i];
+            let (g, x) = (self.var_reg[slot as usize], self.var_xreg[slot as usize]);
+            if g == x || self.konst[v.index()].is_some() || self.slot_only[v.index()] {
+                continue;
+            }
+            let Span {
+                first, last, home, ..
+            } = self.span[v.index()];
+            if home >= SHARED || last != at || first >= at {
+                continue;
+            }
+            let ValueDef::Result(def, _) = f.value_def(v) else {
+                continue;
+            };
+            if self.no_code[def.index()]
+                || self.reg[v.index()] != NO_REG
+                || self.xreg[v.index()] != NO_REG
+            {
+                continue;
+            }
+            let call = |calls: &[u32]| {
+                let k = calls.partition_point(|&c| c < first);
+                calls.get(k).is_some_and(|&c| c < at)
+            };
+            if call(&self.calls) || call(&self.try_calls) {
+                continue;
+            }
+            let j = self.slot_stores.partition_point(|&(o, ..)| o <= first);
+            if self.slot_stores[j..i].iter().any(|&(_, s, _)| s == slot) {
+                continue;
+            }
+            // Loads of the variable from the start of the block to the store.
+            let start = self.block_start[home as usize];
+            let j = self.slot_loads.partition_point(|&(.., o)| o < start);
+            let read = self.slot_loads[j..]
+                .iter()
+                .take_while(|&&(.., o)| o < at)
+                .any(|&(load, r, s, o)| {
+                    s == slot
+                        && (o >= first
+                            || self.no_code[load.index()] && self.span[r.index()].last >= first)
+                });
+            if !read {
+                self.reg[v.index()] = g;
+                self.xreg[v.index()] = x;
+            }
+        }
     }
 
     /// The register `v` can take over, by `reg`, from a value whose interval
@@ -1100,6 +1162,7 @@ impl Codegen {
         self.xreg.clear();
         self.xreg.resize(n, NO_REG);
         self.alias_variables();
+        self.compute_into_vars(f);
         // Intervals. A value met in one block only lives from its definition
         // to its last use there, and is not live across any branch.
         self.early.clear();
