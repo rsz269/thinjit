@@ -36,9 +36,9 @@
 //! about to call it then; that is the owner's to ensure, as with any JIT.
 
 use crate::Error;
+use crate::arch::patch_call;
 use crate::compiled::{CompiledFunction, Compiler};
 use crate::ir::{FuncId, Function, Signature};
-use crate::x64::{CALL_MODRM_AFTER_IMM, MODRM_CALL_RAX, MODRM_CALL_THROUGH_RAX};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -253,16 +253,11 @@ impl Module {
     fn relocate(&self, compiled: &CompiledFunction, code: &mut [u8]) {
         for r in &compiled.relocs {
             let callee = &self.decls[r.func.index()];
-            let (target, modrm) = match callee.kind {
-                Kind::Extern => (callee.cell.load(Ordering::Relaxed), MODRM_CALL_RAX),
-                Kind::Local => (
-                    &*callee.cell as *const AtomicUsize as usize,
-                    MODRM_CALL_THROUGH_RAX,
-                ),
+            let (target, is_extern) = match callee.kind {
+                Kind::Extern => (callee.cell.load(Ordering::Relaxed), true),
+                Kind::Local => (&*callee.cell as *const AtomicUsize as usize, false),
             };
-            let at = r.offset as usize;
-            code[at..at + 8].copy_from_slice(&(target as u64).to_le_bytes());
-            code[at + CALL_MODRM_AFTER_IMM] = modrm;
+            patch_call(code, r.offset as usize, target, is_extern);
         }
     }
 
@@ -330,6 +325,8 @@ impl Region {
             unsafe { libc::munmap(ptr.cast(), len) };
             return Err(e);
         }
+        #[cfg(target_arch = "aarch64")]
+        flush_icache(ptr, code.len());
         Ok(Region { ptr, len })
     }
 }
@@ -346,4 +343,45 @@ impl Drop for Region {
         // owns it, is going away with every function it holds.
         unsafe { libc::munmap(self.ptr.cast(), self.len) };
     }
+}
+
+/// Cleans the data cache to PoU and invalidates the instruction cache for
+/// `[ptr, ptr + len)` so freshly written code is visible to instruction fetch.
+#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+fn flush_icache(ptr: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let start = ptr as usize;
+    let end = start + len;
+    // SAFETY: `ctr_el0`, `dc cvau`, `ic ivau`, `dsb ish`, and `isb` are
+    // EL0-accessible ARMv8.0-A cache-maintenance instructions; `[start, end)`
+    // is a valid readable/executable mapping just created by `Region::new`.
+    unsafe {
+        let ctr: usize;
+        std::arch::asm!("mrs {ctr}, ctr_el0", ctr = out(reg) ctr, options(nomem, nostack));
+        let dline = 4usize << ((ctr >> 16) & 0xf);
+        let iline = 4usize << (ctr & 0xf);
+        let mut p = start & !(dline - 1);
+        while p < end {
+            std::arch::asm!("dc cvau, {p}", p = in(reg) p, options(nostack));
+            p += dline;
+        }
+        std::arch::asm!("dsb ish", options(nostack));
+        let mut p = start & !(iline - 1);
+        while p < end {
+            std::arch::asm!("ic ivau, {p}", p = in(reg) p, options(nostack));
+            p += iline;
+        }
+        std::arch::asm!("dsb ish", "isb", options(nostack));
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn flush_icache(ptr: *const u8, len: usize) {
+    unsafe extern "C" {
+        fn sys_icache_invalidate(start: *const libc::c_void, len: usize);
+    }
+    // SAFETY: `[ptr, ptr + len)` is a valid mapping just created by `Region::new`.
+    unsafe { sys_icache_invalidate(ptr.cast(), len) };
 }

@@ -29,15 +29,23 @@
 //!
 //! See `docs/design.md` for the design and what is not done yet.
 
-#[cfg(not(all(target_arch = "x86_64", unix)))]
-compile_error!("thinjit generates code only for x86-64 on Unix so far");
+#[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), unix)))]
+compile_error!("thinjit generates code only for x86-64 and AArch64 on Unix so far");
 
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
 pub mod builder;
 pub mod compiled;
 pub mod ir;
 pub mod module;
 pub mod verify;
+#[cfg(target_arch = "x86_64")]
 mod x64;
+
+#[cfg(target_arch = "aarch64")]
+use aarch64 as arch;
+#[cfg(target_arch = "x86_64")]
+use x64 as arch;
 
 pub use builder::{FunctionBuilder, InstBuilder, Variable};
 pub use compiled::{CompiledFunction, Compiler, Reloc, SrcSpan};

@@ -748,7 +748,7 @@ fn frame_and_stack_pointers() {
         let fp = b.ins().get_frame_pointer();
         let sp = b.ins().get_stack_pointer();
         let same = b.ins().icmp(IntCC::Eq, saved, fp);
-        let below = b.ins().icmp(IntCC::Ult, sp, fp);
+        let below = b.ins().icmp(IntCC::Ule, sp, fp);
         let fifteen = b.ins().iconst(I64, 15);
         let low = b.ins().band(sp, fifteen);
         let zero = b.ins().iconst(I64, 0);
@@ -833,6 +833,7 @@ mod unwinding {
     /// other register is clobbered at a pad: the callee-saved ones are here,
     /// as frames abandoned on the way might have left them, and `r10` and
     /// `r11`, which code may keep values in.
+    #[cfg(target_arch = "x86_64")]
     unsafe fn resume(fp: usize, pc: usize) -> ! {
         unsafe {
             std::arch::asm!(
@@ -848,6 +849,34 @@ mod unwinding {
                 "jmp rsi",
                 in("rdi") fp,
                 in("rsi") pc,
+                options(noreturn)
+            )
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn resume(fp: usize, pc: usize) -> ! {
+        // SAFETY: `pc` is a landing pad of the live frame `fp`; every other
+        // register is clobbered as the pad expects.
+        unsafe {
+            std::arch::asm!(
+                "mov x19, #-1",
+                "mov x20, #-2",
+                "mov x21, #-3",
+                "mov x22, #-4",
+                "mov x23, #-5",
+                "mov x24, #-6",
+                "mov x25, #-7",
+                "mov x26, #-8",
+                "mov x27, #-9",
+                "mov x28, #-10",
+                "mov x9, #-11",
+                "mov x10, #-12",
+                "mov x29, x0",
+                "mov sp, x0",
+                "br x1",
+                in("x0") fp,
+                in("x1") pc,
                 options(noreturn)
             )
         }
@@ -1044,6 +1073,7 @@ mod unwinding {
 
     /// Calls `f(x, y)` with known values in the callee-saved registers, and
     /// gives its result and which of those registers changed (a bit each).
+    #[cfg(target_arch = "x86_64")]
     unsafe fn call_keeping(f: usize, x: i64, y: i64) -> (i64, i64) {
         let (got, changed): (i64, i64);
         // SAFETY: the caller's guarantee that `f` is such a function.
@@ -1072,6 +1102,49 @@ mod unwinding {
                 lateout("rcx") changed,
                 clobber_abi("C"),
                 out("r12") _, out("r13") _, out("r14") _, out("r15") _,
+            );
+        }
+        (got, changed)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn call_keeping(f: usize, x: i64, y: i64) -> (i64, i64) {
+        let (got, changed): (i64, i64);
+        // SAFETY: the caller's guarantee that `f` is such a function.
+        unsafe {
+            std::arch::asm!(
+                "stp x19, x20, [sp, #-16]!",
+                "mov x19, #101",
+                "mov x20, #102",
+                "mov x21, #103",
+                "mov x22, #104",
+                "mov x23, #105",
+                "mov x24, #106",
+                "mov x25, #107",
+                "mov x26, #108",
+                "mov x27, #109",
+                "mov x28, #110",
+                "blr {f}",
+                "mov x9, #0",
+                "cmp x19, #101", "cset x10, ne", "orr x9, x9, x10",
+                "cmp x20, #102", "cset x10, ne", "orr x9, x9, x10, lsl #1",
+                "cmp x21, #103", "cset x10, ne", "orr x9, x9, x10, lsl #2",
+                "cmp x22, #104", "cset x10, ne", "orr x9, x9, x10, lsl #3",
+                "cmp x23, #105", "cset x10, ne", "orr x9, x9, x10, lsl #4",
+                "cmp x24, #106", "cset x10, ne", "orr x9, x9, x10, lsl #5",
+                "cmp x25, #107", "cset x10, ne", "orr x9, x9, x10, lsl #6",
+                "cmp x26, #108", "cset x10, ne", "orr x9, x9, x10, lsl #7",
+                "cmp x27, #109", "cset x10, ne", "orr x9, x9, x10, lsl #8",
+                "cmp x28, #110", "cset x10, ne", "orr x9, x9, x10, lsl #9",
+                "ldp x19, x20, [sp], #16",
+                f = in(reg) f,
+                in("x0") x,
+                in("x1") y,
+                lateout("x0") got,
+                lateout("x9") changed,
+                clobber_abi("C"),
+                out("x21") _, out("x22") _, out("x23") _,
+                out("x24") _, out("x25") _, out("x26") _, out("x27") _, out("x28") _,
             );
         }
         (got, changed)
@@ -1625,11 +1698,28 @@ mod listing {
             b.ins().return_(&[r]);
             let code = Compiler::new().compile(&func).unwrap();
             let c = code.code();
-            assert_eq!(&c[..4], [0x55, 0x48, 0x89, 0xe5]);
-            let sub = match c[4..7] {
-                [0x48, 0x83, 0xec] => c[7] as u32,
-                [0x48, 0x81, 0xec] => u32::from_le_bytes(c[7..11].try_into().unwrap()),
-                _ => 0,
+            #[cfg(target_arch = "x86_64")]
+            let sub = {
+                assert_eq!(&c[..4], [0x55, 0x48, 0x89, 0xe5]);
+                match c[4..7] {
+                    [0x48, 0x83, 0xec] => c[7] as u32,
+                    [0x48, 0x81, 0xec] => u32::from_le_bytes(c[7..11].try_into().unwrap()),
+                    _ => 0,
+                }
+            };
+            #[cfg(target_arch = "aarch64")]
+            let sub = {
+                let w0 = u32::from_le_bytes(c[0..4].try_into().unwrap());
+                let w1 = u32::from_le_bytes(c[4..8].try_into().unwrap());
+                assert_eq!(w0, 0xa9bf_7bfd); // stp x29, x30, [sp, #-16]!
+                assert_eq!(w1, 0x9100_03fd); // mov x29, sp
+                let w2 = u32::from_le_bytes(c[8..12].try_into().unwrap());
+                if (w2 & 0xffc0_03ff) == 0xd100_03ff {
+                    // sub sp, sp, #imm12
+                    (w2 >> 10) & 0xfff
+                } else {
+                    0
+                }
             };
             assert_eq!((slot, code.frame_size()), (slot, 16 + sub));
             assert_eq!((slot, code.frame_size() % 16), (slot, 0));
@@ -1695,8 +1785,22 @@ mod listing {
         );
         for (r, loc) in relocs.iter().zip([1, 2]) {
             let at = r.offset as usize;
-            assert_eq!(code.code()[at - 2..at], [0x48, 0xb8]);
-            assert_eq!(code.code()[at..at + 8], [0; 8]);
+            #[cfg(target_arch = "x86_64")]
+            {
+                assert_eq!(code.code()[at - 2..at], [0x48, 0xb8]);
+                assert_eq!(code.code()[at..at + 8], [0; 8]);
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                let insns: Vec<u32> = (0..4)
+                    .map(|k| {
+                        u32::from_le_bytes(
+                            code.code()[at + k * 4..at + k * 4 + 4].try_into().unwrap(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(insns, [0xd280_0010, 0xf2a0_0010, 0xf2c0_0010, 0xf2e0_0010]);
+            }
             let span = spans
                 .iter()
                 .find(|s| s.start <= r.offset && r.offset < s.end)
@@ -1733,12 +1837,30 @@ mod listing {
         let at = m.get_function(id).unwrap();
         // SAFETY: the code is mapped readable and executable, and as long as `m`.
         let installed = unsafe { std::slice::from_raw_parts(at, code.size()) };
-        let word = |o: usize| u64::from_le_bytes(installed[o..o + 8].try_into().unwrap());
         let (r0, r1) = (relocs[0].offset as usize, relocs[1].offset as usize);
-        assert_eq!(word(r0), helper as usize as u64);
-        assert_eq!(installed[r0 + 8..r0 + 10], [0xff, 0xd0]); // call rax
-        assert_ne!(word(r1), 0);
-        assert_eq!(installed[r1 + 8..r1 + 10], [0xff, 0x10]); // call [rax]
+        #[cfg(target_arch = "x86_64")]
+        {
+            let word = |o: usize| u64::from_le_bytes(installed[o..o + 8].try_into().unwrap());
+            assert_eq!(word(r0), helper as usize as u64);
+            assert_eq!(installed[r0 + 8..r0 + 10], [0xff, 0xd0]); // call rax
+            assert_ne!(word(r1), 0);
+            assert_eq!(installed[r1 + 8..r1 + 10], [0xff, 0x10]); // call [rax]
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let decode_addr = |o: usize| -> u64 {
+                (0..4).fold(0u64, |acc, k| {
+                    let w =
+                        u32::from_le_bytes(installed[o + k * 4..o + k * 4 + 4].try_into().unwrap());
+                    acc | (((w >> 5) & 0xffff) as u64) << (k * 16)
+                })
+            };
+            let insn = |o: usize| u32::from_le_bytes(installed[o..o + 4].try_into().unwrap());
+            assert_eq!(decode_addr(r0), helper as usize as u64);
+            assert_eq!(insn(r0 + 16), 0xd503_201f); // nop (direct extern call)
+            assert_ne!(decode_addr(r1), 0);
+            assert_eq!(insn(r1 + 16), 0xf940_0210); // ldr x16, [x16] (local cell call)
+        }
         // `relocated` gives the same bytes without reading the installed code.
         assert_eq!(m.relocated(&code), installed);
         // SAFETY: `at` is `f`, finalized with this signature; `m` outlives the calls.

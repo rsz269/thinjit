@@ -1,0 +1,2122 @@
+//! AArch64 (ARMv8.0-A) code generation, AAPCS64 and `CallConv::Internal`.
+//!
+//! Frame layout (16-byte aligned SP at all times):
+//!   [FP + 8]          caller's LR (x30)
+//!   [FP + 0]          caller's FP (x29)
+//!   [FP - ...]        stack slots, value spill slots, scratch area, pinned
+//!                     parameter save slot, and callee-saved GPRs/FPRs.
+//!
+//! `x18` is never allocated so the generated code is safe on Linux, macOS,
+//! and Windows ARM64.
+
+mod asm;
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+use crate::Error;
+use crate::compiled::{CompiledFunction, Reloc, SrcSpan};
+use crate::ir::*;
+use crate::verify::for_each_operand;
+use asm::*;
+
+/// Patches a call site emitted by `emit_call_direct`:
+///   `movz x16, #imm0; movk x16, #imm1, lsl #16; movk x16, #imm2, lsl #32;
+///    movk x16, #imm3, lsl #48; ldr x16, [x16] | nop; blr x16`
+pub(crate) fn patch_call(code: &mut [u8], offset: usize, addr: usize, is_extern: bool) {
+    let a = addr as u64;
+    let insns = [
+        0xd280_0010u32 | (((a & 0xffff) as u32) << 5),
+        0xf2a0_0010u32 | ((((a >> 16) & 0xffff) as u32) << 5),
+        0xf2c0_0010u32 | ((((a >> 32) & 0xffff) as u32) << 5),
+        0xf2e0_0010u32 | ((((a >> 48) & 0xffff) as u32) << 5),
+        if is_extern {
+            0xd503_201f // nop
+        } else {
+            0xf940_0210 // ldr x16, [x16]
+        },
+    ];
+    for (i, w) in insns.iter().enumerate() {
+        let at = offset + i * 4;
+        code[at..at + 4].copy_from_slice(&w.to_le_bytes());
+    }
+}
+
+const UNSEEN: u32 = u32::MAX;
+const SHARED: u32 = u32::MAX - 1;
+const NO_REG: u8 = u8::MAX;
+
+const INT_ARGS: [Gpr; 8] = [X0, X1, X2, X3, X4, X5, X6, X7];
+const FLOAT_ARGS: [Fpr; 8] = [D0, D1, D2, D3, D4, D5, D6, D7];
+
+/// Scratch GPRs never assigned by the allocator (disjoint from `INT_ARGS`).
+const SCRATCH0: Gpr = X16;
+const SCRATCH1: Gpr = X17;
+const SCRATCH2: Gpr = X8;
+
+/// Scratch FPRs never assigned by the allocator (disjoint from `FLOAT_ARGS`
+/// and `CALLEE_SAVED_FPR`).
+const FSCRATCH0: Fpr = D16;
+const FSCRATCH1: Fpr = D17;
+
+/// Callee-saved GPRs in AAPCS64 (`x19`..`x28`). `x19` holds `pin_param` when set.
+const CALLEE_SAVED_GPR: [Gpr; 10] = [X19, X20, X21, X22, X23, X24, X25, X26, X27, X28];
+
+/// Callee-saved FPRs in AAPCS64 (`d8`..`d15`, low 64 bits preserved).
+const CALLEE_SAVED_FPR: [Fpr; 8] = [D8, D9, D10, D11, D12, D13, D14, D15];
+
+/// Allocatable GPR pool: caller-saved first (`0..7`), then callee-saved (`7..17`).
+const INT_REGS: [Gpr; 17] = [
+    X9, X10, X11, X12, X13, X14, X15, X19, X20, X21, X22, X23, X24, X25, X26, X27, X28,
+];
+const NUM_CALLER_GPR: usize = 7;
+const PINNED_GPR: Gpr = X19;
+const PINNED_POOL_IDX: usize = NUM_CALLER_GPR; // X19
+
+/// Allocatable FPR pool: caller-saved first (`0..14`), then callee-saved (`14..22`).
+const FLT_REGS: [Fpr; 22] = [
+    D18, D19, D20, D21, D22, D23, D24, D25, D26, D27, D28, D29, D30, D31, D8, D9, D10, D11, D12,
+    D13, D14, D15,
+];
+const NUM_CALLER_FPR: usize = 14;
+
+#[derive(Clone, Copy)]
+struct Span {
+    first: u32,
+    last: u32,
+    home: u32,
+    lo: u32,
+    hi: u32,
+}
+
+impl Default for Span {
+    fn default() -> Span {
+        Span {
+            first: UNSEEN,
+            last: 0,
+            home: UNSEEN,
+            lo: UNSEEN,
+            hi: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Codegen {
+    asm: Asm,
+    labels: Vec<Label>,
+    spans: Vec<Span>,
+    order: Vec<Value>,
+    early: Vec<Value>,
+    block_start: Vec<u32>,
+    loops: Vec<(u32, u32)>,
+    calls: Vec<u32>,
+    try_calls: Vec<u32>,
+    has_internal_calls: bool,
+    dom_order: bool,
+    reg: Vec<u8>,
+    freg: Vec<u8>,
+    disp: Vec<i32>,
+    konst: Vec<Option<i64>>,
+    slot_disp: Vec<i32>,
+    uses: Vec<u32>,
+    no_code: Vec<bool>,
+    pinned: Option<Value>,
+    pinned_saved: bool,
+    pinned_disp: i32,
+    saved_gpr: Vec<Gpr>,
+    saved_fpr: Vec<Fpr>,
+    saved_gpr_disp: i32,
+    saved_fpr_disp: i32,
+    scratch_disp: i32,
+    ret_disp: i32,
+    frame: i32,
+    relocs: Vec<Reloc>,
+    landing_pads: Vec<(u32, u32)>,
+    starts: Vec<(u32, SourceLoc)>,
+    data_ranges: Vec<(u32, u32)>,
+    // Reusable scratch for linear scan
+    spilled: Vec<Value>,
+    free_slots: Vec<i32>,
+    slot_heap: BinaryHeap<(Reverse<u32>, i32)>,
+    // Scratch for parallel moves
+    pm_src: Vec<Value>,
+    pm_dst: Vec<Value>,
+    // Scratch for dom_order check
+    seen_from_before: Vec<bool>,
+}
+
+impl Codegen {
+    pub(crate) fn new() -> Codegen {
+        Codegen::default()
+    }
+
+    pub fn compile(&mut self, func: &Function, out: &mut CompiledFunction) -> Result<(), Error> {
+        // Validate signature limits.
+        let (mut ni, mut nf) = (0usize, 0usize);
+        for &t in &func.signature.params {
+            if t.is_int() {
+                ni += 1;
+            } else {
+                nf += 1;
+            }
+        }
+        if ni > INT_ARGS.len() {
+            return Err(Error::Unsupported(format!(
+                "more than {} integer parameters is not supported yet",
+                INT_ARGS.len()
+            )));
+        }
+        if nf > FLOAT_ARGS.len() {
+            return Err(Error::Unsupported(format!(
+                "more than {} float parameters is not supported yet",
+                FLOAT_ARGS.len()
+            )));
+        }
+        if func.signature.returns.len() > 1 {
+            return Err(Error::Unsupported(
+                "more than one return value is not supported yet".into(),
+            ));
+        }
+        // Validate pin_param (out-of-range or float fails with Error::Unsupported).
+        if let Some(pidx) = func.pinned {
+            match func.signature.params.get(pidx) {
+                Some(t) if t.is_int() => {}
+                Some(_) => {
+                    return Err(Error::Unsupported(
+                        "pinning a float parameter is not supported yet".into(),
+                    ));
+                }
+                None => {
+                    return Err(Error::Unsupported(format!(
+                        "pinned parameter {pidx} is out of range"
+                    )));
+                }
+            }
+        }
+
+        // Check callee signatures for unsupported arg/return counts.
+        for &b in func.layout() {
+            for &i in func.block_insts(b) {
+                let sig = match *func.inst(i) {
+                    InstData::Call { func: f, .. } | InstData::TryCall { func: f, .. } => {
+                        &func.func_ref(f).sig
+                    }
+                    InstData::CallIndirect { sig: s, .. }
+                    | InstData::TryCallIndirect { sig: s, .. } => func.sig_ref(s),
+                    _ => continue,
+                };
+                let (mut ci, mut cf) = (0usize, 0usize);
+                for &t in &sig.params {
+                    if t.is_int() {
+                        ci += 1;
+                    } else {
+                        cf += 1;
+                    }
+                }
+                if ci > INT_ARGS.len() || cf > FLOAT_ARGS.len() || sig.returns.len() > 1 {
+                    return Err(Error::Unsupported(
+                        "call with more than 8 int/float arguments or more than one return value is not supported yet".into(),
+                    ));
+                }
+            }
+        }
+
+        out.clear();
+        out.name.push_str(&func.name);
+        out.signature = func.signature.clone();
+
+        self.asm.clear();
+        self.labels.clear();
+        self.relocs.clear();
+        self.landing_pads.clear();
+        self.starts.clear();
+        self.data_ranges.clear();
+        self.starts.push((0, SourceLoc::default()));
+
+        for _ in 0..func.num_blocks() {
+            let l = self.asm.new_label();
+            self.labels.push(l);
+        }
+
+        self.analyze(func);
+        self.place_values(func);
+        self.layout_frame(func)?;
+
+        // ---- Prologue ----
+        // Always `stp x29, x30, [sp, #-16]!; mov x29, sp` then `sub sp, sp, #frame`.
+        let frame = self.frame;
+        self.asm.stp_pre(FP, LR, SP, -16);
+        self.asm.mov_sp(FP, SP);
+        if frame > 0 {
+            self.asm.add_offset(SP, SP, -(frame as i64), SCRATCH0);
+        }
+
+        // Save callee-saved GPRs in pairs.
+        let mut i = 0;
+        while i < self.saved_gpr.len() {
+            let off = self.saved_gpr_disp + (i as i32) * 8;
+            if i + 1 < self.saved_gpr.len() && (-512..=504).contains(&off) {
+                self.asm
+                    .stp_off(self.saved_gpr[i], self.saved_gpr[i + 1], FP, off);
+                i += 2;
+            } else {
+                self.asm
+                    .str_off(Size::S64, self.saved_gpr[i], FP, off, SCRATCH0);
+                i += 1;
+            }
+        }
+        // Save callee-saved FPRs.
+        for (k, &d) in self.saved_fpr.iter().enumerate() {
+            let off = self.saved_fpr_disp + (k as i32) * 8;
+            self.asm.fstr_off(d, FP, off, SCRATCH0);
+        }
+
+        // Zero stack slots that need zeroing.
+        for &ss in func.zeroed_stack_slots() {
+            let base = self.slot_disp[ss.index()];
+            let size = func.stack_slot_size(ss) as i32;
+            let mut off = 0;
+            while off < size {
+                self.asm.str_off(Size::S64, XZR, FP, base + off, SCRATCH0);
+                off += 8;
+            }
+        }
+
+        // Copy incoming ABI parameters to their allocated places.
+        if let Some(&entry) = func.layout().first() {
+            let params = func.block_params(entry);
+            let mut gi = 0usize;
+            let mut fi = 0usize;
+            for (&v, &t) in params.iter().zip(&func.signature.params) {
+                if t.is_int() {
+                    let arg = INT_ARGS[gi];
+                    gi += 1;
+                    if self.pinned == Some(v) {
+                        self.asm.mov_reg(true, PINNED_GPR, arg);
+                        if self.pinned_saved {
+                            self.asm
+                                .str_off(Size::S64, PINNED_GPR, FP, self.pinned_disp, SCRATCH0);
+                        }
+                    } else if self.uses[v.index()] > 0 {
+                        self.store_gpr(v, arg);
+                    }
+                } else {
+                    let arg = FLOAT_ARGS[fi];
+                    fi += 1;
+                    if self.uses[v.index()] > 0 {
+                        self.store_fpr(v, arg);
+                    }
+                }
+            }
+        }
+
+        // ---- Body ----
+        let layout = func.layout();
+        for (bi, &block) in layout.iter().enumerate() {
+            let next_block = layout.get(bi + 1).copied();
+            self.asm.bind(self.labels[block.index()]);
+            for &inst in func.block_insts(block) {
+                if self.no_code[inst.index()] {
+                    continue;
+                }
+                let loc = func.srcloc(inst);
+                if self.starts.last().is_none_or(|&(_, l)| l != loc) {
+                    self.starts.push((self.asm.pos(), loc));
+                }
+                self.emit_inst(func, inst, next_block)?;
+            }
+        }
+
+        self.asm.finish_into(&mut out.code)?;
+
+        // Build srcloc spans.
+        let end = out.code.len() as u32;
+        for w in self.starts.windows(2) {
+            if w[0].0 < w[1].0 {
+                out.srclocs.push(SrcSpan {
+                    start: w[0].0,
+                    end: w[1].0,
+                    loc: w[0].1,
+                });
+            }
+        }
+        if let Some(&(s, loc)) = self.starts.last()
+            && s < end
+        {
+            out.srclocs.push(SrcSpan { start: s, end, loc });
+        }
+
+        out.relocs.extend_from_slice(&self.relocs);
+        out.landing_pads.extend_from_slice(&self.landing_pads);
+        out.data.extend_from_slice(&self.data_ranges);
+        for i in 0..func.num_func_refs() {
+            let fref = func.func_ref(FuncRef::new(i));
+            if !out.callees.iter().any(|(id, _)| *id == fref.id) {
+                out.callees.push((fref.id, fref.sig.clone()));
+            }
+        }
+        out.frame_size = 16 + self.frame as u32;
+        Ok(())
+    }
+
+    // =========================================================================
+    // Analysis & linear-scan register allocation
+    // =========================================================================
+
+    fn analyze(&mut self, func: &Function) {
+        let nv = func.num_values();
+        let nb = func.num_blocks();
+        let ni = func.num_insts();
+
+        self.spans.clear();
+        self.spans.resize(nv, Span::default());
+        self.order.clear();
+        self.block_start.clear();
+        self.block_start.resize(nb, UNSEEN);
+        self.loops.clear();
+        self.calls.clear();
+        self.try_calls.clear();
+        self.has_internal_calls = false;
+        self.uses.clear();
+        self.uses.resize(nv, 0);
+        self.no_code.clear();
+        self.no_code.resize(ni, false);
+        self.konst.clear();
+        self.konst.resize(nv, None);
+
+        // Defer small integer constants so they emit no code at definition and
+        // fold as immediates at uses (or materialize into scratch when needed).
+        for &b in func.layout() {
+            for &inst in func.block_insts(b) {
+                if let InstData::Iconst { imm, .. } = *func.inst(inst)
+                    && i32::try_from(imm).is_ok()
+                {
+                    self.konst[func.inst_results(inst)[0].index()] = Some(imm);
+                    self.no_code[inst.index()] = true;
+                }
+            }
+        }
+
+        // Pin parameter if requested and used.
+        self.pinned = None;
+        if let Some(pidx) = func.pinned
+            && let Some(&entry) = func.layout().first()
+            && let Some(&v) = func.block_params(entry).get(pidx)
+            && func.value_type(v).is_int()
+        {
+            self.pinned = Some(v);
+        }
+
+        // First pass: count uses and mark dead pure instructions.
+        for &b in func.layout() {
+            for &inst in func.block_insts(b) {
+                for_each_operand(func, inst, |v| {
+                    self.uses[v.index()] += 1;
+                });
+            }
+        }
+        for &b in func.layout().iter().rev() {
+            for &inst in func.block_insts(b).iter().rev() {
+                let res = func.inst_results(inst);
+                if res.is_empty() || !is_pure(func.inst(inst)) {
+                    continue;
+                }
+                if res.iter().all(|v| self.uses[v.index()] == 0) {
+                    self.no_code[inst.index()] = true;
+                    for_each_operand(func, inst, |v| {
+                        self.uses[v.index()] -= 1;
+                    });
+                }
+            }
+        }
+
+        // Dominance-order check (ignoring unreachable blocks).
+        self.seen_from_before.clear();
+        self.seen_from_before.resize(nb, false);
+        if let Some(&entry) = func.layout().first() {
+            self.seen_from_before[entry.index()] = true;
+        }
+        let mut block_pos = vec![u32::MAX; nb];
+        for (idx, &b) in func.layout().iter().enumerate() {
+            block_pos[b.index()] = idx as u32;
+        }
+        self.dom_order = true;
+        for (bi, &b) in func.layout().iter().enumerate() {
+            let reachable = self.seen_from_before[b.index()];
+            let Some(&last) = func.block_insts(b).last() else {
+                continue;
+            };
+            for_each_target_block(func, last, |t| {
+                let ti = block_pos[t.index()] as usize;
+                if ti > bi {
+                    if reachable {
+                        self.seen_from_before[t.index()] = true;
+                    }
+                } else if reachable && !self.seen_from_before[t.index()] {
+                    self.dom_order = false;
+                }
+            });
+        }
+
+        // Number positions in layout order and record intervals, calls, loops.
+        let mut pos = 0u32;
+        for (bi, &b) in func.layout().iter().enumerate() {
+            let bstart = pos;
+            self.block_start[b.index()] = bstart;
+            pos += 1;
+            for &v in func.block_params(b) {
+                self.touch(v, bstart, b.index() as u32);
+            }
+            for &inst in func.block_insts(b) {
+                if self.no_code[inst.index()] {
+                    continue;
+                }
+                let ord = pos;
+                pos += 1;
+                for_each_operand(func, inst, |v| {
+                    self.touch(v, ord, b.index() as u32);
+                });
+                for &r in func.inst_results(inst) {
+                    self.touch(r, ord, b.index() as u32);
+                }
+                match *func.inst(inst) {
+                    InstData::Call { func: f, .. } => {
+                        self.calls.push(ord);
+                        if func.func_ref(f).sig.call_conv == CallConv::Internal {
+                            self.has_internal_calls = true;
+                            self.try_calls.push(ord);
+                        }
+                    }
+                    InstData::CallIndirect { sig, .. } => {
+                        self.calls.push(ord);
+                        if func.sig_ref(sig).call_conv == CallConv::Internal {
+                            self.has_internal_calls = true;
+                            self.try_calls.push(ord);
+                        }
+                    }
+                    InstData::TryCall { func: f, dests, .. } => {
+                        self.calls.push(ord);
+                        self.try_calls.push(ord);
+                        if func.func_ref(f).sig.call_conv == CallConv::Internal {
+                            self.has_internal_calls = true;
+                        }
+                        let d = func.try_dests(dests);
+                        self.touch_edge_params(func, d.normal.block, d.normal.args, ord, true);
+                        self.touch_edge_params(func, d.pad.block, d.pad.args, ord, false);
+                    }
+                    InstData::TryCallIndirect { sig, dests, .. } => {
+                        self.calls.push(ord);
+                        self.try_calls.push(ord);
+                        if func.sig_ref(sig).call_conv == CallConv::Internal {
+                            self.has_internal_calls = true;
+                        }
+                        let d = func.try_dests(dests);
+                        self.touch_edge_params(func, d.normal.block, d.normal.args, ord, true);
+                        self.touch_edge_params(func, d.pad.block, d.pad.args, ord, false);
+                    }
+                    InstData::Jump { dest } => {
+                        self.touch_edge_params(func, dest.block, dest.args, ord, false);
+                    }
+                    InstData::Brif {
+                        then_dest,
+                        else_dest,
+                        ..
+                    } => {
+                        self.touch_edge_params(func, then_dest.block, then_dest.args, ord, false);
+                        self.touch_edge_params(func, else_dest.block, else_dest.args, ord, false);
+                    }
+                    InstData::BrTable { table, .. } => {
+                        let jt = func.jump_table(table);
+                        self.touch_edge_params(func, jt.default.block, jt.default.args, ord, false);
+                        for t in &jt.targets {
+                            self.touch_edge_params(func, t.block, t.args, ord, false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Record back edges as loops.
+            if let Some(&last) = func.block_insts(b).last() {
+                let end_ord = pos - 1;
+                for_each_target_block(func, last, |t| {
+                    let ti = block_pos[t.index()] as usize;
+                    if ti <= bi {
+                        let start = self.block_start[t.index()];
+                        if start != UNSEEN {
+                            self.loops.push((start, end_ord));
+                        }
+                    }
+                });
+            }
+        }
+
+        // Merge overlapping loops when !dom_order.
+        if !self.dom_order && !self.loops.is_empty() {
+            self.loops.sort_unstable();
+            let mut merged: Vec<(u32, u32)> = Vec::with_capacity(self.loops.len());
+            for (s, e) in self.loops.drain(..) {
+                if let Some(last) = merged.last_mut()
+                    && s <= last.1
+                {
+                    last.1 = last.1.max(e);
+                } else {
+                    merged.push((s, e));
+                }
+            }
+            self.loops = merged;
+        }
+
+        // Widen cross-block intervals over loops.
+        for &v in &self.order {
+            let sp = &mut self.spans[v.index()];
+            sp.lo = sp.first;
+            sp.hi = sp.last;
+            if sp.home != SHARED {
+                continue;
+            }
+            for &(ls, le) in &self.loops {
+                if self.dom_order {
+                    // Defined before loop header and used inside or after loop.
+                    if sp.first <= ls && sp.last >= ls && sp.hi < le {
+                        sp.hi = le;
+                    }
+                } else if sp.lo <= le && sp.hi >= ls {
+                    sp.lo = sp.lo.min(ls);
+                    sp.hi = sp.hi.max(le);
+                }
+            }
+        }
+    }
+
+    fn touch(&mut self, v: Value, ord: u32, block_idx: u32) {
+        let sp = &mut self.spans[v.index()];
+        if sp.first == UNSEEN {
+            sp.first = ord;
+            sp.last = ord;
+            sp.home = block_idx;
+            self.order.push(v);
+        } else {
+            if ord < sp.first {
+                sp.first = ord;
+            }
+            if ord > sp.last {
+                sp.last = ord;
+            }
+            if sp.home != block_idx {
+                sp.home = SHARED;
+            }
+        }
+    }
+
+    fn touch_edge_params(
+        &mut self,
+        func: &Function,
+        target: Block,
+        args: ValueList,
+        ord: u32,
+        skip_first_param: bool,
+    ) {
+        let params = func.block_params(target);
+        let start = usize::from(
+            skip_first_param && !params.is_empty() && func.list(args).len() < params.len(),
+        );
+        for &p in &params[start..] {
+            self.touch(p, ord, target.index() as u32);
+        }
+    }
+
+    fn place_values(&mut self, func: &Function) {
+        let nv = func.num_values();
+        self.reg.clear();
+        self.reg.resize(nv, NO_REG);
+        self.freg.clear();
+        self.freg.resize(nv, NO_REG);
+        self.disp.clear();
+        self.disp.resize(nv, 0);
+        self.saved_gpr.clear();
+        self.saved_fpr.clear();
+        self.spilled.clear();
+
+        // Values whose intervals must be in stack slots (e.g. try_call edge args).
+        let mut must_spill = vec![false; nv];
+        for &b in func.layout() {
+            let Some(&last) = func.block_insts(b).last() else {
+                continue;
+            };
+            let dests = match *func.inst(last) {
+                InstData::TryCall { dests, .. } | InstData::TryCallIndirect { dests, .. } => {
+                    func.try_dests(dests)
+                }
+                _ => continue,
+            };
+            for &v in func.list(dests.normal.args) {
+                must_spill[v.index()] = true;
+            }
+            for &v in func.list(dests.pad.args) {
+                must_spill[v.index()] = true;
+            }
+            for &p in func.block_params(dests.pad.block) {
+                must_spill[p.index()] = true;
+            }
+        }
+
+        // Build sorted order by `span.lo` (skipping pinned param and deferred constants).
+        self.early.clear();
+        self.early.extend(self.order.iter().copied().filter(|&v| {
+            self.pinned != Some(v)
+                && self.konst[v.index()].is_none()
+                && self.spans[v.index()].lo != UNSEEN
+        }));
+        self.early.sort_by_key(|&v| self.spans[v.index()].lo);
+
+        // Active sets for GPR and FPR linear scan.
+        let mut gpr_active: [Option<(u32, Value)>; INT_REGS.len()] = [None; INT_REGS.len()];
+        let mut fpr_active: [Option<(u32, Value)>; FLT_REGS.len()] = [None; FLT_REGS.len()];
+        let mut gpr_used_mask = 0u32;
+        let mut fpr_used_mask = 0u32;
+
+        let pinned_active = self.pinned.is_some();
+        if pinned_active {
+            gpr_used_mask |= 1 << PINNED_POOL_IDX;
+        }
+
+        for i in 0..self.early.len() {
+            let v = self.early[i];
+            let sp = self.spans[v.index()];
+            let lo = sp.lo;
+            let hi = sp.hi;
+
+            // Expire ended intervals.
+            for slot in &mut gpr_active {
+                if let Some((end, _)) = *slot
+                    && end < lo
+                {
+                    *slot = None;
+                }
+            }
+            for slot in &mut fpr_active {
+                if let Some((end, _)) = *slot
+                    && end < lo
+                {
+                    *slot = None;
+                }
+            }
+
+            if must_spill[v.index()] || crosses(&self.try_calls, lo, hi) {
+                self.spilled.push(v);
+                continue;
+            }
+
+            let crosses_call = crosses(&self.calls, lo, hi);
+            if func.value_type(v).is_int() {
+                let start_idx = if crosses_call { NUM_CALLER_GPR } else { 0 };
+                let mut chosen = None;
+                for (idx, slot) in gpr_active.iter().enumerate().skip(start_idx) {
+                    if pinned_active && idx == PINNED_POOL_IDX {
+                        continue;
+                    }
+                    if slot.is_none() {
+                        chosen = Some(idx);
+                        break;
+                    }
+                }
+                if let Some(idx) = chosen {
+                    gpr_active[idx] = Some((hi, v));
+                    self.reg[v.index()] = INT_REGS[idx].0;
+                    gpr_used_mask |= 1 << idx;
+                } else {
+                    // Evict the active value in [start_idx..] that ends furthest.
+                    let mut best: Option<(usize, u32, Value)> = None;
+                    for (idx, slot) in gpr_active.iter().enumerate().skip(start_idx) {
+                        if pinned_active && idx == PINNED_POOL_IDX {
+                            continue;
+                        }
+                        if let Some((end, ov)) = *slot
+                            && end > hi
+                            && best.is_none_or(|(_, be, _)| end > be)
+                        {
+                            best = Some((idx, end, ov));
+                        }
+                    }
+                    if let Some((idx, _, ov)) = best {
+                        self.reg[ov.index()] = NO_REG;
+                        self.spilled.push(ov);
+                        gpr_active[idx] = Some((hi, v));
+                        self.reg[v.index()] = INT_REGS[idx].0;
+                        gpr_used_mask |= 1 << idx;
+                    } else {
+                        self.spilled.push(v);
+                    }
+                }
+            } else {
+                let start_idx = if crosses_call { NUM_CALLER_FPR } else { 0 };
+                let mut chosen = None;
+                for (idx, slot) in fpr_active.iter().enumerate().skip(start_idx) {
+                    if slot.is_none() {
+                        chosen = Some(idx);
+                        break;
+                    }
+                }
+                if let Some(idx) = chosen {
+                    fpr_active[idx] = Some((hi, v));
+                    self.freg[v.index()] = FLT_REGS[idx].0;
+                    fpr_used_mask |= 1 << idx;
+                } else {
+                    let mut best: Option<(usize, u32, Value)> = None;
+                    for (idx, slot) in fpr_active.iter().enumerate().skip(start_idx) {
+                        if let Some((end, ov)) = *slot
+                            && end > hi
+                            && best.is_none_or(|(_, be, _)| end > be)
+                        {
+                            best = Some((idx, end, ov));
+                        }
+                    }
+                    if let Some((idx, _, ov)) = best {
+                        self.freg[ov.index()] = NO_REG;
+                        self.spilled.push(ov);
+                        fpr_active[idx] = Some((hi, v));
+                        self.freg[v.index()] = FLT_REGS[idx].0;
+                        fpr_used_mask |= 1 << idx;
+                    } else {
+                        self.spilled.push(v);
+                    }
+                }
+            }
+        }
+
+        // Record which callee-saved registers were used.
+        for (i, &r) in CALLEE_SAVED_GPR.iter().enumerate() {
+            if (gpr_used_mask & (1 << (NUM_CALLER_GPR + i))) != 0 {
+                self.saved_gpr.push(r);
+            }
+        }
+        for (i, &d) in CALLEE_SAVED_FPR.iter().enumerate() {
+            if (fpr_used_mask & (1 << (NUM_CALLER_FPR + i))) != 0 {
+                self.saved_fpr.push(d);
+            }
+        }
+    }
+
+    fn layout_frame(&mut self, func: &Function) -> Result<(), Error> {
+        let mut size: i64 = 0;
+        let check = |s: i64| -> Result<(), Error> {
+            // Keep frame < 16 MiB so `add_offset` on SP always works without scratch.
+            if s > 0x00ff_f000 {
+                Err(Error::Unsupported(
+                    "stack frame larger than 16 MiB is not supported yet".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+
+        // 1. User stack slots.
+        self.slot_disp.clear();
+        for n in 0..func.num_stack_slots() {
+            let bytes = (i64::from(func.stack_slot_size(StackSlot::new(n))) + 7) & !7;
+            size += bytes;
+            check(size)?;
+            self.slot_disp.push(-size as i32);
+        }
+
+        // 2. Spilled SSA values (reusing slots once intervals end).
+        self.spilled.sort_by_key(|&v| self.spans[v.index()].lo);
+        self.free_slots.clear();
+        self.slot_heap.clear();
+        for &v in &self.spilled {
+            let sp = self.spans[v.index()];
+            while let Some(&(Reverse(end), d)) = self.slot_heap.peek() {
+                if end < sp.lo {
+                    self.slot_heap.pop();
+                    self.free_slots.push(d);
+                } else {
+                    break;
+                }
+            }
+            let d = if let Some(d) = self.free_slots.pop() {
+                d
+            } else {
+                size += 8;
+                check(size)?;
+                -size as i32
+            };
+            self.disp[v.index()] = d;
+            self.slot_heap.push((Reverse(sp.hi), d));
+        }
+
+        // 3. Parallel-move scratch area (only if any block has > 1 param).
+        let most_params = func
+            .layout()
+            .iter()
+            .map(|&b| func.block_params(b).len())
+            .max()
+            .unwrap_or(0);
+        if most_params > 0 {
+            size += 8 * most_params as i64;
+            check(size)?;
+            self.scratch_disp = -size as i32;
+        } else {
+            self.scratch_disp = 0;
+        }
+
+        // 4. `try_call` return save slot.
+        let has_pads = func.layout().iter().any(|&b| {
+            func.block_insts(b).last().is_some_and(|&i| {
+                matches!(
+                    func.inst(i),
+                    InstData::TryCall { .. } | InstData::TryCallIndirect { .. }
+                )
+            })
+        });
+        if has_pads {
+            size += 8;
+            check(size)?;
+            self.ret_disp = -size as i32;
+        } else {
+            self.ret_disp = 0;
+        }
+
+        // 5. Pinned parameter save slot.
+        self.pinned_saved = self.pinned.is_some() && (has_pads || self.has_internal_calls);
+        if self.pinned_saved {
+            size += 8;
+            check(size)?;
+            self.pinned_disp = -size as i32;
+        }
+
+        // 6. Callee-saved GPRs and FPRs.
+        if func.signature.call_conv == CallConv::Internal {
+            self.saved_gpr.clear();
+            self.saved_fpr.clear();
+        } else if has_pads || self.has_internal_calls {
+            self.saved_gpr.clear();
+            self.saved_gpr.extend_from_slice(&CALLEE_SAVED_GPR);
+            self.saved_fpr.clear();
+            self.saved_fpr.extend_from_slice(&CALLEE_SAVED_FPR);
+        }
+
+        if !self.saved_gpr.is_empty() {
+            size += 8 * self.saved_gpr.len() as i64;
+            check(size)?;
+            self.saved_gpr_disp = -size as i32;
+        }
+        if !self.saved_fpr.is_empty() {
+            size += 8 * self.saved_fpr.len() as i64;
+            check(size)?;
+            self.saved_fpr_disp = -size as i32;
+        }
+
+        // Round frame size up to 16 bytes (SP must stay 16-byte aligned).
+        size = (size + 15) & !15;
+        check(size)?;
+        self.frame = size as i32;
+        Ok(())
+    }
+
+    // =========================================================================
+    // Value load / store helpers
+    // =========================================================================
+
+    fn gpr_of(&self, v: Value) -> Option<Gpr> {
+        if self.pinned == Some(v) {
+            return Some(PINNED_GPR);
+        }
+        let r = self.reg[v.index()];
+        (r != NO_REG).then_some(Gpr(r))
+    }
+
+    fn fpr_of(&self, v: Value) -> Option<Fpr> {
+        let r = self.freg[v.index()];
+        (r != NO_REG).then_some(Fpr(r))
+    }
+
+    /// Returns a GPR holding `v`: its allocated register if it has one, else
+    /// materializes a deferred constant or loads from its frame slot into `scratch`.
+    fn load_gpr(&mut self, v: Value, scratch: Gpr) -> Gpr {
+        if let Some(imm) = self.konst[v.index()] {
+            self.asm.mov_imm64(scratch, imm as u64);
+            return scratch;
+        }
+        if let Some(r) = self.gpr_of(v) {
+            return r;
+        }
+        self.asm
+            .ldr_off(Size::S64, false, scratch, FP, self.disp[v.index()], scratch);
+        scratch
+    }
+
+    /// Loads `v` into `dst` (even if `v` is already in a different register).
+    fn load_gpr_into(&mut self, v: Value, dst: Gpr) {
+        if let Some(imm) = self.konst[v.index()] {
+            self.asm.mov_imm64(dst, imm as u64);
+            return;
+        }
+        if let Some(r) = self.gpr_of(v) {
+            self.asm.mov_reg(true, dst, r);
+        } else {
+            self.asm
+                .ldr_off(Size::S64, false, dst, FP, self.disp[v.index()], dst);
+        }
+    }
+
+    /// Stores `src` into `v`'s allocated register or frame slot.
+    fn store_gpr(&mut self, v: Value, src: Gpr) {
+        if let Some(r) = self.gpr_of(v) {
+            self.asm.mov_reg(true, r, src);
+        } else {
+            let tmp = if src == SCRATCH0 { SCRATCH1 } else { SCRATCH0 };
+            self.asm
+                .str_off(Size::S64, src, FP, self.disp[v.index()], tmp);
+        }
+    }
+
+    /// Returns the destination GPR to compute `v` into (`v`'s register or `SCRATCH0`).
+    fn dst_gpr(&self, v: Value) -> Gpr {
+        self.gpr_of(v).unwrap_or(SCRATCH0)
+    }
+
+    /// Finishes defining `v` after computing into `d = self.dst_gpr(v)`.
+    fn finish_gpr(&mut self, v: Value, d: Gpr) {
+        if self.gpr_of(v).is_none() {
+            let tmp = if d == SCRATCH0 { SCRATCH1 } else { SCRATCH0 };
+            self.asm
+                .str_off(Size::S64, d, FP, self.disp[v.index()], tmp);
+        }
+    }
+
+    fn load_fpr(&mut self, v: Value, scratch: Fpr) -> Fpr {
+        if let Some(r) = self.fpr_of(v) {
+            return r;
+        }
+        self.asm
+            .fldr_off(scratch, FP, self.disp[v.index()], SCRATCH0);
+        scratch
+    }
+
+    fn load_fpr_into(&mut self, v: Value, dst: Fpr) {
+        if let Some(r) = self.fpr_of(v) {
+            self.asm.fmov_reg(dst, r);
+        } else {
+            self.asm.fldr_off(dst, FP, self.disp[v.index()], SCRATCH0);
+        }
+    }
+
+    fn store_fpr(&mut self, v: Value, src: Fpr) {
+        if let Some(r) = self.fpr_of(v) {
+            self.asm.fmov_reg(r, src);
+        } else {
+            self.asm.fstr_off(src, FP, self.disp[v.index()], SCRATCH0);
+        }
+    }
+
+    fn dst_fpr(&self, v: Value) -> Fpr {
+        self.fpr_of(v).unwrap_or(FSCRATCH0)
+    }
+
+    fn finish_fpr(&mut self, v: Value, d: Fpr) {
+        if self.fpr_of(v).is_none() {
+            self.asm.fstr_off(d, FP, self.disp[v.index()], SCRATCH0);
+        }
+    }
+
+    /// Extends a narrow integer (`I8`/`I16`) in `src` into `dst` (32-bit), or
+    /// returns `src` unchanged for `I32`/`I64`.
+    fn extend_narrow(&mut self, ty: Type, signed: bool, src: Gpr, dst: Gpr) -> Gpr {
+        match (ty, signed) {
+            (Type::I8, true) => {
+                self.asm.sxtb(false, dst, src);
+                dst
+            }
+            (Type::I8, false) => {
+                self.asm.uxtb(dst, src);
+                dst
+            }
+            (Type::I16, true) => {
+                self.asm.sxth(false, dst, src);
+                dst
+            }
+            (Type::I16, false) => {
+                self.asm.uxth(dst, src);
+                dst
+            }
+            _ => src,
+        }
+    }
+
+    // =========================================================================
+    // Instruction emission
+    // =========================================================================
+
+    fn emit_inst(
+        &mut self,
+        func: &Function,
+        inst: Inst,
+        next_block: Option<Block>,
+    ) -> Result<(), Error> {
+        let res = func.inst_results(inst);
+        match *func.inst(inst) {
+            InstData::Iconst { imm, .. } => {
+                let v = res[0];
+                let d = self.dst_gpr(v);
+                if func.value_type(v) == Type::I64 {
+                    self.asm.mov_imm64(d, imm as u64);
+                } else {
+                    self.asm.mov_imm32(d, imm as u32);
+                }
+                self.finish_gpr(v, d);
+            }
+            InstData::F64const { bits } => {
+                let v = res[0];
+                let d = self.dst_fpr(v);
+                if bits == 0 {
+                    self.asm.fmov_from_gpr(d, XZR);
+                } else {
+                    self.asm.mov_imm64(SCRATCH0, bits);
+                    self.asm.fmov_from_gpr(d, SCRATCH0);
+                }
+                self.finish_fpr(v, d);
+            }
+            InstData::Binary { op, args: [a, b] } => {
+                self.emit_binary(func, op, res[0], a, b);
+            }
+            InstData::Unary { op, arg: x } => {
+                self.emit_unary(func, op, res[0], x);
+            }
+            InstData::Overflow { op, args: [a, b] } => {
+                self.emit_overflow(func, op, res[0], res[1], a, b);
+            }
+            InstData::Icmp { cc, args: [a, b] } => {
+                let ty = func.value_type(a);
+                let w64 = ty == Type::I64;
+                let ra = self.load_gpr(a, SCRATCH0);
+                let rb = self.load_gpr(b, SCRATCH1);
+                let ra = self.extend_narrow(ty, cc.is_signed(), ra, SCRATCH0);
+                let rb = self.extend_narrow(ty, cc.is_signed(), rb, SCRATCH1);
+                self.asm.cmp_reg(w64, ra, rb);
+                let d = self.dst_gpr(res[0]);
+                self.asm.cset(false, d, int_cond(cc));
+                self.finish_gpr(res[0], d);
+            }
+            InstData::Fcmp { cc, args: [a, b] } => {
+                let fa = self.load_fpr(a, FSCRATCH0);
+                let fb = self.load_fpr(b, FSCRATCH1);
+                self.asm.fcmp(fa, fb);
+                let d = self.dst_gpr(res[0]);
+                self.asm.cset(false, d, float_cond(cc));
+                self.finish_gpr(res[0], d);
+            }
+            InstData::Select { cond, args: [a, b] } => {
+                let cty = func.value_type(cond);
+                let rc = self.load_gpr(cond, SCRATCH2);
+                let rc = self.extend_narrow(cty, false, rc, SCRATCH2);
+                self.asm.cmp_imm(cty == Type::I64, rc, 0);
+                let v = res[0];
+                let ty = func.value_type(v);
+                if ty.is_int() {
+                    let ra = self.load_gpr(a, SCRATCH0);
+                    let rb = self.load_gpr(b, SCRATCH1);
+                    let d = self.dst_gpr(v);
+                    self.asm.csel(ty == Type::I64, d, ra, rb, Cond::NE);
+                    self.finish_gpr(v, d);
+                } else {
+                    let fa = self.load_fpr(a, FSCRATCH0);
+                    let fb = self.load_fpr(b, FSCRATCH1);
+                    let d = self.dst_fpr(v);
+                    self.asm.fcsel(d, fa, fb, Cond::NE);
+                    self.finish_fpr(v, d);
+                }
+            }
+            InstData::Convert { op, arg: x, .. } => {
+                self.emit_convert(func, op, res[0], x);
+            }
+            InstData::Load {
+                addr,
+                offset,
+                access,
+                signed,
+                ..
+            } => {
+                let v = res[0];
+                let ty = func.value_type(v);
+                let ra = self.load_gpr(addr, SCRATCH0);
+                if ty.is_int() {
+                    let d = self.dst_gpr(v);
+                    self.asm
+                        .ldr_off(type_size(access), signed, d, ra, offset, SCRATCH1);
+                    self.finish_gpr(v, d);
+                } else {
+                    let d = self.dst_fpr(v);
+                    self.asm.fldr_off(d, ra, offset, SCRATCH1);
+                    self.finish_fpr(v, d);
+                }
+            }
+            InstData::Store {
+                value,
+                addr,
+                offset,
+                access,
+            } => {
+                let ra = self.load_gpr(addr, SCRATCH0);
+                if func.value_type(value).is_int() {
+                    let rv = self.load_gpr(value, SCRATCH1);
+                    self.asm
+                        .str_off(type_size(access), rv, ra, offset, SCRATCH2);
+                } else {
+                    let fv = self.load_fpr(value, FSCRATCH0);
+                    self.asm.fstr_off(fv, ra, offset, SCRATCH1);
+                }
+            }
+            InstData::StackAddr { slot, offset } => {
+                let v = res[0];
+                let d = self.dst_gpr(v);
+                let off = self.slot_disp[slot.index()] as i64 + offset as i64;
+                self.asm.add_offset(d, FP, off, SCRATCH1);
+                self.finish_gpr(v, d);
+            }
+            InstData::StackLoad { slot, offset, .. } => {
+                let v = res[0];
+                let ty = func.value_type(v);
+                let off = self.slot_disp[slot.index()] + offset;
+                if ty.is_int() {
+                    let d = self.dst_gpr(v);
+                    self.asm.ldr_off(type_size(ty), false, d, FP, off, SCRATCH1);
+                    self.finish_gpr(v, d);
+                } else {
+                    let d = self.dst_fpr(v);
+                    self.asm.fldr_off(d, FP, off, SCRATCH1);
+                    self.finish_fpr(v, d);
+                }
+            }
+            InstData::StackStore {
+                value,
+                slot,
+                offset,
+            } => {
+                let ty = func.value_type(value);
+                let off = self.slot_disp[slot.index()] + offset;
+                if ty.is_int() {
+                    let rv = self.load_gpr(value, SCRATCH0);
+                    self.asm.str_off(type_size(ty), rv, FP, off, SCRATCH1);
+                } else {
+                    let fv = self.load_fpr(value, FSCRATCH0);
+                    self.asm.fstr_off(fv, FP, off, SCRATCH0);
+                }
+            }
+            InstData::GetFramePointer => {
+                let v = res[0];
+                let d = self.dst_gpr(v);
+                self.asm.mov_reg(true, d, FP);
+                self.finish_gpr(v, d);
+            }
+            InstData::GetStackPointer => {
+                let v = res[0];
+                let d = self.dst_gpr(v);
+                self.asm.mov_sp(d, SP);
+                self.finish_gpr(v, d);
+            }
+            InstData::AtomicLoad { addr, .. } => {
+                let v = res[0];
+                let sz = type_size(func.value_type(v));
+                let ra = self.load_gpr(addr, SCRATCH0);
+                let d = self.dst_gpr(v);
+                self.asm.ldar(sz, d, ra);
+                self.finish_gpr(v, d);
+            }
+            InstData::AtomicStore { value, addr } => {
+                let sz = type_size(func.value_type(value));
+                let ra = self.load_gpr(addr, SCRATCH0);
+                let rv = self.load_gpr(value, SCRATCH1);
+                self.asm.stlr(sz, rv, ra);
+            }
+            InstData::AtomicRmw { op, addr, value } => {
+                let v = res[0];
+                let ty = func.value_type(v);
+                let sz = type_size(ty);
+                let w64 = ty == Type::I64;
+                let ra = self.load_gpr(addr, SCRATCH2);
+                let rv = self.load_gpr(value, SCRATCH1);
+                let addr_r = if ra == SCRATCH0 || ra == SCRATCH1 {
+                    self.asm.mov_reg(true, SCRATCH2, ra);
+                    SCRATCH2
+                } else {
+                    ra
+                };
+                self.emit_atomic_rmw(op, sz, w64, v, addr_r, rv);
+            }
+            InstData::AtomicCas {
+                addr,
+                expected,
+                replacement,
+            } => {
+                let v = res[0];
+                let ty = func.value_type(v);
+                self.emit_atomic_cas(ty, v, addr, expected, replacement);
+            }
+            InstData::Fence => {
+                self.asm.dmb_ish();
+            }
+            InstData::Call { func: fref, args } => {
+                let f = func.func_ref(fref);
+                let is_internal = f.sig.call_conv == CallConv::Internal;
+                self.emit_call_args(func.list(args), &f.sig);
+                self.emit_call_direct(f.id);
+                if is_internal && self.pinned_saved {
+                    self.asm
+                        .ldr_off(Size::S64, false, PINNED_GPR, FP, self.pinned_disp, SCRATCH0);
+                }
+                self.store_call_result(func, res);
+            }
+            InstData::CallIndirect { sig, callee, args } => {
+                let s = func.sig_ref(sig);
+                let is_internal = s.call_conv == CallConv::Internal;
+                self.load_gpr_into(callee, SCRATCH2);
+                self.emit_call_args(func.list(args), s);
+                self.asm.blr(SCRATCH2);
+                if is_internal && self.pinned_saved {
+                    self.asm
+                        .ldr_off(Size::S64, false, PINNED_GPR, FP, self.pinned_disp, SCRATCH0);
+                }
+                self.store_call_result(func, res);
+            }
+            InstData::TryCall {
+                func: fref,
+                args,
+                dests,
+            } => {
+                let f = func.func_ref(fref);
+                let is_internal = f.sig.call_conv == CallConv::Internal;
+                let has_ret = !f.sig.returns.is_empty();
+                let ret_ty = f.sig.returns.first().copied();
+                self.emit_call_args(func.list(args), &f.sig);
+                self.emit_call_direct(f.id);
+                let ret_addr = self.asm.pos();
+                self.emit_after_try_call(
+                    func,
+                    dests,
+                    ret_addr,
+                    has_ret,
+                    ret_ty,
+                    is_internal,
+                    next_block,
+                );
+            }
+            InstData::TryCallIndirect {
+                sig,
+                callee,
+                args,
+                dests,
+            } => {
+                let s = func.sig_ref(sig);
+                let is_internal = s.call_conv == CallConv::Internal;
+                let has_ret = !s.returns.is_empty();
+                let ret_ty = s.returns.first().copied();
+                self.load_gpr_into(callee, SCRATCH2);
+                self.emit_call_args(func.list(args), s);
+                self.asm.blr(SCRATCH2);
+                let ret_addr = self.asm.pos();
+                self.emit_after_try_call(
+                    func,
+                    dests,
+                    ret_addr,
+                    has_ret,
+                    ret_ty,
+                    is_internal,
+                    next_block,
+                );
+            }
+            InstData::Jump { dest } => {
+                self.emit_edge(func, dest.block, dest.args, next_block);
+            }
+            InstData::Brif {
+                cond,
+                then_dest,
+                else_dest,
+            } => {
+                let cty = func.value_type(cond);
+                let rc = self.load_gpr(cond, SCRATCH0);
+                let rc = self.extend_narrow(cty, false, rc, SCRATCH0);
+                let w64 = cty == Type::I64;
+                let then_empty = func.list(then_dest.args).is_empty();
+                let else_empty = func.list(else_dest.args).is_empty();
+
+                if then_empty && else_empty {
+                    if next_block == Some(then_dest.block) {
+                        self.asm.cbz(w64, rc, self.labels[else_dest.block.index()]);
+                    } else if next_block == Some(else_dest.block) {
+                        self.asm.cbnz(w64, rc, self.labels[then_dest.block.index()]);
+                    } else {
+                        self.asm.cbnz(w64, rc, self.labels[then_dest.block.index()]);
+                        self.asm.b(self.labels[else_dest.block.index()]);
+                    }
+                } else {
+                    let else_stub = self.asm.new_label();
+                    self.asm.cbz(w64, rc, else_stub);
+                    self.emit_edge(func, then_dest.block, then_dest.args, None);
+                    self.asm.bind(else_stub);
+                    self.emit_edge(func, else_dest.block, else_dest.args, next_block);
+                }
+            }
+            InstData::BrTable { index, table } => {
+                let ity = func.value_type(index);
+                let ri = self.load_gpr(index, SCRATCH0);
+                let ri = match ity {
+                    Type::I8 => {
+                        self.asm.uxtb(SCRATCH0, ri);
+                        SCRATCH0
+                    }
+                    Type::I16 => {
+                        self.asm.uxth(SCRATCH0, ri);
+                        SCRATCH0
+                    }
+                    Type::I32 => {
+                        self.asm.mov_reg(false, SCRATCH0, ri);
+                        SCRATCH0
+                    }
+                    Type::I64 => ri,
+                    Type::F64 => unreachable!(),
+                };
+                let jt = func.jump_table(table);
+                let len = jt.targets.len() as u64;
+                let def_stub = self.asm.new_label();
+                if len == 0 {
+                    self.emit_edge(func, jt.default.block, jt.default.args, next_block);
+                } else {
+                    if len < 4096 {
+                        self.asm.cmp_imm(true, ri, len as u32);
+                    } else {
+                        self.asm.mov_imm64(SCRATCH1, len);
+                        self.asm.cmp_reg(true, ri, SCRATCH1);
+                    }
+                    self.asm.b_cond(Cond::HS, def_stub);
+
+                    let tbl_label = self.asm.new_label();
+                    self.asm.adr(SCRATCH1, tbl_label);
+                    self.asm
+                        .ldr_reg(Size::S32, true, SCRATCH2, SCRATCH1, ri, true);
+                    self.asm.add_reg(true, SCRATCH1, SCRATCH1, SCRATCH2);
+                    self.asm.br(SCRATCH1);
+
+                    // Emit jump table inline so it lies inside this instruction's srcloc span.
+                    let mut entry_labels = Vec::with_capacity(jt.targets.len());
+                    let mut stubs: Vec<(Label, Block, ValueList)> = Vec::new();
+                    for t in &jt.targets {
+                        if func.list(t.args).is_empty() {
+                            entry_labels.push(self.labels[t.block.index()]);
+                        } else {
+                            let sl = self.asm.new_label();
+                            entry_labels.push(sl);
+                            stubs.push((sl, t.block, t.args));
+                        }
+                    }
+                    let tbl_start = self.asm.pos();
+                    self.asm.bind(tbl_label);
+                    for lbl in entry_labels {
+                        self.asm.table_entry(tbl_start, lbl);
+                    }
+                    let tbl_end = self.asm.pos();
+                    self.data_ranges.push((tbl_start, tbl_end));
+
+                    for (sl, blk, args) in stubs {
+                        self.asm.bind(sl);
+                        self.emit_edge(func, blk, args, None);
+                    }
+
+                    self.asm.bind(def_stub);
+                    self.emit_edge(func, jt.default.block, jt.default.args, next_block);
+                }
+            }
+            InstData::Return { args } => {
+                let vals = func.list(args);
+                if let Some(&v) = vals.first() {
+                    if func.value_type(v).is_int() {
+                        self.load_gpr_into(v, X0);
+                    } else {
+                        self.load_fpr_into(v, D0);
+                    }
+                }
+                self.emit_epilogue();
+            }
+            InstData::Trap => {
+                self.asm.brk(0);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_epilogue(&mut self) {
+        // Restore callee-saved FPRs.
+        for (k, &d) in self.saved_fpr.iter().enumerate() {
+            let off = self.saved_fpr_disp + (k as i32) * 8;
+            self.asm.fldr_off(d, FP, off, SCRATCH0);
+        }
+        // Restore callee-saved GPRs in pairs.
+        let mut i = 0;
+        while i < self.saved_gpr.len() {
+            let off = self.saved_gpr_disp + (i as i32) * 8;
+            if i + 1 < self.saved_gpr.len() && (-512..=504).contains(&off) {
+                self.asm
+                    .ldp_off(self.saved_gpr[i], self.saved_gpr[i + 1], FP, off);
+                i += 2;
+            } else {
+                self.asm
+                    .ldr_off(Size::S64, false, self.saved_gpr[i], FP, off, SCRATCH0);
+                i += 1;
+            }
+        }
+        if self.frame > 0 {
+            self.asm.mov_sp(SP, FP);
+        }
+        self.asm.ldp_post(FP, LR, SP, 16);
+        self.asm.ret();
+    }
+
+    fn emit_binary(&mut self, func: &Function, op: BinaryOp, res: Value, a: Value, b: Value) {
+        let ty = func.value_type(res);
+        if op.is_float() {
+            let fa = self.load_fpr(a, FSCRATCH0);
+            let fb = self.load_fpr(b, FSCRATCH1);
+            let d = self.dst_fpr(res);
+            match op {
+                BinaryOp::Fadd => self.asm.fadd(d, fa, fb),
+                BinaryOp::Fsub => self.asm.fsub(d, fa, fb),
+                BinaryOp::Fmul => self.asm.fmul(d, fa, fb),
+                BinaryOp::Fdiv => self.asm.fdiv(d, fa, fb),
+                _ => unreachable!(),
+            }
+            self.finish_fpr(res, d);
+            return;
+        }
+
+        let w64 = ty == Type::I64;
+        let ra = self.load_gpr(a, SCRATCH0);
+        let rb = self.load_gpr(b, SCRATCH1);
+        let d = self.dst_gpr(res);
+
+        match op {
+            BinaryOp::Iadd => self.asm.add_reg(w64, d, ra, rb),
+            BinaryOp::Isub => self.asm.sub_reg(w64, d, ra, rb),
+            BinaryOp::Imul => self.asm.mul(w64, d, ra, rb),
+            BinaryOp::Band => self.asm.and_reg(w64, d, ra, rb),
+            BinaryOp::Bor => self.asm.orr_reg(w64, d, ra, rb),
+            BinaryOp::Bxor => self.asm.eor_reg(w64, d, ra, rb),
+            BinaryOp::Ishl | BinaryOp::Sshr | BinaryOp::Ushr => {
+                let mask = match ty {
+                    Type::I8 => 7u64,
+                    Type::I16 => 15u64,
+                    _ => 0,
+                };
+                let shift_r = if mask != 0 {
+                    let (n, immr, imms) = encode_logical_imm(false, mask).unwrap();
+                    self.asm.and_imm_raw(false, SCRATCH1, rb, n, immr, imms);
+                    SCRATCH1
+                } else {
+                    rb
+                };
+                let lhs = match op {
+                    BinaryOp::Sshr => self.extend_narrow(ty, true, ra, SCRATCH0),
+                    BinaryOp::Ushr => self.extend_narrow(ty, false, ra, SCRATCH0),
+                    BinaryOp::Ishl => ra,
+                    _ => unreachable!(),
+                };
+                match op {
+                    BinaryOp::Ishl => self.asm.lslv(w64, d, lhs, shift_r),
+                    BinaryOp::Sshr => self.asm.asrv(w64, d, lhs, shift_r),
+                    BinaryOp::Ushr => self.asm.lsrv(w64, d, lhs, shift_r),
+                    _ => unreachable!(),
+                }
+            }
+            BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem => {
+                let signed = matches!(op, BinaryOp::Sdiv | BinaryOp::Srem);
+                let is_rem = matches!(op, BinaryOp::Srem | BinaryOp::Urem);
+                let lhs = self.extend_narrow(ty, signed, ra, SCRATCH0);
+                let rhs = self.extend_narrow(ty, signed, rb, SCRATCH1);
+                // Trap on division by zero.
+                self.asm.cbnz_rel(w64, rhs, 2);
+                self.asm.brk(0);
+                // For signed 32/64-bit `sdiv`, trap on INT_MIN / -1 (`srem` gives 0).
+                if signed && !is_rem && matches!(ty, Type::I32 | Type::I64) {
+                    let ok = self.asm.new_label();
+                    self.asm.cmn_imm(w64, rhs, 1);
+                    self.asm.b_cond(Cond::NE, ok);
+                    if w64 {
+                        self.asm.movz(true, SCRATCH2, 0x8000, 3);
+                    } else {
+                        self.asm.movz(false, SCRATCH2, 0x8000, 1);
+                    }
+                    self.asm.cmp_reg(w64, lhs, SCRATCH2);
+                    self.asm.b_cond(Cond::NE, ok);
+                    self.asm.brk(0);
+                    self.asm.bind(ok);
+                }
+                if is_rem {
+                    if signed {
+                        self.asm.sdiv(w64, SCRATCH2, lhs, rhs);
+                    } else {
+                        self.asm.udiv(w64, SCRATCH2, lhs, rhs);
+                    }
+                    self.asm.msub(w64, d, SCRATCH2, rhs, lhs);
+                } else if signed {
+                    self.asm.sdiv(w64, d, lhs, rhs);
+                } else {
+                    self.asm.udiv(w64, d, lhs, rhs);
+                }
+            }
+            _ => unreachable!(),
+        }
+        self.finish_gpr(res, d);
+    }
+
+    fn emit_unary(&mut self, func: &Function, op: UnaryOp, res: Value, x: Value) {
+        let ty = func.value_type(res);
+        if op.is_float() {
+            let fx = self.load_fpr(x, FSCRATCH0);
+            let d = self.dst_fpr(res);
+            match op {
+                UnaryOp::Fneg => self.asm.fneg(d, fx),
+                UnaryOp::Fabs => self.asm.fabs(d, fx),
+                UnaryOp::Sqrt => self.asm.fsqrt(d, fx),
+                UnaryOp::Trunc => self.asm.frintz(d, fx),
+                UnaryOp::Nearest => self.asm.frintn(d, fx),
+                UnaryOp::Floor => self.asm.frintm(d, fx),
+                UnaryOp::Ceil => self.asm.frintp(d, fx),
+                _ => unreachable!(),
+            }
+            self.finish_fpr(res, d);
+        } else {
+            let w64 = ty == Type::I64;
+            let rx = self.load_gpr(x, SCRATCH0);
+            let d = self.dst_gpr(res);
+            match op {
+                UnaryOp::Ineg => self.asm.neg(w64, d, rx),
+                UnaryOp::Bnot => self.asm.mvn(w64, d, rx),
+                _ => unreachable!(),
+            }
+            self.finish_gpr(res, d);
+        }
+    }
+
+    fn emit_overflow(
+        &mut self,
+        func: &Function,
+        op: OverflowOp,
+        val: Value,
+        flag: Value,
+        a: Value,
+        b: Value,
+    ) {
+        let w64 = func.value_type(val) == Type::I64;
+        let ra = self.load_gpr(a, SCRATCH0);
+        let rb = self.load_gpr(b, SCRATCH1);
+        match op {
+            OverflowOp::Sadd => {
+                self.asm.adds_reg(w64, SCRATCH2, ra, rb);
+                self.asm.cset(false, SCRATCH1, Cond::VS);
+            }
+            OverflowOp::Ssub => {
+                self.asm.subs_reg(w64, SCRATCH2, ra, rb);
+                self.asm.cset(false, SCRATCH1, Cond::VS);
+            }
+            OverflowOp::Smul => {
+                if w64 {
+                    self.asm.mul(true, SCRATCH2, ra, rb);
+                    self.asm.smulh(SCRATCH1, ra, rb);
+                    self.asm.asr_imm(true, SCRATCH0, SCRATCH2, 63);
+                    self.asm.cmp_reg(true, SCRATCH1, SCRATCH0);
+                    self.asm.cset(false, SCRATCH1, Cond::NE);
+                } else {
+                    self.asm.smull(SCRATCH2, ra, rb);
+                    self.asm.sxtw(SCRATCH0, SCRATCH2);
+                    self.asm.cmp_reg(true, SCRATCH2, SCRATCH0);
+                    self.asm.cset(false, SCRATCH1, Cond::NE);
+                }
+            }
+        }
+        // `store_gpr(val, SCRATCH2)` uses `SCRATCH0` as address scratch, keeping `SCRATCH1` intact.
+        self.store_gpr(val, SCRATCH2);
+        self.store_gpr(flag, SCRATCH1);
+    }
+
+    fn emit_convert(&mut self, func: &Function, op: ConvertOp, res: Value, x: Value) {
+        let from = func.value_type(x);
+        let to = func.value_type(res);
+        match op {
+            ConvertOp::Uextend => {
+                let rx = self.load_gpr(x, SCRATCH0);
+                let d = self.dst_gpr(res);
+                match from {
+                    Type::I8 => self.asm.uxtb(d, rx),
+                    Type::I16 => self.asm.uxth(d, rx),
+                    Type::I32 => self.asm.mov_reg(false, d, rx), // 32-bit mov zero-extends to 64
+                    _ => unreachable!(),
+                }
+                self.finish_gpr(res, d);
+            }
+            ConvertOp::Sextend => {
+                let rx = self.load_gpr(x, SCRATCH0);
+                let d = self.dst_gpr(res);
+                let w64 = to == Type::I64;
+                match from {
+                    Type::I8 => self.asm.sxtb(w64, d, rx),
+                    Type::I16 => self.asm.sxth(w64, d, rx),
+                    Type::I32 => self.asm.sxtw(d, rx),
+                    _ => unreachable!(),
+                }
+                self.finish_gpr(res, d);
+            }
+            ConvertOp::Ireduce => {
+                let rx = self.load_gpr(x, SCRATCH0);
+                let d = self.dst_gpr(res);
+                self.asm.mov_reg(false, d, rx);
+                self.finish_gpr(res, d);
+            }
+            ConvertOp::FcvtFromSint => {
+                let rx = self.load_gpr(x, SCRATCH0);
+                let rx = self.extend_narrow(from, true, rx, SCRATCH0);
+                let d = self.dst_fpr(res);
+                self.asm.scvtf(from == Type::I64, d, rx);
+                self.finish_fpr(res, d);
+            }
+            ConvertOp::FcvtToSint => {
+                let fx = self.load_fpr(x, FSCRATCH0);
+                let d = self.dst_gpr(res);
+                self.asm.fcvtzs(to == Type::I64, d, fx);
+                self.finish_gpr(res, d);
+            }
+            ConvertOp::Bitcast => {
+                if to == Type::F64 {
+                    let rx = self.load_gpr(x, SCRATCH0);
+                    let d = self.dst_fpr(res);
+                    self.asm.fmov_from_gpr(d, rx);
+                    self.finish_fpr(res, d);
+                } else {
+                    let fx = self.load_fpr(x, FSCRATCH0);
+                    let d = self.dst_gpr(res);
+                    self.asm.fmov_to_gpr(d, fx);
+                    self.finish_gpr(res, d);
+                }
+            }
+        }
+    }
+
+    fn emit_atomic_rmw(
+        &mut self,
+        op: AtomicRmwOp,
+        sz: Size,
+        w64: bool,
+        res: Value,
+        addr: Gpr,
+        val: Gpr,
+    ) {
+        // Need distinct registers for `addr`, `val`, `old`, `new`, `status`
+        // (ARMv8 requires `stlxr Ws, Xt, [Xn]` to have `Ws != Xt` and `Ws != Xn`).
+        // Use a dedicated temp on the stack? No — we can use `X0`/`X1`? No, live regs!
+        // Wait: `SCRATCH0` (X16), `SCRATCH1` (X17), `SCRATCH2` (X8) are 3 scratch regs.
+        // If `addr` or `val` is in a live allocated GPR, it's NOT one of X16/X17/X8!
+        // The only case we could run short is if BOTH `addr` and `val` were spilled
+        // (so both are in scratch regs). Let's handle that cleanly by saving `addr`/`val`
+        // or picking a non-overlapping triple:
+        // Wait: `X16`, `X17`, `X8` = 3 scratch regs.
+        // For `stlxr Ws, Xt, [Xn]`, we only need 3 distinct regs AT THE TIME OF `stlxr`:
+        // `Xn` (addr), `Xt` (new), `Ws` (status)!
+        // We can save `old` into `res`'s slot/reg? Not if `res` aliases `addr` or `val`!
+        // Simple, 100% alias-free solution: save `X0, X1`? No, better: push `X0, X1`?
+        // Actually, `old` is only needed AFTER the loop! During the loop:
+        //   - If `res` has a register `d` that != `addr` and != `val`, use `d` for `old`!
+        //   - Otherwise, we only need 1 extra register: `stp x0, x1, [sp, #-16]!` is 2 insns
+        //     and guarantees `x0` and `x1` are free scratch regs!
+        // Even better: check if we need the temp pair.
+        let need_spill_pair = addr == SCRATCH0
+            || addr == SCRATCH1
+            || addr == SCRATCH2
+            || val == SCRATCH0
+            || val == SCRATCH1
+            || val == SCRATCH2;
+        if need_spill_pair {
+            self.asm.stp_pre(X0, X1, SP, -16);
+            self.asm.mov_reg(true, X0, addr);
+            self.asm.mov_reg(true, X1, val);
+        }
+        let (r_addr, r_val) = if need_spill_pair {
+            (X0, X1)
+        } else {
+            (addr, val)
+        };
+        // Now X16 (old), X17 (new), X8 (status) are all 100% disjoint from `r_addr` and `r_val`!
+        let r_old = SCRATCH0;
+        let r_new = SCRATCH1;
+        let r_st = SCRATCH2;
+
+        let loop_lbl = self.asm.new_label();
+        self.asm.bind(loop_lbl);
+        self.asm.ldaxr(sz, r_old, r_addr);
+        match op {
+            AtomicRmwOp::Add => self.asm.add_reg(w64, r_new, r_old, r_val),
+            AtomicRmwOp::Sub => self.asm.sub_reg(w64, r_new, r_old, r_val),
+            AtomicRmwOp::And => self.asm.and_reg(w64, r_new, r_old, r_val),
+            AtomicRmwOp::Or => self.asm.orr_reg(w64, r_new, r_old, r_val),
+            AtomicRmwOp::Xor => self.asm.eor_reg(w64, r_new, r_old, r_val),
+            AtomicRmwOp::Xchg => self.asm.mov_reg(w64, r_new, r_val),
+        }
+        self.asm.stlxr(sz, r_st, r_new, r_addr);
+        self.asm.cbnz(false, r_st, loop_lbl);
+
+        if need_spill_pair {
+            self.asm.ldp_post(X0, X1, SP, 16);
+        }
+        self.store_gpr(res, r_old);
+    }
+
+    fn emit_atomic_cas(
+        &mut self,
+        ty: Type,
+        res: Value,
+        addr: Value,
+        expected: Value,
+        desired: Value,
+    ) {
+        let sz = type_size(ty);
+        let w64 = ty == Type::I64;
+        // Save X0, X1, X2, X3? Only X0, X1, X2 (2 pairs = 32 bytes, 16-byte aligned)
+        // so `addr`, `expected`, `desired` can never alias `old`/`status`.
+        self.asm.stp_pre(X0, X1, SP, -32);
+        self.asm.stp_off(X2, X3, SP, 16);
+        self.load_gpr_into(addr, X0);
+        self.load_gpr_into(expected, X1);
+        self.load_gpr_into(desired, X2);
+        match ty {
+            Type::I8 => self.asm.uxtb(X1, X1),
+            Type::I16 => self.asm.uxth(X1, X1),
+            _ => {}
+        }
+
+        let loop_lbl = self.asm.new_label();
+        let done_lbl = self.asm.new_label();
+        self.asm.bind(loop_lbl);
+        self.asm.ldaxr(sz, SCRATCH0, X0);
+        self.asm.cmp_reg(w64, SCRATCH0, X1);
+        self.asm.b_cond(Cond::NE, done_lbl);
+        self.asm.stlxr(sz, SCRATCH1, X2, X0);
+        self.asm.cbnz(false, SCRATCH1, loop_lbl);
+        self.asm.bind(done_lbl);
+
+        self.asm.ldp_off(X2, X3, SP, 16);
+        self.asm.ldp_post(X0, X1, SP, 32);
+        self.store_gpr(res, SCRATCH0);
+    }
+
+    // =========================================================================
+    // Calls & edges
+    // =========================================================================
+
+    fn emit_call_args(&mut self, args: &[Value], sig: &Signature) {
+        // Because `INT_ARGS` (`X0`..`X7`) and `FLOAT_ARGS` (`D0`..`D7`) are never
+        // allocated by the linear scanner, writing them cannot clobber any live value.
+        let mut gi = 0usize;
+        let mut fi = 0usize;
+        for (&v, &t) in args.iter().zip(&sig.params) {
+            if t.is_int() {
+                self.load_gpr_into(v, INT_ARGS[gi]);
+                gi += 1;
+            } else {
+                self.load_fpr_into(v, FLOAT_ARGS[fi]);
+                fi += 1;
+            }
+        }
+    }
+
+    fn emit_call_direct(&mut self, id: FuncId) {
+        let offset = self.asm.pos();
+        self.relocs.push(Reloc { offset, func: id });
+        // 5 patchable instructions + `blr x16`.
+        self.asm.movz(true, X16, 0, 0);
+        self.asm.movk(true, X16, 0, 1);
+        self.asm.movk(true, X16, 0, 2);
+        self.asm.movk(true, X16, 0, 3);
+        self.asm.ldr_off(Size::S64, false, X16, X16, 0, X17);
+        self.asm.blr(X16);
+    }
+
+    fn store_call_result(&mut self, func: &Function, res: &[Value]) {
+        if let Some(&v) = res.first() {
+            if func.value_type(v).is_int() {
+                self.store_gpr(v, X0);
+            } else {
+                self.store_fpr(v, D0);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_after_try_call(
+        &mut self,
+        func: &Function,
+        dests: TryDests,
+        ret_addr: u32,
+        has_ret: bool,
+        ret_ty: Option<Type>,
+        is_internal: bool,
+        next_block: Option<Block>,
+    ) {
+        let d = func.try_dests(dests);
+        let normal_block = d.normal.block;
+        let normal_args = d.normal.args;
+        let pad_block = d.pad.block;
+        let pad_args = d.pad.args;
+
+        // Normal return path.
+        if is_internal && self.pinned_saved {
+            self.asm
+                .ldr_off(Size::S64, false, PINNED_GPR, FP, self.pinned_disp, SCRATCH0);
+        }
+        let normal_params = func.block_params(normal_block);
+        let extra = func.list(normal_args);
+        if has_ret && !extra.is_empty() {
+            // Save return value to `ret_disp` while parallel-moving extra args.
+            if ret_ty.unwrap().is_int() {
+                self.asm.str_off(Size::S64, X0, FP, self.ret_disp, SCRATCH0);
+            } else {
+                self.asm.fstr_off(D0, FP, self.ret_disp, SCRATCH0);
+            }
+            self.emit_parallel_move(func, extra, &normal_params[1..]);
+            let rparam = normal_params[0];
+            if ret_ty.unwrap().is_int() {
+                self.asm
+                    .ldr_off(Size::S64, false, SCRATCH0, FP, self.ret_disp, SCRATCH0);
+                self.store_gpr(rparam, SCRATCH0);
+            } else {
+                self.asm.fldr_off(FSCRATCH0, FP, self.ret_disp, SCRATCH0);
+                self.store_fpr(rparam, FSCRATCH0);
+            }
+        } else if has_ret {
+            let rparam = normal_params[0];
+            if ret_ty.unwrap().is_int() {
+                self.store_gpr(rparam, X0);
+            } else {
+                self.store_fpr(rparam, D0);
+            }
+        } else if !extra.is_empty() {
+            self.emit_parallel_move(func, extra, normal_params);
+        }
+
+        // Jump to normal block (skip if pad is emitted right after and normal isn't next).
+        let skip_pad = self.asm.new_label();
+        self.asm.b(self.labels[normal_block.index()]);
+
+        // Landing pad stub: unwinder jumps here with FP restored, SP unknown,
+        // and all other registers clobbered.
+        let pad_offset = self.asm.pos();
+        self.landing_pads.push((ret_addr, pad_offset));
+        if self.frame > 0 {
+            self.asm.add_offset(SP, FP, -(self.frame as i64), SCRATCH0);
+        } else {
+            self.asm.mov_sp(SP, FP);
+        }
+        if self.pinned_saved {
+            self.asm
+                .ldr_off(Size::S64, false, PINNED_GPR, FP, self.pinned_disp, SCRATCH0);
+        }
+        let pad_params = func.block_params(pad_block);
+        let pargs = func.list(pad_args);
+        if !pargs.is_empty() {
+            self.emit_parallel_move(func, pargs, pad_params);
+        }
+        if next_block != Some(pad_block) {
+            self.asm.b(self.labels[pad_block.index()]);
+        }
+        self.asm.bind(skip_pad);
+    }
+
+    fn emit_edge(
+        &mut self,
+        func: &Function,
+        target: Block,
+        args: ValueList,
+        next_block: Option<Block>,
+    ) {
+        let a = func.list(args);
+        if !a.is_empty() {
+            let params = func.block_params(target);
+            self.emit_parallel_move(func, a, params);
+        }
+        if next_block != Some(target) {
+            self.asm.b(self.labels[target.index()]);
+        }
+    }
+
+    fn emit_parallel_move(&mut self, func: &Function, args: &[Value], params: &[Value]) {
+        self.pm_src.clear();
+        self.pm_dst.clear();
+        for (&a, &p) in args.iter().zip(params) {
+            if a == p {
+                continue;
+            }
+            self.pm_src.push(a);
+            self.pm_dst.push(p);
+        }
+        if self.pm_src.is_empty() {
+            return;
+        }
+        // Check if any source shares a location (register or slot) with any destination.
+        let mut overlap = false;
+        'outer: for &s in &self.pm_src {
+            for &d in &self.pm_dst {
+                if self.same_place(func, s, d) {
+                    overlap = true;
+                    break 'outer;
+                }
+            }
+        }
+        let n = self.pm_src.len();
+        if !overlap {
+            for i in 0..n {
+                let s = self.pm_src[i];
+                let d = self.pm_dst[i];
+                if func.value_type(d).is_int() {
+                    let r = self.load_gpr(s, SCRATCH0);
+                    self.store_gpr(d, r);
+                } else {
+                    let f = self.load_fpr(s, FSCRATCH0);
+                    self.store_fpr(d, f);
+                }
+            }
+        } else {
+            // Stage all sources into the scratch area, then load into destinations.
+            for i in 0..n {
+                let s = self.pm_src[i];
+                let off = self.scratch_disp + (i as i32) * 8;
+                if func.value_type(s).is_int() {
+                    let r = self.load_gpr(s, SCRATCH0);
+                    self.asm.str_off(Size::S64, r, FP, off, SCRATCH1);
+                } else {
+                    let f = self.load_fpr(s, FSCRATCH0);
+                    self.asm.fstr_off(f, FP, off, SCRATCH0);
+                }
+            }
+            for i in 0..n {
+                let d = self.pm_dst[i];
+                let off = self.scratch_disp + (i as i32) * 8;
+                if func.value_type(d).is_int() {
+                    self.asm
+                        .ldr_off(Size::S64, false, SCRATCH0, FP, off, SCRATCH0);
+                    self.store_gpr(d, SCRATCH0);
+                } else {
+                    self.asm.fldr_off(FSCRATCH0, FP, off, SCRATCH0);
+                    self.store_fpr(d, FSCRATCH0);
+                }
+            }
+        }
+    }
+
+    fn same_place(&self, func: &Function, a: Value, b: Value) -> bool {
+        if self.konst[a.index()].is_some() || self.konst[b.index()].is_some() {
+            return false;
+        }
+        if func.value_type(a).is_int() != func.value_type(b).is_int() {
+            return false;
+        }
+        if func.value_type(a).is_int() {
+            match (self.gpr_of(a), self.gpr_of(b)) {
+                (Some(ra), Some(rb)) => ra == rb,
+                (None, None) => self.disp[a.index()] == self.disp[b.index()],
+                _ => false,
+            }
+        } else {
+            match (self.fpr_of(a), self.fpr_of(b)) {
+                (Some(fa), Some(fb)) => fa == fb,
+                (None, None) => self.disp[a.index()] == self.disp[b.index()],
+                _ => false,
+            }
+        }
+    }
+}
+
+fn crosses(points: &[u32], lo: u32, hi: u32) -> bool {
+    let i = points.partition_point(|&p| p <= lo);
+    points.get(i).is_some_and(|&p| p < hi)
+}
+
+fn type_size(t: Type) -> Size {
+    match t {
+        Type::I8 => Size::S8,
+        Type::I16 => Size::S16,
+        Type::I32 => Size::S32,
+        Type::I64 | Type::F64 => Size::S64,
+    }
+}
+
+fn int_cond(cc: IntCC) -> Cond {
+    match cc {
+        IntCC::Eq => Cond::EQ,
+        IntCC::Ne => Cond::NE,
+        IntCC::Slt => Cond::LT,
+        IntCC::Sge => Cond::GE,
+        IntCC::Sgt => Cond::GT,
+        IntCC::Sle => Cond::LE,
+        IntCC::Ult => Cond::LO,
+        IntCC::Uge => Cond::HS,
+        IntCC::Ugt => Cond::HI,
+        IntCC::Ule => Cond::LS,
+    }
+}
+
+fn float_cond(cc: FloatCC) -> Cond {
+    match cc {
+        FloatCC::Eq => Cond::EQ,
+        FloatCC::Ne => Cond::NE,
+        FloatCC::Lt => Cond::MI,
+        FloatCC::Le => Cond::LS,
+        FloatCC::Gt => Cond::GT,
+        FloatCC::Ge => Cond::GE,
+        FloatCC::Ordered => Cond::VC,
+        FloatCC::Unordered => Cond::VS,
+    }
+}
+
+fn is_pure(inst: &InstData) -> bool {
+    match *inst {
+        InstData::Iconst { .. }
+        | InstData::F64const { .. }
+        | InstData::Unary { .. }
+        | InstData::Overflow { .. }
+        | InstData::Icmp { .. }
+        | InstData::Fcmp { .. }
+        | InstData::Select { .. }
+        | InstData::StackAddr { .. }
+        | InstData::GetFramePointer
+        | InstData::GetStackPointer => true,
+        InstData::Binary { op, .. } => !matches!(
+            op,
+            BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem
+        ),
+        InstData::Convert { op, .. } => op != ConvertOp::FcvtToSint,
+        _ => false,
+    }
+}
+
+fn for_each_target_block(func: &Function, inst: Inst, mut f: impl FnMut(Block)) {
+    match *func.inst(inst) {
+        InstData::Jump { dest } => f(dest.block),
+        InstData::Brif {
+            then_dest,
+            else_dest,
+            ..
+        } => {
+            f(then_dest.block);
+            f(else_dest.block);
+        }
+        InstData::BrTable { table, .. } => {
+            let jt = func.jump_table(table);
+            f(jt.default.block);
+            for t in &jt.targets {
+                f(t.block);
+            }
+        }
+        InstData::TryCall { dests, .. } | InstData::TryCallIndirect { dests, .. } => {
+            let d = func.try_dests(dests);
+            f(d.normal.block);
+            f(d.pad.block);
+        }
+        _ => {}
+    }
+}

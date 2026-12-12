@@ -1,0 +1,1211 @@
+//! A small AArch64 (ARMv8.0-A) encoder: the instructions the code generator
+//! emits and nothing else.
+//!
+//! Every instruction is a 32-bit little-endian word. Labels are patched in one
+//! pass at `finish()`.
+
+/// An integer register (`0..=30`, or `31` for `SP`/`XZR` depending on the
+/// instruction).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Gpr(pub(crate) u8);
+
+pub(crate) const X0: Gpr = Gpr(0);
+pub(crate) const X1: Gpr = Gpr(1);
+pub(crate) const X2: Gpr = Gpr(2);
+pub(crate) const X3: Gpr = Gpr(3);
+pub(crate) const X4: Gpr = Gpr(4);
+pub(crate) const X5: Gpr = Gpr(5);
+pub(crate) const X6: Gpr = Gpr(6);
+pub(crate) const X7: Gpr = Gpr(7);
+pub(crate) const X8: Gpr = Gpr(8);
+pub(crate) const X9: Gpr = Gpr(9);
+pub(crate) const X10: Gpr = Gpr(10);
+pub(crate) const X11: Gpr = Gpr(11);
+pub(crate) const X12: Gpr = Gpr(12);
+pub(crate) const X13: Gpr = Gpr(13);
+pub(crate) const X14: Gpr = Gpr(14);
+pub(crate) const X15: Gpr = Gpr(15);
+pub(crate) const X16: Gpr = Gpr(16);
+pub(crate) const X17: Gpr = Gpr(17);
+// x18 is platform-reserved on macOS and Windows ARM64: never allocated.
+pub(crate) const X19: Gpr = Gpr(19);
+pub(crate) const X20: Gpr = Gpr(20);
+pub(crate) const X21: Gpr = Gpr(21);
+pub(crate) const X22: Gpr = Gpr(22);
+pub(crate) const X23: Gpr = Gpr(23);
+pub(crate) const X24: Gpr = Gpr(24);
+pub(crate) const X25: Gpr = Gpr(25);
+pub(crate) const X26: Gpr = Gpr(26);
+pub(crate) const X27: Gpr = Gpr(27);
+pub(crate) const X28: Gpr = Gpr(28);
+pub(crate) const FP: Gpr = Gpr(29);
+pub(crate) const LR: Gpr = Gpr(30);
+pub(crate) const SP: Gpr = Gpr(31);
+pub(crate) const XZR: Gpr = Gpr(31);
+
+/// A floating-point / SIMD register (`d0`..`d31`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Fpr(pub(crate) u8);
+
+pub(crate) const D0: Fpr = Fpr(0);
+pub(crate) const D1: Fpr = Fpr(1);
+pub(crate) const D2: Fpr = Fpr(2);
+pub(crate) const D3: Fpr = Fpr(3);
+pub(crate) const D4: Fpr = Fpr(4);
+pub(crate) const D5: Fpr = Fpr(5);
+pub(crate) const D6: Fpr = Fpr(6);
+pub(crate) const D7: Fpr = Fpr(7);
+pub(crate) const D8: Fpr = Fpr(8);
+pub(crate) const D9: Fpr = Fpr(9);
+pub(crate) const D10: Fpr = Fpr(10);
+pub(crate) const D11: Fpr = Fpr(11);
+pub(crate) const D12: Fpr = Fpr(12);
+pub(crate) const D13: Fpr = Fpr(13);
+pub(crate) const D14: Fpr = Fpr(14);
+pub(crate) const D15: Fpr = Fpr(15);
+pub(crate) const D16: Fpr = Fpr(16);
+pub(crate) const D17: Fpr = Fpr(17);
+pub(crate) const D18: Fpr = Fpr(18);
+pub(crate) const D19: Fpr = Fpr(19);
+pub(crate) const D20: Fpr = Fpr(20);
+pub(crate) const D21: Fpr = Fpr(21);
+pub(crate) const D22: Fpr = Fpr(22);
+pub(crate) const D23: Fpr = Fpr(23);
+pub(crate) const D24: Fpr = Fpr(24);
+pub(crate) const D25: Fpr = Fpr(25);
+pub(crate) const D26: Fpr = Fpr(26);
+pub(crate) const D27: Fpr = Fpr(27);
+pub(crate) const D28: Fpr = Fpr(28);
+pub(crate) const D29: Fpr = Fpr(29);
+pub(crate) const D30: Fpr = Fpr(30);
+pub(crate) const D31: Fpr = Fpr(31);
+
+/// Access width for loads, stores, and atomics.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum Size {
+    S8 = 0,
+    S16 = 1,
+    S32 = 2,
+    S64 = 3,
+}
+
+impl Size {
+    pub(crate) fn bytes(self) -> u32 {
+        1 << (self as u32)
+    }
+}
+
+/// AArch64 condition codes. Inverting flips the low bit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Cond(pub(crate) u8);
+
+impl Cond {
+    pub(crate) const EQ: Cond = Cond(0x0);
+    pub(crate) const NE: Cond = Cond(0x1);
+    pub(crate) const HS: Cond = Cond(0x2); // unsigned >= (CS)
+    pub(crate) const LO: Cond = Cond(0x3); // unsigned <  (CC)
+    pub(crate) const MI: Cond = Cond(0x4); // negative / float <
+    pub(crate) const VS: Cond = Cond(0x6); // overflow / float unordered
+    pub(crate) const VC: Cond = Cond(0x7); // no overflow / float ordered
+    pub(crate) const HI: Cond = Cond(0x8); // unsigned >
+    pub(crate) const LS: Cond = Cond(0x9); // unsigned <= / float <=
+    pub(crate) const GE: Cond = Cond(0xa); // signed >= / float >=
+    pub(crate) const LT: Cond = Cond(0xb); // signed <
+    pub(crate) const GT: Cond = Cond(0xc); // signed > / float >
+    pub(crate) const LE: Cond = Cond(0xd); // signed <=
+
+    #[inline]
+    pub(crate) const fn invert(self) -> Cond {
+        Cond(self.0 ^ 1)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Label(u32);
+
+#[derive(Clone, Copy, Debug)]
+enum FixupKind {
+    /// 26-bit word-offset branch (`b`, `bl`).
+    B26,
+    /// 19-bit word-offset branch (`b.cond`, `cbz`, `cbnz`).
+    B19,
+    /// 21-bit byte-offset `adr`.
+    Adr21,
+    /// 32-bit signed byte offset from `base` (for jump tables).
+    TableEntry { base: u32 },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Fixup {
+    at: u32,
+    target: Label,
+    kind: FixupKind,
+}
+
+#[derive(Default)]
+pub(crate) struct Asm {
+    code: Vec<u8>,
+    labels: Vec<Option<u32>>,
+    fixups: Vec<Fixup>,
+}
+
+#[inline]
+const fn sf(w64: bool) -> u32 {
+    if w64 { 1 << 31 } else { 0 }
+}
+
+impl Asm {
+    pub(crate) fn clear(&mut self) {
+        self.code.clear();
+        self.labels.clear();
+        self.fixups.clear();
+    }
+
+    #[inline]
+    pub(crate) fn pos(&self) -> u32 {
+        self.code.len() as u32
+    }
+
+    #[inline]
+    pub(crate) fn emit(&mut self, inst: u32) {
+        self.code.extend_from_slice(&inst.to_le_bytes());
+    }
+
+    pub(crate) fn new_label(&mut self) -> Label {
+        let id = self.labels.len() as u32;
+        self.labels.push(None);
+        Label(id)
+    }
+
+    pub(crate) fn bind(&mut self, label: Label) {
+        debug_assert!(self.labels[label.0 as usize].is_none());
+        self.labels[label.0 as usize] = Some(self.pos());
+    }
+
+    /// Patches all label fixups and copies the finished code into `out`.
+    pub(crate) fn finish_into(&mut self, out: &mut Vec<u8>) -> Result<(), crate::Error> {
+        for &f in &self.fixups {
+            let target = self.labels[f.target.0 as usize].expect("unbound label");
+            let at = f.at as usize;
+            match f.kind {
+                FixupKind::B26 => {
+                    let diff = (target as i64 - f.at as i64) >> 2;
+                    if !(-(1 << 25)..(1 << 25)).contains(&diff) {
+                        return Err(crate::Error::Unsupported(
+                            "branch target out of 26-bit range".into(),
+                        ));
+                    }
+                    let mut w = u32::from_le_bytes(self.code[at..at + 4].try_into().unwrap());
+                    w |= (diff as u32) & 0x03ff_ffff;
+                    self.code[at..at + 4].copy_from_slice(&w.to_le_bytes());
+                }
+                FixupKind::B19 => {
+                    let diff = (target as i64 - f.at as i64) >> 2;
+                    if !(-(1 << 18)..(1 << 18)).contains(&diff) {
+                        return Err(crate::Error::Unsupported(
+                            "conditional branch target out of 19-bit range".into(),
+                        ));
+                    }
+                    let mut w = u32::from_le_bytes(self.code[at..at + 4].try_into().unwrap());
+                    w |= ((diff as u32) & 0x7ffff) << 5;
+                    self.code[at..at + 4].copy_from_slice(&w.to_le_bytes());
+                }
+                FixupKind::Adr21 => {
+                    let diff = target as i64 - f.at as i64;
+                    if !(-(1 << 20)..(1 << 20)).contains(&diff) {
+                        return Err(crate::Error::Unsupported(
+                            "adr target out of 21-bit range".into(),
+                        ));
+                    }
+                    let u = diff as u32;
+                    let mut w = u32::from_le_bytes(self.code[at..at + 4].try_into().unwrap());
+                    w |= ((u & 3) << 29) | (((u >> 2) & 0x7ffff) << 5);
+                    self.code[at..at + 4].copy_from_slice(&w.to_le_bytes());
+                }
+                FixupKind::TableEntry { base } => {
+                    let diff = (target as i64 - base as i64) as i32;
+                    self.code[at..at + 4].copy_from_slice(&diff.to_le_bytes());
+                }
+            }
+        }
+        out.clear();
+        out.extend_from_slice(&self.code);
+        Ok(())
+    }
+
+    // ---- Integer add / sub ----
+
+    #[inline]
+    pub(crate) fn add_reg(&mut self, w64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(
+            sf(w64) | 0x0b00_0000 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn adds_reg(&mut self, w64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(
+            sf(w64) | 0x2b00_0000 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn sub_reg(&mut self, w64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(
+            sf(w64) | 0x4b00_0000 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn subs_reg(&mut self, w64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(
+            sf(w64) | 0x6b00_0000 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn add_imm(&mut self, w64: bool, rd: Gpr, rn: Gpr, imm12: u32, shift12: bool) {
+        debug_assert!(imm12 < 4096);
+        let sh = if shift12 { 1 << 22 } else { 0 };
+        self.emit(sf(w64) | 0x1100_0000 | sh | (imm12 << 10) | ((rn.0 as u32) << 5) | rd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn adds_imm(&mut self, w64: bool, rd: Gpr, rn: Gpr, imm12: u32, shift12: bool) {
+        debug_assert!(imm12 < 4096);
+        let sh = if shift12 { 1 << 22 } else { 0 };
+        self.emit(sf(w64) | 0x3100_0000 | sh | (imm12 << 10) | ((rn.0 as u32) << 5) | rd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn sub_imm(&mut self, w64: bool, rd: Gpr, rn: Gpr, imm12: u32, shift12: bool) {
+        debug_assert!(imm12 < 4096);
+        let sh = if shift12 { 1 << 22 } else { 0 };
+        self.emit(sf(w64) | 0x5100_0000 | sh | (imm12 << 10) | ((rn.0 as u32) << 5) | rd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn subs_imm(&mut self, w64: bool, rd: Gpr, rn: Gpr, imm12: u32, shift12: bool) {
+        debug_assert!(imm12 < 4096);
+        let sh = if shift12 { 1 << 22 } else { 0 };
+        self.emit(sf(w64) | 0x7100_0000 | sh | (imm12 << 10) | ((rn.0 as u32) << 5) | rd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn cmp_reg(&mut self, w64: bool, rn: Gpr, rm: Gpr) {
+        self.subs_reg(w64, XZR, rn, rm);
+    }
+
+    #[inline]
+    pub(crate) fn cmp_imm(&mut self, w64: bool, rn: Gpr, imm12: u32) {
+        self.subs_imm(w64, XZR, rn, imm12, false);
+    }
+
+    #[inline]
+    pub(crate) fn cmn_imm(&mut self, w64: bool, rn: Gpr, imm12: u32) {
+        self.adds_imm(w64, XZR, rn, imm12, false);
+    }
+
+    #[inline]
+    pub(crate) fn neg(&mut self, w64: bool, rd: Gpr, rm: Gpr) {
+        self.sub_reg(w64, rd, XZR, rm);
+    }
+
+    // ---- Logical ----
+
+    #[inline]
+    pub(crate) fn and_reg(&mut self, w64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(
+            sf(w64) | 0x0a00_0000 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn orr_reg(&mut self, w64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(
+            sf(w64) | 0x2a00_0000 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn eor_reg(&mut self, w64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(
+            sf(w64) | 0x4a00_0000 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn mvn(&mut self, w64: bool, rd: Gpr, rm: Gpr) {
+        // ORN rd, xzr, rm
+        self.emit(sf(w64) | 0x2a20_03e0 | ((rm.0 as u32) << 16) | rd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn and_imm_raw(&mut self, w64: bool, rd: Gpr, rn: Gpr, n: u8, immr: u8, imms: u8) {
+        self.emit(
+            sf(w64)
+                | 0x1200_0000
+                | ((n as u32) << 22)
+                | ((immr as u32) << 16)
+                | ((imms as u32) << 10)
+                | ((rn.0 as u32) << 5)
+                | rd.0 as u32,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn orr_imm_raw(&mut self, w64: bool, rd: Gpr, rn: Gpr, n: u8, immr: u8, imms: u8) {
+        self.emit(
+            sf(w64)
+                | 0x3200_0000
+                | ((n as u32) << 22)
+                | ((immr as u32) << 16)
+                | ((imms as u32) << 10)
+                | ((rn.0 as u32) << 5)
+                | rd.0 as u32,
+        );
+    }
+
+    // ---- Moves & immediates ----
+
+    /// `mov rd, rm` for general registers (not SP).
+    #[inline]
+    pub(crate) fn mov_reg(&mut self, w64: bool, rd: Gpr, rm: Gpr) {
+        if w64 && rd == rm {
+            return;
+        }
+        self.orr_reg(w64, rd, XZR, rm);
+    }
+
+    /// `mov rd, rn` where either register may be `SP`.
+    #[inline]
+    pub(crate) fn mov_sp(&mut self, rd: Gpr, rn: Gpr) {
+        self.add_imm(true, rd, rn, 0, false);
+    }
+
+    #[inline]
+    pub(crate) fn movz(&mut self, w64: bool, rd: Gpr, imm16: u16, hw: u8) {
+        self.emit(
+            sf(w64) | 0x5280_0000 | ((hw as u32) << 21) | ((imm16 as u32) << 5) | rd.0 as u32,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn movn(&mut self, w64: bool, rd: Gpr, imm16: u16, hw: u8) {
+        self.emit(
+            sf(w64) | 0x1280_0000 | ((hw as u32) << 21) | ((imm16 as u32) << 5) | rd.0 as u32,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn movk(&mut self, w64: bool, rd: Gpr, imm16: u16, hw: u8) {
+        self.emit(
+            sf(w64) | 0x7280_0000 | ((hw as u32) << 21) | ((imm16 as u32) << 5) | rd.0 as u32,
+        );
+    }
+
+    /// Materializes any 64-bit constant into `rd` in 1..=4 instructions.
+    pub(crate) fn mov_imm64(&mut self, rd: Gpr, val: u64) {
+        if let Some((n, immr, imms)) = encode_logical_imm(true, val) {
+            self.orr_imm_raw(true, rd, XZR, n, immr, imms);
+            return;
+        }
+        let chunks = [
+            val as u16,
+            (val >> 16) as u16,
+            (val >> 32) as u16,
+            (val >> 48) as u16,
+        ];
+        let zeros = chunks.iter().filter(|&&c| c == 0).count();
+        let ones = chunks.iter().filter(|&&c| c == 0xffff).count();
+        if ones > zeros {
+            let mut first = true;
+            for (i, &c) in chunks.iter().enumerate() {
+                if c != 0xffff {
+                    if first {
+                        self.movn(true, rd, !c, i as u8);
+                        first = false;
+                    } else {
+                        self.movk(true, rd, c, i as u8);
+                    }
+                }
+            }
+            if first {
+                self.movn(true, rd, 0, 0);
+            }
+        } else {
+            let mut first = true;
+            for (i, &c) in chunks.iter().enumerate() {
+                if c != 0 {
+                    if first {
+                        self.movz(true, rd, c, i as u8);
+                        first = false;
+                    } else {
+                        self.movk(true, rd, c, i as u8);
+                    }
+                }
+            }
+            if first {
+                self.movz(true, rd, 0, 0);
+            }
+        }
+    }
+
+    /// Materializes a 32-bit constant into `wd` (zeroing the upper 32 bits).
+    pub(crate) fn mov_imm32(&mut self, rd: Gpr, val: u32) {
+        let lo = val as u16;
+        let hi = (val >> 16) as u16;
+        if hi == 0 {
+            self.movz(false, rd, lo, 0);
+        } else if lo == 0 {
+            self.movz(false, rd, hi, 1);
+        } else if hi == 0xffff {
+            self.movn(false, rd, !lo, 0);
+        } else if let Some((n, immr, imms)) = encode_logical_imm(false, val as u64) {
+            self.orr_imm_raw(false, rd, XZR, n, immr, imms);
+        } else {
+            self.movz(false, rd, lo, 0);
+            self.movk(false, rd, hi, 1);
+        }
+    }
+
+    /// Adds a signed byte offset to `rn` into `rd` (`rn` may be `SP` or `FP`).
+    /// Uses `scratch` if the offset does not fit in a single `add`/`sub` imm.
+    pub(crate) fn add_offset(&mut self, rd: Gpr, rn: Gpr, offset: i64, scratch: Gpr) {
+        if offset == 0 {
+            if rd != rn {
+                self.mov_sp(rd, rn);
+            }
+            return;
+        }
+        let abs = offset.unsigned_abs();
+        if abs < 4096 {
+            if offset > 0 {
+                self.add_imm(true, rd, rn, abs as u32, false);
+            } else {
+                self.sub_imm(true, rd, rn, abs as u32, false);
+            }
+        } else if abs < (4096 << 12) && (abs & 0xfff) == 0 {
+            if offset > 0 {
+                self.add_imm(true, rd, rn, (abs >> 12) as u32, true);
+            } else {
+                self.sub_imm(true, rd, rn, (abs >> 12) as u32, true);
+            }
+        } else if abs < (4096 << 12) {
+            // Two-step add/sub: high 12 bits then low 12 bits.
+            let hi = (abs >> 12) as u32;
+            let lo = (abs & 0xfff) as u32;
+            if offset > 0 {
+                self.add_imm(true, rd, rn, hi, true);
+                self.add_imm(true, rd, rd, lo, false);
+            } else {
+                self.sub_imm(true, rd, rn, hi, true);
+                self.sub_imm(true, rd, rd, lo, false);
+            }
+        } else {
+            self.mov_imm64(scratch, offset as u64);
+            // Note: `add_reg` does not accept SP as rn; callers with SP use
+            // frame sizes < 16 MiB which hit the two-step branch above.
+            self.add_reg(true, rd, rn, scratch);
+        }
+    }
+
+    // ---- Multiply / Divide ----
+
+    #[inline]
+    pub(crate) fn mul(&mut self, w64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(
+            sf(w64) | 0x1b00_7c00 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn msub(&mut self, w64: bool, rd: Gpr, rn: Gpr, rm: Gpr, ra: Gpr) {
+        self.emit(
+            sf(w64)
+                | 0x1b00_8000
+                | ((rm.0 as u32) << 16)
+                | ((ra.0 as u32) << 10)
+                | ((rn.0 as u32) << 5)
+                | rd.0 as u32,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn smull(&mut self, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(0x9b20_7c00 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn smulh(&mut self, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(0x9b40_7c00 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn sdiv(&mut self, w64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(
+            sf(w64) | 0x1ac0_0c00 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn udiv(&mut self, w64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(
+            sf(w64) | 0x1ac0_0800 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32,
+        );
+    }
+
+    // ---- Shifts & Extensions ----
+
+    #[inline]
+    pub(crate) fn lslv(&mut self, w64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(
+            sf(w64) | 0x1ac0_2000 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn lsrv(&mut self, w64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(
+            sf(w64) | 0x1ac0_2400 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn asrv(&mut self, w64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(
+            sf(w64) | 0x1ac0_2800 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32,
+        );
+    }
+
+    #[inline]
+    fn ubfm(&mut self, w64: bool, rd: Gpr, rn: Gpr, immr: u8, imms: u8) {
+        let n = if w64 { 1 << 22 } else { 0 };
+        self.emit(
+            sf(w64)
+                | 0x5300_0000
+                | n
+                | ((immr as u32) << 16)
+                | ((imms as u32) << 10)
+                | ((rn.0 as u32) << 5)
+                | rd.0 as u32,
+        );
+    }
+
+    #[inline]
+    fn sbfm(&mut self, w64: bool, rd: Gpr, rn: Gpr, immr: u8, imms: u8) {
+        let n = if w64 { 1 << 22 } else { 0 };
+        self.emit(
+            sf(w64)
+                | 0x1300_0000
+                | n
+                | ((immr as u32) << 16)
+                | ((imms as u32) << 10)
+                | ((rn.0 as u32) << 5)
+                | rd.0 as u32,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn asr_imm(&mut self, w64: bool, rd: Gpr, rn: Gpr, shift: u8) {
+        let bits = if w64 { 64 } else { 32 };
+        let s = shift & (bits - 1);
+        if s == 0 {
+            self.mov_reg(w64, rd, rn);
+        } else {
+            self.sbfm(w64, rd, rn, s, bits - 1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn uxtb(&mut self, rd: Gpr, rn: Gpr) {
+        self.ubfm(false, rd, rn, 0, 7);
+    }
+
+    #[inline]
+    pub(crate) fn uxth(&mut self, rd: Gpr, rn: Gpr) {
+        self.ubfm(false, rd, rn, 0, 15);
+    }
+
+    #[inline]
+    pub(crate) fn sxtb(&mut self, w64: bool, rd: Gpr, rn: Gpr) {
+        self.sbfm(w64, rd, rn, 0, 7);
+    }
+
+    #[inline]
+    pub(crate) fn sxth(&mut self, w64: bool, rd: Gpr, rn: Gpr) {
+        self.sbfm(w64, rd, rn, 0, 15);
+    }
+
+    #[inline]
+    pub(crate) fn sxtw(&mut self, rd: Gpr, rn: Gpr) {
+        self.sbfm(true, rd, rn, 0, 31);
+    }
+
+    // ---- Conditional select ----
+
+    #[inline]
+    pub(crate) fn cset(&mut self, w64: bool, rd: Gpr, cc: Cond) {
+        let inv = cc.invert().0 as u32;
+        self.emit(sf(w64) | 0x1a9f_07e0 | (inv << 12) | rd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn csel(&mut self, w64: bool, rd: Gpr, rn: Gpr, rm: Gpr, cc: Cond) {
+        self.emit(
+            sf(w64)
+                | 0x1a80_0000
+                | ((rm.0 as u32) << 16)
+                | ((cc.0 as u32) << 12)
+                | ((rn.0 as u32) << 5)
+                | rd.0 as u32,
+        );
+    }
+
+    // ---- Memory ----
+
+    /// Loads `size` bytes from `[rn + offset]` into `rt`, optionally sign-extending
+    /// to 64-bit (`signed && size != S64`). Uses `scratch` if `offset` does not
+    /// fit in `ldr` (unsigned scaled) or `ldur` (signed 9-bit).
+    pub(crate) fn ldr_off(
+        &mut self,
+        size: Size,
+        signed: bool,
+        rt: Gpr,
+        rn: Gpr,
+        offset: i32,
+        scratch: Gpr,
+    ) {
+        let sz = size as u32;
+        let opc: u32 = if signed && size != Size::S64 { 2 } else { 1 };
+        let scale = size.bytes() as i32;
+        if offset >= 0 && (offset % scale) == 0 && (offset / scale) < 4096 {
+            let imm12 = (offset / scale) as u32;
+            self.emit(
+                (sz << 30)
+                    | 0x3900_0000
+                    | (opc << 22)
+                    | (imm12 << 10)
+                    | ((rn.0 as u32) << 5)
+                    | rt.0 as u32,
+            );
+        } else if (-256..=255).contains(&offset) {
+            let imm9 = (offset as u32) & 0x1ff;
+            self.emit(
+                (sz << 30)
+                    | 0x3800_0000
+                    | (opc << 22)
+                    | (imm9 << 12)
+                    | ((rn.0 as u32) << 5)
+                    | rt.0 as u32,
+            );
+        } else {
+            self.add_offset(scratch, rn, offset as i64, scratch);
+            self.emit(
+                (sz << 30) | 0x3900_0000 | (opc << 22) | ((scratch.0 as u32) << 5) | rt.0 as u32,
+            );
+        }
+    }
+
+    /// Stores `size` bytes from `rt` to `[rn + offset]`.
+    pub(crate) fn str_off(&mut self, size: Size, rt: Gpr, rn: Gpr, offset: i32, scratch: Gpr) {
+        let sz = size as u32;
+        let scale = size.bytes() as i32;
+        if offset >= 0 && (offset % scale) == 0 && (offset / scale) < 4096 {
+            let imm12 = (offset / scale) as u32;
+            self.emit(
+                (sz << 30) | 0x3900_0000 | (imm12 << 10) | ((rn.0 as u32) << 5) | rt.0 as u32,
+            );
+        } else if (-256..=255).contains(&offset) {
+            let imm9 = (offset as u32) & 0x1ff;
+            self.emit((sz << 30) | 0x3800_0000 | (imm9 << 12) | ((rn.0 as u32) << 5) | rt.0 as u32);
+        } else {
+            self.add_offset(scratch, rn, offset as i64, scratch);
+            self.emit((sz << 30) | 0x3900_0000 | ((scratch.0 as u32) << 5) | rt.0 as u32);
+        }
+    }
+
+    /// Register-offset load: `ldr rt, [rn, rm (, lsl #size)]`.
+    pub(crate) fn ldr_reg(
+        &mut self,
+        size: Size,
+        signed: bool,
+        rt: Gpr,
+        rn: Gpr,
+        rm: Gpr,
+        scaled: bool,
+    ) {
+        let sz = size as u32;
+        let opc: u32 = if signed && size != Size::S64 { 2 } else { 1 };
+        let s = if scaled { 1 << 12 } else { 0 };
+        self.emit(
+            (sz << 30)
+                | 0x3820_6800
+                | (opc << 22)
+                | ((rm.0 as u32) << 16)
+                | s
+                | ((rn.0 as u32) << 5)
+                | rt.0 as u32,
+        );
+    }
+
+    /// `stp rt1, rt2, [rn, #offset]!` (64-bit, pre-indexed, `offset` multiple of 8 in -512..=504).
+    #[inline]
+    pub(crate) fn stp_pre(&mut self, rt1: Gpr, rt2: Gpr, rn: Gpr, offset: i32) {
+        debug_assert!(offset % 8 == 0 && (-512..=504).contains(&offset));
+        let imm7 = ((offset / 8) as u32) & 0x7f;
+        self.emit(
+            0xa980_0000
+                | (imm7 << 15)
+                | ((rt2.0 as u32) << 10)
+                | ((rn.0 as u32) << 5)
+                | rt1.0 as u32,
+        );
+    }
+
+    /// `ldp rt1, rt2, [rn], #offset` (64-bit, post-indexed, `offset` multiple of 8 in -512..=504).
+    #[inline]
+    pub(crate) fn ldp_post(&mut self, rt1: Gpr, rt2: Gpr, rn: Gpr, offset: i32) {
+        debug_assert!(offset % 8 == 0 && (-512..=504).contains(&offset));
+        let imm7 = ((offset / 8) as u32) & 0x7f;
+        self.emit(
+            0xa8c0_0000
+                | (imm7 << 15)
+                | ((rt2.0 as u32) << 10)
+                | ((rn.0 as u32) << 5)
+                | rt1.0 as u32,
+        );
+    }
+
+    /// `stp rt1, rt2, [rn, #offset]` (64-bit, signed offset multiple of 8 in -512..=504).
+    #[inline]
+    pub(crate) fn stp_off(&mut self, rt1: Gpr, rt2: Gpr, rn: Gpr, offset: i32) {
+        debug_assert!(offset % 8 == 0 && (-512..=504).contains(&offset));
+        let imm7 = ((offset / 8) as u32) & 0x7f;
+        self.emit(
+            0xa900_0000
+                | (imm7 << 15)
+                | ((rt2.0 as u32) << 10)
+                | ((rn.0 as u32) << 5)
+                | rt1.0 as u32,
+        );
+    }
+
+    /// `ldp rt1, rt2, [rn, #offset]` (64-bit, signed offset multiple of 8 in -512..=504).
+    #[inline]
+    pub(crate) fn ldp_off(&mut self, rt1: Gpr, rt2: Gpr, rn: Gpr, offset: i32) {
+        debug_assert!(offset % 8 == 0 && (-512..=504).contains(&offset));
+        let imm7 = ((offset / 8) as u32) & 0x7f;
+        self.emit(
+            0xa940_0000
+                | (imm7 << 15)
+                | ((rt2.0 as u32) << 10)
+                | ((rn.0 as u32) << 5)
+                | rt1.0 as u32,
+        );
+    }
+
+    // ---- Float memory & arithmetic (`f64`) ----
+
+    pub(crate) fn fldr_off(&mut self, dt: Fpr, rn: Gpr, offset: i32, scratch: Gpr) {
+        if offset >= 0 && (offset % 8) == 0 && (offset / 8) < 4096 {
+            let imm12 = (offset / 8) as u32;
+            self.emit(0xfd40_0000 | (imm12 << 10) | ((rn.0 as u32) << 5) | dt.0 as u32);
+        } else if (-256..=255).contains(&offset) {
+            let imm9 = (offset as u32) & 0x1ff;
+            self.emit(0xfc40_0000 | (imm9 << 12) | ((rn.0 as u32) << 5) | dt.0 as u32);
+        } else {
+            self.add_offset(scratch, rn, offset as i64, scratch);
+            self.emit(0xfd40_0000 | ((scratch.0 as u32) << 5) | dt.0 as u32);
+        }
+    }
+
+    pub(crate) fn fstr_off(&mut self, dt: Fpr, rn: Gpr, offset: i32, scratch: Gpr) {
+        if offset >= 0 && (offset % 8) == 0 && (offset / 8) < 4096 {
+            let imm12 = (offset / 8) as u32;
+            self.emit(0xfd00_0000 | (imm12 << 10) | ((rn.0 as u32) << 5) | dt.0 as u32);
+        } else if (-256..=255).contains(&offset) {
+            let imm9 = (offset as u32) & 0x1ff;
+            self.emit(0xfc00_0000 | (imm9 << 12) | ((rn.0 as u32) << 5) | dt.0 as u32);
+        } else {
+            self.add_offset(scratch, rn, offset as i64, scratch);
+            self.emit(0xfd00_0000 | ((scratch.0 as u32) << 5) | dt.0 as u32);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn fadd(&mut self, dd: Fpr, dn: Fpr, dm: Fpr) {
+        self.emit(0x1e60_2800 | ((dm.0 as u32) << 16) | ((dn.0 as u32) << 5) | dd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn fsub(&mut self, dd: Fpr, dn: Fpr, dm: Fpr) {
+        self.emit(0x1e60_3800 | ((dm.0 as u32) << 16) | ((dn.0 as u32) << 5) | dd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn fmul(&mut self, dd: Fpr, dn: Fpr, dm: Fpr) {
+        self.emit(0x1e60_0800 | ((dm.0 as u32) << 16) | ((dn.0 as u32) << 5) | dd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn fdiv(&mut self, dd: Fpr, dn: Fpr, dm: Fpr) {
+        self.emit(0x1e60_1800 | ((dm.0 as u32) << 16) | ((dn.0 as u32) << 5) | dd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn fmov_reg(&mut self, dd: Fpr, dn: Fpr) {
+        if dd == dn {
+            return;
+        }
+        self.emit(0x1e60_4000 | ((dn.0 as u32) << 5) | dd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn fabs(&mut self, dd: Fpr, dn: Fpr) {
+        self.emit(0x1e60_c000 | ((dn.0 as u32) << 5) | dd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn fneg(&mut self, dd: Fpr, dn: Fpr) {
+        self.emit(0x1e61_4000 | ((dn.0 as u32) << 5) | dd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn fsqrt(&mut self, dd: Fpr, dn: Fpr) {
+        self.emit(0x1e61_c000 | ((dn.0 as u32) << 5) | dd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn frintn(&mut self, dd: Fpr, dn: Fpr) {
+        self.emit(0x1e64_4000 | ((dn.0 as u32) << 5) | dd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn frintp(&mut self, dd: Fpr, dn: Fpr) {
+        self.emit(0x1e64_c000 | ((dn.0 as u32) << 5) | dd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn frintm(&mut self, dd: Fpr, dn: Fpr) {
+        self.emit(0x1e65_4000 | ((dn.0 as u32) << 5) | dd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn frintz(&mut self, dd: Fpr, dn: Fpr) {
+        self.emit(0x1e65_c000 | ((dn.0 as u32) << 5) | dd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn fcmp(&mut self, dn: Fpr, dm: Fpr) {
+        self.emit(0x1e60_2000 | ((dm.0 as u32) << 16) | ((dn.0 as u32) << 5));
+    }
+
+    #[inline]
+    pub(crate) fn fcsel(&mut self, dd: Fpr, dn: Fpr, dm: Fpr, cc: Cond) {
+        self.emit(
+            0x1e60_0c00
+                | ((dm.0 as u32) << 16)
+                | ((cc.0 as u32) << 12)
+                | ((dn.0 as u32) << 5)
+                | dd.0 as u32,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn fmov_from_gpr(&mut self, dd: Fpr, rn: Gpr) {
+        self.emit(0x9e67_0000 | ((rn.0 as u32) << 5) | dd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn fmov_to_gpr(&mut self, rd: Gpr, dn: Fpr) {
+        self.emit(0x9e66_0000 | ((dn.0 as u32) << 5) | rd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn scvtf(&mut self, w64: bool, dd: Fpr, rn: Gpr) {
+        self.emit(sf(w64) | 0x1e62_0000 | ((rn.0 as u32) << 5) | dd.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn fcvtzs(&mut self, w64: bool, rd: Gpr, dn: Fpr) {
+        self.emit(sf(w64) | 0x1e78_0000 | ((dn.0 as u32) << 5) | rd.0 as u32);
+    }
+
+    // ---- Atomics (ARMv8.0-A) ----
+
+    #[inline]
+    pub(crate) fn ldar(&mut self, size: Size, rt: Gpr, rn: Gpr) {
+        self.emit(((size as u32) << 30) | 0x08df_fc00 | ((rn.0 as u32) << 5) | rt.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn stlr(&mut self, size: Size, rt: Gpr, rn: Gpr) {
+        self.emit(((size as u32) << 30) | 0x089f_fc00 | ((rn.0 as u32) << 5) | rt.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn ldaxr(&mut self, size: Size, rt: Gpr, rn: Gpr) {
+        self.emit(((size as u32) << 30) | 0x085f_fc00 | ((rn.0 as u32) << 5) | rt.0 as u32);
+    }
+
+    #[inline]
+    pub(crate) fn stlxr(&mut self, size: Size, rs: Gpr, rt: Gpr, rn: Gpr) {
+        self.emit(
+            ((size as u32) << 30)
+                | 0x0800_fc00
+                | ((rs.0 as u32) << 16)
+                | ((rn.0 as u32) << 5)
+                | rt.0 as u32,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn dmb_ish(&mut self) {
+        self.emit(0xd503_3bbf);
+    }
+
+    // ---- Control flow & system ----
+
+    pub(crate) fn b(&mut self, target: Label) {
+        let at = self.pos();
+        self.emit(0x1400_0000);
+        self.fixups.push(Fixup {
+            at,
+            target,
+            kind: FixupKind::B26,
+        });
+    }
+
+    pub(crate) fn b_cond(&mut self, cc: Cond, target: Label) {
+        let at = self.pos();
+        self.emit(0x5400_0000 | cc.0 as u32);
+        self.fixups.push(Fixup {
+            at,
+            target,
+            kind: FixupKind::B19,
+        });
+    }
+
+    pub(crate) fn cbz(&mut self, w64: bool, rt: Gpr, target: Label) {
+        let at = self.pos();
+        self.emit(sf(w64) | 0x3400_0000 | rt.0 as u32);
+        self.fixups.push(Fixup {
+            at,
+            target,
+            kind: FixupKind::B19,
+        });
+    }
+
+    pub(crate) fn cbnz(&mut self, w64: bool, rt: Gpr, target: Label) {
+        let at = self.pos();
+        self.emit(sf(w64) | 0x3500_0000 | rt.0 as u32);
+        self.fixups.push(Fixup {
+            at,
+            target,
+            kind: FixupKind::B19,
+        });
+    }
+
+    /// Short backward `cbnz` with a known negative word offset (for LL/SC loops).
+    #[inline]
+    pub(crate) fn cbnz_rel(&mut self, w64: bool, rt: Gpr, word_offset: i32) {
+        debug_assert!((-(1 << 18)..(1 << 18)).contains(&word_offset));
+        self.emit(sf(w64) | 0x3500_0000 | (((word_offset as u32) & 0x7ffff) << 5) | rt.0 as u32);
+    }
+
+    pub(crate) fn adr(&mut self, rd: Gpr, target: Label) {
+        let at = self.pos();
+        self.emit(0x1000_0000 | rd.0 as u32);
+        self.fixups.push(Fixup {
+            at,
+            target,
+            kind: FixupKind::Adr21,
+        });
+    }
+
+    pub(crate) fn table_entry(&mut self, base: u32, target: Label) {
+        let at = self.pos();
+        self.emit(0);
+        self.fixups.push(Fixup {
+            at,
+            target,
+            kind: FixupKind::TableEntry { base },
+        });
+    }
+
+    #[inline]
+    pub(crate) fn br(&mut self, rn: Gpr) {
+        self.emit(0xd61f_0000 | ((rn.0 as u32) << 5));
+    }
+
+    #[inline]
+    pub(crate) fn blr(&mut self, rn: Gpr) {
+        self.emit(0xd63f_0000 | ((rn.0 as u32) << 5));
+    }
+
+    #[inline]
+    pub(crate) fn ret(&mut self) {
+        self.emit(0xd65f_03c0);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn nop(&mut self) {
+        self.emit(0xd503_201f);
+    }
+
+    #[inline]
+    pub(crate) fn brk(&mut self, imm16: u16) {
+        self.emit(0xd420_0000 | ((imm16 as u32) << 5));
+    }
+}
+
+/// Encodes a 32- or 64-bit AArch64 logical bitmask immediate as `(N, immr, imms)`.
+/// Returns `None` if `val` is all zeros, all ones, or not a rotated repeating
+/// contiguous run of 1-bits.
+pub(crate) fn encode_logical_imm(w64: bool, val: u64) -> Option<(u8, u8, u8)> {
+    let val = if w64 {
+        val
+    } else {
+        let v32 = val as u32 as u64;
+        v32 | (v32 << 32)
+    };
+    if val == 0 || val == u64::MAX {
+        return None;
+    }
+    // Find the smallest repeating element size `size` in {2, 4, 8, 16, 32, 64}.
+    let mut size = if w64 { 64u32 } else { 32u32 };
+    while size > 2 {
+        let half = size / 2;
+        let mask = (1u64 << half) - 1;
+        if (val & mask) == ((val >> half) & mask) {
+            size = half;
+        } else {
+            break;
+        }
+    }
+    let mask = if size == 64 {
+        u64::MAX
+    } else {
+        (1u64 << size) - 1
+    };
+    let elem = val & mask;
+    // Rotate `elem` right until bit 0 is 1 and bit (size-1) is 0.
+    // Then all 1-bits must be contiguous at the bottom.
+    let (rot, ones) = if elem & 1 == 1 {
+        let inverted = (!elem) & mask;
+        if inverted == 0 {
+            return None;
+        }
+        let tz = inverted.trailing_zeros();
+        // Shift left by (size - tz) in `size`-bit space so the run of 1s starts at bit 0.
+        let r = (elem >> tz) | ((elem << (size - tz)) & mask);
+        // Wait: if elem had 1s wrapping around bit 0, the leading 0s of `inverted`
+        // tell us where the 1-run starts. Simpler: rotate right by `tz` puts the
+        // 0s at bit 0, then rotate right by `r.trailing_zeros()`.
+        let zeros_at_lo = r.trailing_zeros();
+        let shift_right = (tz + zeros_at_lo) % size;
+        let norm = if shift_right == 0 {
+            elem
+        } else {
+            (elem >> shift_right) | ((elem << (size - shift_right)) & mask)
+        };
+        let ones = norm.count_ones();
+        if norm != ((1u64 << ones) - 1) {
+            return None;
+        }
+        // `elem` is `norm` rotated LEFT by `shift_right`, i.e., rotated RIGHT by `(size - shift_right) % size`.
+        ((size - shift_right) % size, ones)
+    } else {
+        let tz = elem.trailing_zeros();
+        let norm = elem >> tz;
+        let ones = norm.count_ones();
+        if norm != ((1u64 << ones) - 1) {
+            return None;
+        }
+        // `elem` is `norm` rotated LEFT by `tz`, i.e., rotated RIGHT by `(size - tz) % size`.
+        ((size - tz) % size, ones)
+    };
+
+    let n = if size == 64 { 1u8 } else { 0u8 };
+    let immr = rot as u8;
+    // imms encodes both `size` (in the upper bits) and `ones - 1` (in the lower bits):
+    // 64/32 -> 0x00, 16 -> 0x20, 8 -> 0x30, 4 -> 0x38, 2 -> 0x3c.
+    let prefix = ((-(size as i32 * 2)) as u32) & 0x3f;
+    let imms = (prefix | (ones - 1)) as u8;
+    Some((n, immr, imms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enc(f: impl FnOnce(&mut Asm)) -> u32 {
+        let mut a = Asm::default();
+        f(&mut a);
+        let mut out = Vec::new();
+        a.finish_into(&mut out).unwrap();
+        assert_eq!(out.len(), 4);
+        u32::from_le_bytes(out.try_into().unwrap())
+    }
+
+    #[test]
+    fn encodings() {
+        // add x0, x1, x2
+        assert_eq!(enc(|a| a.add_reg(true, X0, X1, X2)), 0x8b02_0020);
+        // sub sp, sp, #32
+        assert_eq!(enc(|a| a.sub_imm(true, SP, SP, 32, false)), 0xd100_83ff);
+        // stp x29, x30, [sp, #-16]!
+        assert_eq!(enc(|a| a.stp_pre(FP, LR, SP, -16)), 0xa9bf_7bfd);
+        // mov x29, sp  (add x29, sp, #0)
+        assert_eq!(enc(|a| a.mov_sp(FP, SP)), 0x9100_03fd);
+        // ldp x29, x30, [sp], #16
+        assert_eq!(enc(|a| a.ldp_post(FP, LR, SP, 16)), 0xa8c1_7bfd);
+        // ret
+        assert_eq!(enc(|a| a.ret()), 0xd65f_03c0);
+        // nop
+        assert_eq!(enc(|a| a.nop()), 0xd503_201f);
+        // movz x16, #0x1234
+        assert_eq!(enc(|a| a.movz(true, X16, 0x1234, 0)), 0xd282_4690);
+        // ldr x16, [x16]
+        assert_eq!(
+            enc(|a| a.ldr_off(Size::S64, false, X16, X16, 0, X17)),
+            0xf940_0210
+        );
+        // blr x16
+        assert_eq!(enc(|a| a.blr(X16)), 0xd63f_0200);
+        // fadd d0, d1, d2
+        assert_eq!(enc(|a| a.fadd(D0, D1, D2)), 0x1e62_2820);
+        // frintz d0, d1
+        assert_eq!(enc(|a| a.frintz(D0, D1)), 0x1e65_c020);
+        // cset x0, eq  (csinc x0, xzr, xzr, ne)
+        assert_eq!(enc(|a| a.cset(true, X0, Cond::EQ)), 0x9a9f_17e0);
+        // dmb ish
+        assert_eq!(enc(|a| a.dmb_ish()), 0xd503_3bbf);
+    }
+
+    #[test]
+    fn logical_immediates() {
+        // Common masks: 1, 0xff, 0xffff, 0xffff_ffff, 1 << 63, 0x5555_5555_5555_5555
+        for &v in &[
+            1u64,
+            0xff,
+            0xffff,
+            0xffff_ffff,
+            1u64 << 63,
+            0x5555_5555_5555_5555,
+            0x8000_0000_0000_0001,
+            !0xffu64,
+        ] {
+            assert!(
+                encode_logical_imm(true, v).is_some(),
+                "should encode {v:#x}"
+            );
+        }
+        assert!(encode_logical_imm(true, 0).is_none());
+        assert!(encode_logical_imm(true, u64::MAX).is_none());
+        assert!(encode_logical_imm(true, 0x1234_5678).is_none());
+    }
+}

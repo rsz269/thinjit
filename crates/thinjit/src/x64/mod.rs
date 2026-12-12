@@ -67,9 +67,18 @@ use asm::*;
 /// of the callee's cell there, or for an external function its address, and
 /// then makes the call `call rax` (`FF D0`) by changing the ModRM byte, this
 /// many bytes after the immediate's start.
-pub(crate) const CALL_MODRM_AFTER_IMM: usize = 9;
-pub(crate) const MODRM_CALL_THROUGH_RAX: u8 = 0x10;
-pub(crate) const MODRM_CALL_RAX: u8 = 0xd0;
+const CALL_MODRM_AFTER_IMM: usize = 9;
+const MODRM_CALL_THROUGH_RAX: u8 = 0x10;
+const MODRM_CALL_RAX: u8 = 0xd0;
+
+pub(crate) fn patch_call(code: &mut [u8], offset: usize, addr: usize, is_extern: bool) {
+    code[offset..offset + 8].copy_from_slice(&(addr as u64).to_le_bytes());
+    code[offset + CALL_MODRM_AFTER_IMM] = if is_extern {
+        MODRM_CALL_RAX
+    } else {
+        MODRM_CALL_THROUGH_RAX
+    };
+}
 
 /// `Codegen::home` of a value not met yet, and of one met in several blocks;
 /// `UNSEEN` also marks positions not known yet. Registers for values are
@@ -301,6 +310,13 @@ macro_rules! slot {
 }
 
 impl Codegen {
+    pub(crate) fn new() -> Codegen {
+        Codegen {
+            sse41: std::arch::is_x86_feature_detected!("sse4.1"),
+            ..Codegen::default()
+        }
+    }
+
     /// Compiles `func`, which must have been verified, into `out`: machine code
     /// valid at any address once its relocations are patched.
     pub fn compile(&mut self, func: &Function, out: &mut CompiledFunction) -> Result<(), Error> {

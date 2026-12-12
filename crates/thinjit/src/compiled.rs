@@ -13,8 +13,8 @@
 //! (`data_ranges`: jump tables), and where it calls other functions (`relocs`).
 
 use crate::Error;
+use crate::arch::Codegen;
 use crate::ir::{FuncId, Function, Signature, SourceLoc};
-use crate::x64::Codegen;
 
 /// A call of a module's function: the offset of the 8-byte address in the code
 /// that installing fills in, and the function.
@@ -123,10 +123,8 @@ impl Default for Compiler {
 
 impl Compiler {
     pub fn new() -> Compiler {
-        let mut codegen = Codegen::default();
-        codegen.sse41 = std::arch::is_x86_feature_detected!("sse4.1");
         Compiler {
-            codegen,
+            codegen: Codegen::new(),
             verify: true,
         }
     }
