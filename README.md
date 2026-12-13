@@ -6,7 +6,7 @@ A small compiler backend in Rust for JIT compilers, such as those of dynamic-lan
 - **The code it generates is competitive with Cranelift's optimized code,** though thinjit does only cheap optimizations.
 - **In a real JIT runtime** that uses thinjit as its backend, benchmarks take 1.09–1.14 times as long with Cranelift's optimized code as with thinjit's, on a range of hardware configurations, x86-64 and ARM (geometric mean, compiling included).
 
-[docs/benchmarks.md](docs/benchmarks.md) has the figures per machine and per benchmark, and how they were measured; [docs/design.md](docs/design.md) has the design.
+[docs/benchmarks.md](docs/benchmarks.md) has the figures per machine, and how they were measured; [docs/design.md](docs/design.md) has the design.
 
 ## Example
 
