@@ -33,7 +33,7 @@ The IR is verified before it is compiled. A front end known to make correct IR c
 
 ## What it supports
 
-**x86-64 Linux** and **AArch64 Linux** (ARMv8.0-A), with the platform C calling convention (`CallConv::SystemV`: System V on x86-64, AAPCS64 on AArch64) and an internal convention (`CallConv::Internal`) for JIT-to-JIT calls that saves no callee-saved registers. Only the host target's backend is compiled. Other Unix systems are untested.
+**x86-64 Linux**, **AArch64 Linux** (ARMv8.0-A) and **Windows on Arm** (AArch64), with the platform C calling convention (`CallConv::SystemV`: System V on x86-64, AAPCS64 on AArch64) and an internal convention (`CallConv::Internal`) for JIT-to-JIT calls that saves no callee-saved registers. Only the host target's backend is compiled. Other Unix systems are untested; x86-64 Windows is not supported (its calling convention differs).
 
 - **Types:** `i8`, `i16`, `i32`, `i64` and `f64`. Pointers are `i64`.
 - **Instructions:** integer arithmetic, also with overflow checks; float arithmetic; comparisons and conversions; memory, stack slots and atomics; direct and indirect calls; jump tables.
@@ -77,19 +77,19 @@ There is no optimizing pass over the IR. One walk over the instructions records 
 
 Measured 2026-12-13 on the master branch. Every program was built for the machine's CPU (`-C target-cpu=…`); that made no measurable difference against a generic build.
 
-| | Intel Core i7-13620H | Cortex-A76, 2.0 GHz | Google Axion (Neoverse V2) |
-|---|---|---|---|
-| Instruction set | x86-64 | AArch64 | AArch64 |
-| Machine | laptop, one P-core | Cubie single-board computer (Allwinner sun60iw2) | Google Cloud `c4a-highcpu-2` |
-| Compile time, ns per IR instruction (small / medium / large functions) | 84 / 89 / 87 | 237 / 229 / 282 | 92 / 95 / 98 |
-| … times faster than Cranelift `speed` | 18.2 / 15.8 / 13.0 | 17.4 / 16.4 / 13.8 | 18.4 / 17.5 / 14.5 |
-| … times faster than Cranelift `none` | 15.3 / 14.1 / 11.6 | 16.0 / 15.3 / 11.5 | 17.7 / 15.7 / 12.1 |
-| Run time of random functions, × Cranelift `speed` | 0.97 / 0.99 / 0.77 | 2.13 / 1.39 / 1.29 | 1.56 / 1.26 / 1.20 |
-| Code, bytes per IR instruction (thinjit / Cranelift `speed`) | 5.7 / 5.0, 4.8 / 4.6, 4.8 / 4.0 | 5.7 / 3.8, 5.9 / 3.4, 5.8 / 3.1 | as on the Cortex-A76 |
-| A bytecode VM's 65 benchmarks: Cranelift's time ÷ thinjit's (geometric mean) | **1.13** | **1.12** | **1.14** |
-| Time measured as | cycles (hardware counters) | cycles (hardware counters) | wall clock (the VM has no counters) |
+| | Intel Core i7-13620H | Cortex-A76, 2.0 GHz | Google Axion (Neoverse V2) | Snapdragon X Elite |
+|---|---|---|---|---|
+| Instruction set | x86-64 | AArch64 | AArch64 | AArch64 |
+| Machine | laptop, one P-core | Cubie single-board computer (Allwinner sun60iw2) | Google Cloud `c4a-highcpu-2` | Qualcomm reference design, Windows 11 |
+| Compile time, ns per IR instruction (small / medium / large functions) | 84 / 89 / 87 | 237 / 229 / 282 | 92 / 95 / 98 | 100 / 105 / 103 |
+| … times faster than Cranelift `speed` | 18.2 / 15.8 / 13.0 | 17.4 / 16.4 / 13.8 | 18.4 / 17.5 / 14.5 | 13.2 / 12.4 / 11.1 |
+| … times faster than Cranelift `none` | 15.3 / 14.1 / 11.6 | 16.0 / 15.3 / 11.5 | 17.7 / 15.7 / 12.1 | 11.8 / 11.7 / 9.5 |
+| Run time of random functions, × Cranelift `speed` | 0.97 / 0.99 / 0.77 | 2.13 / 1.39 / 1.29 | 1.56 / 1.26 / 1.20 | 0.74–0.90 / 0.61–0.68 / 0.58 (see below) |
+| Code, bytes per IR instruction (thinjit / Cranelift `speed`) | 5.7 / 5.0, 4.8 / 4.6, 4.8 / 4.0 | 5.7 / 3.8, 5.9 / 3.4, 5.8 / 3.1 | as on the Cortex-A76 | as on the Cortex-A76 |
+| A bytecode VM's 65 benchmarks: Cranelift's time ÷ thinjit's (geometric mean) | **1.13** | **1.12** | **1.14** | not run (the VM is Linux-only) |
+| Time measured as | cycles (hardware counters) | cycles (hardware counters) | wall clock (the VM has no counters) | wall clock |
 
-The random functions come from `cargo run --release -p thinjit-ref --bin compare` (2000 small, 200 medium and 10 large functions; best of 5). The bytecode VM is a JIT for a Python-like language that can use either backend; each benchmark ran 3 times (5 on Axion) with each backend, alternating, best run kept, compiling included. On x86-64 the table is the mean of two such series, which differed by 1.3% in the geometric mean.
+The random functions come from `cargo run --release -p thinjit-ref --bin compare` (2000 small, 200 medium and 10 large functions; best of 5). The bytecode VM is a JIT for a Python-like language that can use either backend; each benchmark ran 3 times (5 on Axion) with each backend, alternating, best run kept, compiling included. On x86-64 the table is the mean of two such series, which differed by 1.3% in the geometric mean. On the Snapdragon (three runs of `compare`, ranges where they differ), Cranelift's code ran slower than thinjit's, unlike on the other machines with the same code size; why has not been looked into.
 
 <details>
 <summary>The bytecode VM's benchmarks, one by one: Cranelift's time ÷ thinjit's (above 1: thinjit is faster)</summary>
