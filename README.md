@@ -4,7 +4,7 @@ A small compiler backend in Rust for JIT compilers, such as those of dynamic-lan
 
 - **It compiles 11–18 times faster than Cranelift** without IR verification.
 - **The code it generates is competitive with Cranelift's optimized code,** though thinjit does only cheap optimizations.
-- **In a real JIT,** a bytecode VM's 65 benchmarks take 1.09–1.14 times as long with Cranelift's optimized code as with thinjit's, on a range of hardware configurations, x86-64 and ARM (geometric mean, compiling included).
+- **In a real JIT runtime,** benchmarks take 1.09–1.14 times as long with Cranelift's optimized code as with thinjit's, on a range of hardware configurations, x86-64 and ARM (geometric mean, compiling included).
 
 [Performance](#performance) has the figures per machine and per benchmark; [docs/design.md](docs/design.md#measurements) has more, and the design.
 
