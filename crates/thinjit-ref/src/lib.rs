@@ -12,8 +12,8 @@ pub mod generate;
 
 use cranelift_codegen::ir::condcodes::{FloatCC as CFloat, IntCC as CInt};
 use cranelift_codegen::ir::{
-    self as cl, AbiParam, BlockArg, InstBuilder, MemFlags, StackSlotData, StackSlotKind, TrapCode,
-    types,
+    self as cl, AbiParam, BlockArg, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind,
+    TrapCode, types,
 };
 use cranelift_codegen::ir::{AtomicRmwOp as CAtomic, JumpTableData};
 use cranelift_codegen::settings::{self, Configurable};
@@ -47,10 +47,27 @@ impl Reference {
     /// `opt_level` is Cranelift's: `none`, `speed` or `speed_and_size`. External
     /// functions must be named here, before the module exists.
     pub fn new(opt_level: &str, externs: &[(&str, *const u8)]) -> Reference {
+        Reference::with_regalloc(opt_level, "backtracking", externs)
+    }
+
+    /// As [`Reference::new`], with Cranelift's register allocator chosen:
+    /// `backtracking` (its default) or `single_pass`, which compiles faster and
+    /// makes slower code.
+    pub fn with_regalloc(
+        opt_level: &str,
+        regalloc: &str,
+        externs: &[(&str, *const u8)],
+    ) -> Reference {
         let mut flags = settings::builder();
         flags.set("opt_level", opt_level).unwrap();
-        // As a JIT embedding Cranelift typically sets them.
-        flags.set("enable_verifier", "false").unwrap();
+        flags.set("regalloc_algorithm", regalloc).unwrap();
+        // As a JIT embedding Cranelift typically sets them. THINJIT_REF_VERIFY=1
+        // turns Cranelift's verifier on, to check the translation; the
+        // measurements leave it off.
+        let verify = std::env::var_os("THINJIT_REF_VERIFY").is_some();
+        flags
+            .set("enable_verifier", if verify { "true" } else { "false" })
+            .unwrap();
         flags.set("preserve_frame_pointers", "true").unwrap();
         let isa = cranelift_native::builder()
             .unwrap()
@@ -164,7 +181,8 @@ impl Reference {
             );
         }
         let srefs: Vec<cl::SigRef> = sigs.into_iter().map(|s| b.import_signature(s)).collect();
-        let flags = MemFlags::new();
+        let flags = MemFlagsData::new();
+        let ptr = self.module.target_config().pointer_type();
         let v = |vals: &[Option<cl::Value>], x: thinjit::Value| {
             vals[x.index()]
                 .unwrap_or_else(|| panic!("{x} is used before its definition in layout order"))
@@ -185,7 +203,7 @@ impl Reference {
                 for &ss in func.zeroed_stack_slots() {
                     let zero = b.ins().iconst(types::I64, 0);
                     for k in (0..func.stack_slot_size(ss) as i32).step_by(8) {
-                        b.ins().stack_store(zero, slots[ss.index()], k);
+                        b.ins().stack_store(ptr, zero, slots[ss.index()], k);
                     }
                 }
             }
@@ -254,7 +272,7 @@ impl Reference {
                             ConvertOp::Ireduce => b.ins().ireduce(t, x),
                             ConvertOp::FcvtFromSint => b.ins().fcvt_from_sint(t, x),
                             ConvertOp::FcvtToSint => b.ins().fcvt_to_sint(t, x),
-                            ConvertOp::Bitcast => b.ins().bitcast(t, MemFlags::new(), x),
+                            ConvertOp::Bitcast => b.ins().bitcast(t, flags, x),
                         }]
                     }
                     InstData::Icmp { cc, args: [x, y] } => {
@@ -306,7 +324,10 @@ impl Reference {
                         vec![b.ins().stack_addr(types::I64, slots[slot.index()], offset)]
                     }
                     InstData::StackLoad { ty, slot, offset } => {
-                        vec![b.ins().stack_load(cl_type(ty), slots[slot.index()], offset)]
+                        vec![
+                            b.ins()
+                                .stack_load(ptr, cl_type(ty), slots[slot.index()], offset),
+                        ]
                     }
                     InstData::StackStore {
                         value,
@@ -314,7 +335,7 @@ impl Reference {
                         offset,
                     } => {
                         b.ins()
-                            .stack_store(v(&vals, value), slots[slot.index()], offset);
+                            .stack_store(ptr, v(&vals, value), slots[slot.index()], offset);
                         vec![]
                     }
                     InstData::Call { func: f, args } => {
@@ -462,7 +483,7 @@ impl Reference {
             }
         }
         b.seal_all_blocks();
-        b.finalize();
+        b.finalize(self.module.target_config());
     }
 }
 

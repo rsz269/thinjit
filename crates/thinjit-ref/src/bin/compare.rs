@@ -8,7 +8,8 @@
 //! Cranelift, translating thinjit's IR into Cranelift's (which stands in for a
 //! front end building Cranelift IR directly, and is reported on its own too),
 //! `define_function` and `finalize_definitions`. Each figure is the best of
-//! several runs.
+//! several runs. Cranelift runs with its default register allocator,
+//! `backtracking`, and with `single_pass`, which trades code for compile speed.
 
 use std::time::{Duration, Instant};
 use thinjit::{FuncId, Function, Module};
@@ -84,9 +85,17 @@ fn thinjit(funcs: &[Function], verify: bool) -> Result {
     })
 }
 
-fn cranelift(funcs: &[Function], opt: &str, translate_only: bool) -> Result {
+/// Cranelift's settings compared: name, `opt_level`, `regalloc_algorithm`.
+const CRANELIFT: [(&str, &str, &str); 4] = [
+    ("cranelift none", "none", "backtracking"),
+    ("cranelift speed", "speed", "backtracking"),
+    ("cranelift none 1pass", "none", "single_pass"),
+    ("cranelift speed 1pass", "speed", "single_pass"),
+];
+
+fn cranelift(funcs: &[Function], opt: &str, regalloc: &str, translate_only: bool) -> Result {
     best(|| {
-        let mut r = Reference::new(opt, &reference_externs());
+        let mut r = Reference::with_regalloc(opt, regalloc, &reference_externs());
         declare_reference_helpers(&mut r);
         for f in funcs {
             r.declare_function(&f.name, &signature());
@@ -167,19 +176,19 @@ fn main() {
             continue;
         }
         let ours = thinjit(&funcs, false);
-        let cl_none = cranelift(&funcs, "none", false);
-        let cl_speed = cranelift(&funcs, "speed", false);
-        let rows = [
+        let mut rows = vec![
             ("thinjit", ours.time, ours.code),
             ("thinjit + verify", thinjit(&funcs, true).time, ours.code),
-            ("cranelift none", cl_none.time, cl_none.code),
-            ("cranelift speed", cl_speed.time, cl_speed.code),
-            (
-                "  (translation only)",
-                cranelift(&funcs, "none", true).time,
-                0,
-            ),
         ];
+        for (name, opt, regalloc) in CRANELIFT {
+            let r = cranelift(&funcs, opt, regalloc, false);
+            rows.push((name, r.time, r.code));
+        }
+        rows.push((
+            "  (translation only)",
+            cranelift(&funcs, "none", "backtracking", true).time,
+            0,
+        ));
         for (name, time, code) in rows {
             let ns = time.as_nanos() as f64 / insts as f64;
             let bytes = if code > 0 {
@@ -229,8 +238,8 @@ fn main() {
             w.name,
             t_ours.as_secs_f64() * 1e3
         );
-        for opt in ["none", "speed"] {
-            let mut c = Reference::new(opt, &reference_externs());
+        for (name, opt, regalloc) in CRANELIFT {
+            let mut c = Reference::with_regalloc(opt, regalloc, &reference_externs());
             declare_reference_helpers(&mut c);
             for (n, f) in funcs.iter().enumerate() {
                 c.declare_function(&f.name, &signature());
@@ -242,7 +251,7 @@ fn main() {
                 .collect();
             let t = run_time(&theirs, &inputs);
             print!(
-                " | cranelift {opt} {:>8.3}ms (thinjit {:.2}x slower)",
+                " | {name} {:>8.3}ms (thinjit {:.2}x slower)",
                 t.as_secs_f64() * 1e3,
                 t_ours.as_secs_f64() / t.as_secs_f64()
             );
