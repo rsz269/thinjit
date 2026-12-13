@@ -1,6 +1,6 @@
 //! Modules, compilers and compiled code across threads.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use thinjit::{
     CompiledFunction, Compiler, FuncId, Function, FunctionBuilder, Module, Signature, Type::*,
@@ -121,7 +121,10 @@ fn redefinition_while_other_threads_call() {
     // `caller(x) = callee(x) * 1 + x` calls `callee(x) = x * k` through its cell.
     // Four threads call it in a loop while this one defines `callee` again with
     // k = 1, 2, …, 200. Each call must see one whole definition, and since
-    // definitions only grow, each thread must see k never go back.
+    // definitions only grow, each thread must see k never go back. The definer
+    // starts once every reader has called, and after each definition waits for
+    // a call, so the calls overlap the definitions even on a machine with fewer
+    // cores than threads.
     let mut m = Module::new();
     let sig = Signature::new(&[I64], &[I64]);
     let callee = m.declare_function("callee", sig.clone());
@@ -135,13 +138,17 @@ fn redefinition_while_other_threads_call() {
     let f: extern "C" fn(i64) -> i64 =
         unsafe { std::mem::transmute(m.get_function(caller).unwrap()) };
     let done = AtomicBool::new(false);
-    let ready = std::sync::Barrier::new(5);
+    let (started, total) = (AtomicU64::new(0), AtomicU64::new(0));
+    let wait_for = |n: u64| {
+        while total.load(Ordering::Relaxed) < n {
+            std::thread::yield_now();
+        }
+    };
     std::thread::scope(|s| {
         let readers: Vec<_> = (0..4)
             .map(|_| {
-                let (ready, done) = (&ready, &done);
+                let (started, total, done) = (&started, &total, &done);
                 s.spawn(move || {
-                    ready.wait();
                     let (mut last, mut calls) = (1, 0u64);
                     while !done.load(Ordering::Relaxed) {
                         // f(1000) = 1000 * k + 1000
@@ -150,17 +157,24 @@ fn redefinition_while_other_threads_call() {
                         assert!((r - 1000) % 1000 == 0 && (1..=200).contains(&k), "{r}");
                         assert!(k >= last, "k went back from {last} to {k}");
                         last = k;
+                        if calls == 0 {
+                            started.fetch_add(1, Ordering::Relaxed);
+                        }
                         calls += 1;
+                        total.fetch_add(1, Ordering::Relaxed);
                     }
                     (last, calls)
                 })
             })
             .collect();
-        ready.wait();
+        while started.load(Ordering::Relaxed) < 4 {
+            std::thread::yield_now();
+        }
         for k in 2..=200 {
             m.define_function(callee, &scaled("callee", k, None))
                 .unwrap();
             m.finalize().unwrap();
+            wait_for(total.load(Ordering::Relaxed) + 1);
         }
         done.store(true, Ordering::Relaxed);
         for r in readers {
