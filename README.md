@@ -2,9 +2,9 @@
 
 A small compiler backend in Rust for JIT compilers, such as those of dynamic-language runtimes. It turns a low-level SSA IR into x86-64 or AArch64 machine code in executable memory, and is built to compile fast. Its API follows Cranelift's, so a front end written for Cranelift is easy to move to it.
 
-- **It compiles 11–18 times faster than Cranelift** (84–98 ns per IR instruction on a recent x86-64 or Neoverse V2 core), without verifying the IR; verifying it makes compiling take 1.3–1.4 times as long.
-- **Its code is competitive with Cranelift's optimized code,** though thinjit does only cheap optimizations ([below](#how-it-compiles)): on x86-64 random functions run in 0.77–0.99 times the time of Cranelift's; on AArch64, in 1.2–2.1 times.
-- **In a real JIT,** a bytecode VM's 65 benchmarks take 1.12–1.14 times as long with Cranelift's optimized code as with thinjit's, on each of three machines (geometric mean, compiling included).
+- **It compiles 11–18 times faster than Cranelift** without IR verification.
+- **The code it generates is competitive with Cranelift's optimized code,** though thinjit does only cheap optimizations.
+- **In a real JIT,** a bytecode VM's 65 benchmarks take 1.09–1.14 times as long with Cranelift's optimized code as with thinjit's, on a range of hardware configurations, x86-64 and ARM (geometric mean, compiling included).
 
 [Performance](#performance) has the figures per machine and per benchmark; [docs/design.md](docs/design.md#measurements) has more, and the design.
 
@@ -33,7 +33,7 @@ The IR is verified before it is compiled. A front end known to make correct IR c
 
 ## What it supports
 
-**x86-64 Linux**, **AArch64 Linux** (ARMv8.0-A) and **Windows on Arm** (AArch64), with the platform C calling convention (`CallConv::SystemV`: System V on x86-64, AAPCS64 on AArch64) and an internal convention (`CallConv::Internal`) for JIT-to-JIT calls that saves no callee-saved registers. Only the host target's backend is compiled. Other Unix systems are untested; x86-64 Windows is not supported (its calling convention differs).
+**x86-64 Linux**, **AArch64 Linux** (ARMv8.0-A) and **Windows on Arm** (AArch64), with the platform C calling convention (`CallConv::SystemV`: System V on x86-64, AAPCS64 on AArch64) and an internal convention (`CallConv::Internal`) for JIT-to-JIT calls that saves no callee-saved registers. Only the host target's backend is compiled. Other Unix systems are untested; x86-64 Windows is not supported (its calling convention differs). Windows support is experimental, and not actively maintained or developed.
 
 - **Types:** `i8`, `i16`, `i32`, `i64` and `f64`. Pointers are `i64`.
 - **Instructions:** integer arithmetic, also with overflow checks; float arithmetic; comparisons and conversions; memory, stack slots and atomics; direct and indirect calls; jump tables.
