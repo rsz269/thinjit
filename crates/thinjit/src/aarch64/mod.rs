@@ -1513,7 +1513,7 @@ impl Codegen {
             let n = b.len();
             if u > b[n - 1].0 {
                 b[n - 1] = (u, k);
-                b.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                b.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
             }
         }
         for (&(u, k), &idx) in best.iter().zip(&VAR_GPRS) {
