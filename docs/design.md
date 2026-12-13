@@ -281,6 +281,15 @@ Compile time paid for it: 220 / 201 / 215 ns per instruction before (small / med
 
 Small functions do not get faster in time with fewer instructions: their cost is mostly per function (clearing and sizing buffers), and the last row's small figure moves by 2% between builds of the same code.
 
+### macOS on Apple Silicon (2026-12-13)
+
+The AArch64 backend ran on macOS unchanged: it never allocates `x18`, and its executable memory and cache flush already had macOS branches. What needed changing was the test code: `thinjit-ref`'s assembly helpers now name themselves through `sym` operands, which give them the leading underscore of Mach-O names. `.github/workflows/macos.yml` runs the build, the tests, clippy and the differential test (20,000 cases by default) on GitHub's `macos-26` (macOS 26.7) or `xcode-27` (macOS 27.0) runner, an Apple M1 VM with 3 cores; it is started by hand only. Both passed on 2026-12-13.
+
+Open questions:
+- Apple's convention differs from AAPCS64 in two places. Stack arguments are packed by their size, which does not arise while thinjit refuses more than 8 integer or float arguments. And a caller extends `i8`/`i16` arguments to 32 bits, which a callee may rely on. Whether thinjit does that when it calls a C function with narrow arguments, and whether the differential test makes such calls, is not checked yet.
+- Executable memory is mapped without `MAP_JIT`. That works for a process without the hardened runtime, as the tests are; a signed application with the hardened runtime would need `MAP_JIT` and `pthread_jit_write_protect_np`.
+- No compile-time or run-time figures yet: the runners are shared VMs.
+
 ### x86-64: the AArch64 techniques (2026-12-12)
 
 Before this, the host's benchmarks already ran 1.12 times as fast with thinjit's x86-64 code as with Cranelift's (geomean of cycles, an i7-13620H, one P-core). The losers were ackermann and fib (0.90), the call-heavy ones. Of the AArch64 list, the x86-64 backend already had variables in registers, address folds and argument hints. Ported:

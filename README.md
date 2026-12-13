@@ -33,7 +33,7 @@ The IR is verified before it is compiled. A front end known to make correct IR c
 
 ## What it supports
 
-**x86-64 Linux**, **AArch64 Linux** (ARMv8.0-A) and **Windows on Arm** (AArch64), with the platform C calling convention (`CallConv::SystemV`: System V on x86-64, AAPCS64 on AArch64) and an internal convention (`CallConv::Internal`) for JIT-to-JIT calls that saves no callee-saved registers. Only the host target's backend is compiled. Other Unix systems are untested; x86-64 Windows is not supported (its calling convention differs). Windows support is experimental, and not actively maintained or developed.
+**x86-64 Linux**, **AArch64 Linux** (ARMv8.0-A), **macOS on Apple Silicon** and **Windows on Arm** (AArch64), with the platform C calling convention (`CallConv::SystemV`: System V on x86-64, AAPCS64 on AArch64) and an internal convention (`CallConv::Internal`) for JIT-to-JIT calls that saves no callee-saved registers. Only the host target's backend is compiled. Other Unix systems are untested; x86-64 Windows is not supported (its calling convention differs). Windows support is experimental, and not actively maintained or developed. macOS support is new: the tests pass on GitHub's macOS 26 and 27 runners (`.github/workflows/macos.yml`, started by hand), and it has had no other use yet.
 
 - **Types:** `i8`, `i16`, `i32`, `i64` and `f64`. Pointers are `i64`.
 - **Instructions:** integer arithmetic, also with overflow checks; float arithmetic; comparisons and conversions; memory, stack slots and atomics; direct and indirect calls; jump tables.
