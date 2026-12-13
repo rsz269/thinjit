@@ -1,6 +1,8 @@
 # Benchmarks
 
-How thinjit's speed is measured against Cranelift's, on which machines, and the results. Measured 2026-12-13 on the master branch. thinjit is measured against the latest Cranelift release, now 0.138.1; the i7's figures are against it, the other machines' against 0.131.3, an earlier release, until they are measured again.
+How thinjit's speed is measured against Cranelift's, on which machines, and the results. Measured 2026-12-13 on the master branch.
+
+> **Which Cranelift.** thinjit is measured against the latest Cranelift release, now 0.138.1. Only the laptop's (Intel Core i7-13620H) `compare` figures are against it, with the current code. The other machines' `compare` figures, and every machine's figures for the bytecode VM, are against Cranelift 0.131.3, an older release, and will be measured again. Against 0.138.1 thinjit's lead in compile time is smaller on large functions (9.1× on the laptop, 12.6× against 0.131.3), and its code runs faster relative to Cranelift's on medium ones.
 
 ## What is measured
 
@@ -18,6 +20,8 @@ How thinjit's speed is measured against Cranelift's, on which machines, and the 
 - On the Google Cloud x86-64 machines and the Snapdragon X2 Elite `compare` ran three times, and the table gives the means; on the Snapdragon X Elite, the mean run time of three runs, with compile time from one.
 
 ## Results by machine
+
+The first row says which Cranelift release each machine's `compare` figures are against.
 
 | | Intel Core i7-13620H | AMD EPYC 9B45 (Zen 5) | Intel Xeon 6985P-C (Granite Rapids) | Cortex-A76, 2.0 GHz | Google Axion (Neoverse V2) | Snapdragon X Elite | Snapdragon X2 Elite |
 |---|---|---|---|---|---|---|---|
