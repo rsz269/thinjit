@@ -2,11 +2,11 @@
 
 A small compiler backend in Rust for JIT compilers, such as those of dynamic-language runtimes. It turns a low-level SSA IR into x86-64 or AArch64 machine code in executable memory, and is built to compile fast. Its API follows Cranelift's, so a front end written for Cranelift is easy to move to it.
 
-- **It compiles 11–18 times faster than Cranelift** on x86-64 (85–90 ns per IR instruction) and **11–17 times faster** on AArch64 (237–275 ns per instruction on a 2.0 GHz Cortex-A76), without verifying the IR; verifying it makes compiling take 1.3–1.5 times as long.
-- **Its x86-64 code runs as fast as Cranelift's optimized code or faster** (random functions: 0.78–0.98 times the time), though thinjit does only cheap optimizations ([below](#how-it-compiles)). On AArch64, random functions run in 0.8–1.1 times the time of Cranelift's unoptimized code and 1.2–2.3 times that of its optimized code.
-- **In a real JIT,** a bytecode VM's 65 benchmarks take about 11% less time than with Cranelift's optimized code on x86-64 (i7-13620H, 2026-12-12) and about 10% less on AArch64 (Cortex-A76, 2026-12-12): geometric mean of the cycles of each whole run, compiling included. The calls of deeply recursive code (fib, ackermann) are where Cranelift is still ahead, by 3–10%.
+- **It compiles 11–18 times faster than Cranelift** (84–98 ns per IR instruction on a recent x86-64 or Neoverse V2 core), without verifying the IR; verifying it makes compiling take 1.3–1.4 times as long.
+- **Its code is competitive with Cranelift's optimized code,** though thinjit does only cheap optimizations ([below](#how-it-compiles)): on x86-64 random functions run in 0.77–0.99 times the time of Cranelift's; on AArch64, in 1.2–2.1 times.
+- **In a real JIT,** a bytecode VM's 65 benchmarks take 1.12–1.14 times as long with Cranelift's optimized code as with thinjit's, on each of three machines (geometric mean, compiling included).
 
-The random-function figures are from `compare` (x86-64: 2026-12-13; AArch64: 2026-12-12, compile time on later code with the same functions); [docs/design.md](docs/design.md#measurements) has the numbers, and the design.
+[Performance](#performance) has the figures per machine and per benchmark; [docs/design.md](docs/design.md#measurements) has more, and the design.
 
 ## Example
 
@@ -72,6 +72,100 @@ There is no optimizing pass over the IR. One walk over the instructions records 
 - **Optimizations across blocks,** beyond register allocation: no common subexpressions, loop optimizations or inlining. Some were tried and rejected, no near term plans to investigate more.
 - **Splitting a value's life** between registers and the frame - rejected. In the VM's benchmarks only 1.3% of instructions touch the frame, so it would gain little.
 - **Exact liveness,** and **placing cold blocks last.** - rejected. Both were tried and made nothing faster.
+
+## Performance
+
+Measured 2026-12-13 on the master branch. Every program was built for the machine's CPU (`-C target-cpu=…`); that made no measurable difference against a generic build.
+
+| | Intel Core i7-13620H | Cortex-A76, 2.0 GHz | Google Axion (Neoverse V2) |
+|---|---|---|---|
+| Instruction set | x86-64 | AArch64 | AArch64 |
+| Machine | laptop, one P-core | Cubie single-board computer (Allwinner sun60iw2) | Google Cloud `c4a-highcpu-2` |
+| Compile time, ns per IR instruction (small / medium / large functions) | 84 / 89 / 87 | 237 / 229 / 282 | 92 / 95 / 98 |
+| … times faster than Cranelift `speed` | 18.2 / 15.8 / 13.0 | 17.4 / 16.4 / 13.8 | 18.4 / 17.5 / 14.5 |
+| … times faster than Cranelift `none` | 15.3 / 14.1 / 11.6 | 16.0 / 15.3 / 11.5 | 17.7 / 15.7 / 12.1 |
+| Run time of random functions, × Cranelift `speed` | 0.97 / 0.99 / 0.77 | 2.13 / 1.39 / 1.29 | 1.56 / 1.26 / 1.20 |
+| Code, bytes per IR instruction (thinjit / Cranelift `speed`) | 5.7 / 5.0, 4.8 / 4.6, 4.8 / 4.0 | 5.7 / 3.8, 5.9 / 3.4, 5.8 / 3.1 | as on the Cortex-A76 |
+| A bytecode VM's 65 benchmarks: Cranelift's time ÷ thinjit's (geometric mean) | **1.13** | **1.12** | **1.14** |
+| Time measured as | cycles (hardware counters) | cycles (hardware counters) | wall clock (the VM has no counters) |
+
+The random functions come from `cargo run --release -p thinjit-ref --bin compare` (2000 small, 200 medium and 10 large functions; best of 5). The bytecode VM is a JIT for a Python-like language that can use either backend; each benchmark ran 3 times (5 on Axion) with each backend, alternating, best run kept, compiling included. On x86-64 the table is the mean of two such series, which differed by 1.3% in the geometric mean.
+
+<details>
+<summary>The bytecode VM's benchmarks, one by one: Cranelift's time ÷ thinjit's (above 1: thinjit is faster)</summary>
+
+| Benchmark | i7-13620H | Cortex-A76 | Neoverse V2 |
+|---|---:|---:|---:|
+| abstract_shapes | 1.35 | 1.22 | 1.38 |
+| ackermann | 0.90 | 1.09 | 0.98 |
+| binary_tree | 1.18 | 1.14 | 1.30 |
+| boxed_ints | 1.16 | 1.04 | 1.10 |
+| builtins_mix | 1.05 | 1.00 | 1.01 |
+| closures | 1.14 | 1.07 | 1.13 |
+| collatz | 1.07 | 1.21 | 1.02 |
+| comprehensions | 1.03 | 1.05 | 1.00 |
+| context_managers | 1.21 | 0.99 | 1.04 |
+| counter_words | 1.07 | 1.05 | 1.06 |
+| csv_parse | 1.15 | 1.18 | 1.24 |
+| custom_exceptions | 1.09 | 1.08 | 1.09 |
+| dataclass_objects | 1.13 | 1.11 | 1.14 |
+| datetime_math | 1.41 | 1.43 | 1.57 |
+| defaultdict_graph | 0.91 | 1.00 | 1.02 |
+| digits | 1.02 | 1.05 | 1.11 |
+| enum_dispatch | 1.14 | 1.11 | 1.17 |
+| exceptions | 1.17 | 1.13 | 1.12 |
+| fib | 0.92 | 1.13 | 0.98 |
+| fizzbuzz | 1.01 | 1.01 | 1.07 |
+| frozenset_keys | 1.13 | 1.12 | 1.17 |
+| fstrings | 1.01 | 1.02 | 1.02 |
+| functools_cache | 1.08 | 1.09 | 1.15 |
+| gcd | 1.09 | 1.07 | 1.03 |
+| generator_pipeline | 1.07 | 1.02 | 1.01 |
+| generators | 1.13 | 1.10 | 0.95 |
+| hash_objects | 1.06 | 1.08 | 1.10 |
+| hashlib_bytes | 1.14 | 1.04 | 1.06 |
+| heapq_dijkstra | 1.21 | 1.13 | 1.18 |
+| in_place | 1.06 | 1.04 | 1.07 |
+| itertools_mix | 1.24 | 1.23 | 1.22 |
+| json_roundtrip | 1.09 | 1.05 | 1.08 |
+| lcg | 1.23 | 1.04 | 1.04 |
+| leibniz | 1.10 | 1.40 | 1.12 |
+| list_build | 1.08 | 1.04 | 1.04 |
+| long_lived | 1.12 | 1.04 | 1.08 |
+| mandelbrot | 1.04 | 1.21 | 1.29 |
+| match_classes | 1.55 | 1.54 | 1.70 |
+| match_dispatch | 1.59 | 1.71 | 1.86 |
+| matrix | 1.14 | 1.08 | 1.18 |
+| nested_loops | 1.19 | 1.07 | 1.11 |
+| newton_sqrt | 1.18 | 1.05 | 1.16 |
+| objects | 1.56 | 1.36 | 1.50 |
+| operator_methods | 1.81 | 1.59 | 1.89 |
+| pool_map | 1.04 | 1.21 | 1.26 |
+| primes | 1.08 | 1.12 | 1.08 |
+| properties | 1.52 | 1.17 | 1.23 |
+| regex | 1.22 | 1.19 | 1.30 |
+| set_membership | 1.03 | 1.02 | 1.05 |
+| sieve | 0.79 | 1.00 | 1.04 |
+| slicing | 1.05 | 1.03 | 1.03 |
+| sort_keys | 1.02 | 0.97 | 1.04 |
+| star_args | 1.02 | 1.08 | 1.05 |
+| str_format | 1.02 | 1.01 | 1.02 |
+| string_build | 1.01 | 1.04 | 1.07 |
+| string_compare | 1.04 | 1.08 | 1.09 |
+| string_index | 1.07 | 1.08 | 1.12 |
+| string_methods | 1.05 | 1.05 | 1.06 |
+| string_scan | 1.00 | 1.09 | 1.11 |
+| tak | 1.29 | 1.13 | 1.05 |
+| threads_cpu | 1.14 | 1.20 | 1.26 |
+| tuple_unpack | 1.25 | 1.22 | 1.23 |
+| typed_particles | 1.04 | 1.11 | 1.15 |
+| word_count | 1.03 | 1.04 | 1.06 |
+| xorshift | 1.28 | 1.15 | 1.16 |
+| **geometric mean** | **1.13** | **1.12** | **1.14** |
+
+Single benchmarks move by up to 5–10% between builds, with where the code lands in memory; the geometric mean is steady to 1–2%. Cranelift is ahead on 3–4 benchmarks per machine: deep recursion (fib, ackermann), whose cost is the call sequence, sieve, and a few that differ from machine to machine.
+
+</details>
 
 ## Layout
 
