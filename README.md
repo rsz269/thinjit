@@ -75,95 +75,95 @@ There is no optimizing pass over the IR. One walk over the instructions records 
 
 ## Performance
 
-Measured 2026-12-13 on the master branch. Every program was built for the machine's CPU (`-C target-cpu=…`); that made no measurable difference against a generic build.
+Measured 2026-12-13 on the master branch. Every program was built for the machine's CPU (`-C target-cpu=…`), except on Windows, where the builds are generic; on Axion that made no measurable difference.
 
-| | Intel Core i7-13620H | Cortex-A76, 2.0 GHz | Google Axion (Neoverse V2) | Snapdragon X Elite |
-|---|---|---|---|---|
-| Instruction set | x86-64 | AArch64 | AArch64 | AArch64 |
-| Machine | laptop, one P-core | Cubie single-board computer (Allwinner sun60iw2) | Google Cloud `c4a-highcpu-2` | Qualcomm reference design, Windows 11 |
-| Compile time, ns per IR instruction (small / medium / large functions) | 84 / 89 / 87 | 237 / 229 / 282 | 92 / 95 / 98 | 100 / 105 / 103 |
-| … times faster than Cranelift `speed` | 18.2 / 15.8 / 13.0 | 17.4 / 16.4 / 13.8 | 18.4 / 17.5 / 14.5 | 13.2 / 12.4 / 11.1 |
-| … times faster than Cranelift `none` | 15.3 / 14.1 / 11.6 | 16.0 / 15.3 / 11.5 | 17.7 / 15.7 / 12.1 | 11.8 / 11.7 / 9.5 |
-| Run time of random functions, × Cranelift `speed` | 0.97 / 0.99 / 0.77 | 2.13 / 1.39 / 1.29 | 1.56 / 1.26 / 1.20 | 0.74–0.90 / 0.61–0.68 / 0.58 (see below) |
-| Code, bytes per IR instruction (thinjit / Cranelift `speed`) | 5.7 / 5.0, 4.8 / 4.6, 4.8 / 4.0 | 5.7 / 3.8, 5.9 / 3.4, 5.8 / 3.1 | as on the Cortex-A76 | as on the Cortex-A76 |
-| A bytecode VM's 65 benchmarks: Cranelift's time ÷ thinjit's (geometric mean) | **1.13** | **1.12** | **1.14** | **1.10** |
-| Time measured as | cycles (hardware counters) | cycles (hardware counters) | wall clock (the VM has no counters) | wall clock |
+| | Intel Core i7-13620H | Cortex-A76, 2.0 GHz | Google Axion (Neoverse V2) | Snapdragon X Elite | Snapdragon X2 Elite |
+|---|---|---|---|---|---|
+| Instruction set | x86-64 | AArch64 | AArch64 | AArch64 | AArch64 |
+| Machine | laptop, one P-core | Cubie single-board computer (Allwinner sun60iw2) | Google Cloud `c4a-highcpu-2` | Qualcomm reference design, Windows 11 | Qualcomm reference design (X2E88100), Windows 11, one Prime core |
+| Compile time, ns per IR instruction (small / medium / large functions) | 84 / 89 / 87 | 237 / 229 / 282 | 92 / 95 / 98 | 100 / 105 / 103 | 71 / 75 / 73 |
+| … times faster than Cranelift `speed` | 18.2 / 15.8 / 13.0 | 17.4 / 16.4 / 13.8 | 18.4 / 17.5 / 14.5 | 13.2 / 12.4 / 11.1 | 13.3 / 12.6 / 11.3 |
+| … times faster than Cranelift `none` | 15.3 / 14.1 / 11.6 | 16.0 / 15.3 / 11.5 | 17.7 / 15.7 / 12.1 | 11.8 / 11.7 / 9.5 | 11.7 / 11.9 / 9.6 |
+| Run time of random functions, × Cranelift `speed` | 0.97 / 0.99 / 0.77 | 2.13 / 1.39 / 1.29 | 1.56 / 1.26 / 1.20 | 0.74–0.90 / 0.61–0.68 / 0.58 (see below) | 1.29–1.36 / 1.19–1.50 / 1.12–1.15 |
+| Code, bytes per IR instruction (thinjit / Cranelift `speed`) | 5.7 / 5.0, 4.8 / 4.6, 4.8 / 4.0 | 5.7 / 3.8, 5.9 / 3.4, 5.8 / 3.1 | as on the Cortex-A76 | as on the Cortex-A76 | as on the Cortex-A76 |
+| A bytecode VM's 65 benchmarks: Cranelift's time ÷ thinjit's (geometric mean) | **1.13** | **1.12** | **1.14** | **1.10** | **1.09** |
+| Time measured as | cycles (hardware counters) | cycles (hardware counters) | wall clock (the VM has no counters) | wall clock | wall clock |
 
-The random functions come from `cargo run --release -p thinjit-ref --bin compare` (2000 small, 200 medium and 10 large functions; best of 5). The bytecode VM is a JIT for a Python-like language that can use either backend; each benchmark ran 3 times (5 on Axion, 7 on the Snapdragon) with each backend, alternating, best run kept, compiling included. On x86-64 and the Snapdragon the table is the mean of two such series, which differed by 1.3% and 0.6% in the geometric mean. On the Snapdragon (three runs of `compare`, ranges where they differ), Cranelift's code ran slower than thinjit's, unlike on the other machines with the same code size; why has not been looked into.
+The random functions come from `cargo run --release -p thinjit-ref --bin compare` (2000 small, 200 medium and 10 large functions; best of 5). The bytecode VM is a JIT for a Python-like language that can use either backend; each benchmark ran 3 times (5 on Axion, 7 on the Snapdragons) with each backend, alternating, best run kept, compiling included. On x86-64 and the Snapdragons the table is the mean of two such series, which differed by 1.3% (x86-64), 0.6% (X Elite) and 1.1% (X2 Elite) in the geometric mean. On the Snapdragons `compare` ran three times; ranges are given where the runs differ. On the X Elite it was not pinned to a core, and Cranelift's code ran slower than thinjit's, unlike on every other machine; on the X2 Elite, pinned to a Prime core, the order is as elsewhere. The X Elite figure is likely an artifact of the run moving between cores, and is kept until it can be measured again.
 
 <details>
 <summary>The bytecode VM's benchmarks, one by one: Cranelift's time ÷ thinjit's (above 1: thinjit is faster)</summary>
 
-| Benchmark | i7-13620H | Cortex-A76 | Neoverse V2 | Snapdragon X Elite |
-|---|---:|---:|---:|---:|
-| abstract_shapes | 1.35 | 1.22 | 1.38 | 1.27 |
-| ackermann | 0.90 | 1.09 | 0.98 | 1.02 |
-| binary_tree | 1.18 | 1.14 | 1.30 | 1.12 |
-| boxed_ints | 1.16 | 1.04 | 1.10 | 1.04 |
-| builtins_mix | 1.05 | 1.00 | 1.01 | 1.08 |
-| closures | 1.14 | 1.07 | 1.13 | 1.00 |
-| collatz | 1.07 | 1.21 | 1.02 | 1.08 |
-| comprehensions | 1.03 | 1.05 | 1.00 | 1.03 |
-| context_managers | 1.21 | 0.99 | 1.04 | 1.12 |
-| counter_words | 1.07 | 1.05 | 1.06 | 1.03 |
-| csv_parse | 1.15 | 1.18 | 1.24 | 1.18 |
-| custom_exceptions | 1.09 | 1.08 | 1.09 | 1.05 |
-| dataclass_objects | 1.13 | 1.11 | 1.14 | 1.07 |
-| datetime_math | 1.41 | 1.43 | 1.57 | 1.55 |
-| defaultdict_graph | 0.91 | 1.00 | 1.02 | 1.01 |
-| digits | 1.02 | 1.05 | 1.11 | 1.08 |
-| enum_dispatch | 1.14 | 1.11 | 1.17 | 1.09 |
-| exceptions | 1.17 | 1.13 | 1.12 | 1.04 |
-| fib | 0.92 | 1.13 | 0.98 | 0.97 |
-| fizzbuzz | 1.01 | 1.01 | 1.07 | 1.02 |
-| frozenset_keys | 1.13 | 1.12 | 1.17 | 1.13 |
-| fstrings | 1.01 | 1.02 | 1.02 | 1.03 |
-| functools_cache | 1.08 | 1.09 | 1.15 | 1.09 |
-| gcd | 1.09 | 1.07 | 1.03 | 1.03 |
-| generator_pipeline | 1.07 | 1.02 | 1.01 | 1.04 |
-| generators | 1.13 | 1.10 | 0.95 | 0.78 |
-| hash_objects | 1.06 | 1.08 | 1.10 | 1.09 |
-| hashlib_bytes | 1.14 | 1.04 | 1.06 | 1.09 |
-| heapq_dijkstra | 1.21 | 1.13 | 1.18 | 1.04 |
-| in_place | 1.06 | 1.04 | 1.07 | 1.08 |
-| itertools_mix | 1.24 | 1.23 | 1.22 | 1.17 |
-| json_roundtrip | 1.09 | 1.05 | 1.08 | 1.08 |
-| lcg | 1.23 | 1.04 | 1.04 | 1.05 |
-| leibniz | 1.10 | 1.40 | 1.12 | 1.13 |
-| list_build | 1.08 | 1.04 | 1.04 | 1.02 |
-| long_lived | 1.12 | 1.04 | 1.08 | 1.06 |
-| mandelbrot | 1.04 | 1.21 | 1.29 | 1.25 |
-| match_classes | 1.55 | 1.54 | 1.70 | 1.30 |
-| match_dispatch | 1.59 | 1.71 | 1.86 | 1.42 |
-| matrix | 1.14 | 1.08 | 1.18 | 1.08 |
-| nested_loops | 1.19 | 1.07 | 1.11 | 1.10 |
-| newton_sqrt | 1.18 | 1.05 | 1.16 | 1.68 |
-| objects | 1.56 | 1.36 | 1.50 | 1.27 |
-| operator_methods | 1.81 | 1.59 | 1.89 | 1.50 |
-| pool_map | 1.04 | 1.21 | 1.26 | 1.02 |
-| primes | 1.08 | 1.12 | 1.08 | 1.08 |
-| properties | 1.52 | 1.17 | 1.23 | 1.14 |
-| regex | 1.22 | 1.19 | 1.30 | 1.21 |
-| set_membership | 1.03 | 1.02 | 1.05 | 1.03 |
-| sieve | 0.79 | 1.00 | 1.04 | 1.04 |
-| slicing | 1.05 | 1.03 | 1.03 | 1.02 |
-| sort_keys | 1.02 | 0.97 | 1.04 | 1.02 |
-| star_args | 1.02 | 1.08 | 1.05 | 1.07 |
-| str_format | 1.02 | 1.01 | 1.02 | 1.01 |
-| string_build | 1.01 | 1.04 | 1.07 | 1.06 |
-| string_compare | 1.04 | 1.08 | 1.09 | 1.01 |
-| string_index | 1.07 | 1.08 | 1.12 | 1.06 |
-| string_methods | 1.05 | 1.05 | 1.06 | 1.06 |
-| string_scan | 1.00 | 1.09 | 1.11 | 1.05 |
-| tak | 1.29 | 1.13 | 1.05 | 1.08 |
-| threads_cpu | 1.14 | 1.20 | 1.26 | 1.14 |
-| tuple_unpack | 1.25 | 1.22 | 1.23 | 1.13 |
-| typed_particles | 1.04 | 1.11 | 1.15 | 1.20 |
-| word_count | 1.03 | 1.04 | 1.06 | 1.03 |
-| xorshift | 1.28 | 1.15 | 1.16 | 1.06 |
-| **geometric mean** | **1.13** | **1.12** | **1.14** | **1.10** |
+| Benchmark | i7-13620H | Cortex-A76 | Neoverse V2 | Snapdragon X Elite | Snapdragon X2 Elite |
+|---|---:|---:|---:|---:|---:|
+| abstract_shapes | 1.35 | 1.22 | 1.38 | 1.27 | 1.15 |
+| ackermann | 0.90 | 1.09 | 0.98 | 1.02 | 0.98 |
+| binary_tree | 1.18 | 1.14 | 1.30 | 1.12 | 1.12 |
+| boxed_ints | 1.16 | 1.04 | 1.10 | 1.04 | 1.04 |
+| builtins_mix | 1.05 | 1.00 | 1.01 | 1.08 | 1.05 |
+| closures | 1.14 | 1.07 | 1.13 | 1.00 | 0.95 |
+| collatz | 1.07 | 1.21 | 1.02 | 1.08 | 0.98 |
+| comprehensions | 1.03 | 1.05 | 1.00 | 1.03 | 1.01 |
+| context_managers | 1.21 | 0.99 | 1.04 | 1.12 | 1.15 |
+| counter_words | 1.07 | 1.05 | 1.06 | 1.03 | 1.06 |
+| csv_parse | 1.15 | 1.18 | 1.24 | 1.18 | 1.16 |
+| custom_exceptions | 1.09 | 1.08 | 1.09 | 1.05 | 1.09 |
+| dataclass_objects | 1.13 | 1.11 | 1.14 | 1.07 | 1.09 |
+| datetime_math | 1.41 | 1.43 | 1.57 | 1.55 | 1.50 |
+| defaultdict_graph | 0.91 | 1.00 | 1.02 | 1.01 | 1.02 |
+| digits | 1.02 | 1.05 | 1.11 | 1.08 | 1.07 |
+| enum_dispatch | 1.14 | 1.11 | 1.17 | 1.09 | 1.12 |
+| exceptions | 1.17 | 1.13 | 1.12 | 1.04 | 1.08 |
+| fib | 0.92 | 1.13 | 0.98 | 0.97 | 1.05 |
+| fizzbuzz | 1.01 | 1.01 | 1.07 | 1.02 | 1.03 |
+| frozenset_keys | 1.13 | 1.12 | 1.17 | 1.13 | 1.10 |
+| fstrings | 1.01 | 1.02 | 1.02 | 1.03 | 1.02 |
+| functools_cache | 1.08 | 1.09 | 1.15 | 1.09 | 1.11 |
+| gcd | 1.09 | 1.07 | 1.03 | 1.03 | 1.03 |
+| generator_pipeline | 1.07 | 1.02 | 1.01 | 1.04 | 1.00 |
+| generators | 1.13 | 1.10 | 0.95 | 0.78 | 0.76 |
+| hash_objects | 1.06 | 1.08 | 1.10 | 1.09 | 1.06 |
+| hashlib_bytes | 1.14 | 1.04 | 1.06 | 1.09 | 1.08 |
+| heapq_dijkstra | 1.21 | 1.13 | 1.18 | 1.04 | 1.04 |
+| in_place | 1.06 | 1.04 | 1.07 | 1.08 | 1.06 |
+| itertools_mix | 1.24 | 1.23 | 1.22 | 1.17 | 1.18 |
+| json_roundtrip | 1.09 | 1.05 | 1.08 | 1.08 | 1.08 |
+| lcg | 1.23 | 1.04 | 1.04 | 1.05 | 1.06 |
+| leibniz | 1.10 | 1.40 | 1.12 | 1.13 | 1.09 |
+| list_build | 1.08 | 1.04 | 1.04 | 1.02 | 1.04 |
+| long_lived | 1.12 | 1.04 | 1.08 | 1.06 | 1.06 |
+| mandelbrot | 1.04 | 1.21 | 1.29 | 1.25 | 1.33 |
+| match_classes | 1.55 | 1.54 | 1.70 | 1.30 | 1.23 |
+| match_dispatch | 1.59 | 1.71 | 1.86 | 1.42 | 1.37 |
+| matrix | 1.14 | 1.08 | 1.18 | 1.08 | 1.13 |
+| nested_loops | 1.19 | 1.07 | 1.11 | 1.10 | 1.25 |
+| newton_sqrt | 1.18 | 1.05 | 1.16 | 1.68 | 1.63 |
+| objects | 1.56 | 1.36 | 1.50 | 1.27 | 1.22 |
+| operator_methods | 1.81 | 1.59 | 1.89 | 1.50 | 1.57 |
+| pool_map | 1.04 | 1.21 | 1.26 | 1.02 | 1.04 |
+| primes | 1.08 | 1.12 | 1.08 | 1.08 | 0.99 |
+| properties | 1.52 | 1.17 | 1.23 | 1.14 | 1.07 |
+| regex | 1.22 | 1.19 | 1.30 | 1.21 | 1.22 |
+| set_membership | 1.03 | 1.02 | 1.05 | 1.03 | 1.03 |
+| sieve | 0.79 | 1.00 | 1.04 | 1.04 | 1.16 |
+| slicing | 1.05 | 1.03 | 1.03 | 1.02 | 1.06 |
+| sort_keys | 1.02 | 0.97 | 1.04 | 1.02 | 1.00 |
+| star_args | 1.02 | 1.08 | 1.05 | 1.07 | 1.04 |
+| str_format | 1.02 | 1.01 | 1.02 | 1.01 | 1.02 |
+| string_build | 1.01 | 1.04 | 1.07 | 1.06 | 1.10 |
+| string_compare | 1.04 | 1.08 | 1.09 | 1.01 | 1.00 |
+| string_index | 1.07 | 1.08 | 1.12 | 1.06 | 1.07 |
+| string_methods | 1.05 | 1.05 | 1.06 | 1.06 | 1.03 |
+| string_scan | 1.00 | 1.09 | 1.11 | 1.05 | 1.08 |
+| tak | 1.29 | 1.13 | 1.05 | 1.08 | 1.07 |
+| threads_cpu | 1.14 | 1.20 | 1.26 | 1.14 | 1.14 |
+| tuple_unpack | 1.25 | 1.22 | 1.23 | 1.13 | 1.25 |
+| typed_particles | 1.04 | 1.11 | 1.15 | 1.20 | 1.10 |
+| word_count | 1.03 | 1.04 | 1.06 | 1.03 | 1.04 |
+| xorshift | 1.28 | 1.15 | 1.16 | 1.06 | 0.91 |
+| **geometric mean** | **1.13** | **1.12** | **1.14** | **1.10** | **1.09** |
 
-Single benchmarks move by up to 5–10% between builds, with where the code lands in memory; the geometric mean is steady to 1–2%. Cranelift is ahead on 2–4 benchmarks per machine: deep recursion (fib, ackermann), whose cost is the call sequence, sieve, and a few that differ from machine to machine.
+Single benchmarks move by up to 5–10% between builds, with where the code lands in memory; the geometric mean is steady to 1–2%. Cranelift is ahead on 2–6 benchmarks per machine: deep recursion (fib, ackermann), whose cost is the call sequence, sieve, and a few that differ from machine to machine.
 
 </details>
 
