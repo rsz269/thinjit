@@ -4,7 +4,7 @@
 
 ## Goal
 
-A JIT compiler that turns a low-level IR into x86-64 machine code as fast as possible, for use as the JIT backend of a dynamic-language runtime. Its first user, called *the host* below, is a bytecode VM for a Python-like language that also has a Cranelift backend. Compile speed comes first and code quality second. The baseline is Cranelift 0.131.3, the version the host's Cranelift backend uses.
+A JIT compiler that turns a low-level IR into x86-64 machine code as fast as possible, for use as the JIT backend of a dynamic-language runtime. Its first user, called *the host* below, is a bytecode VM for a Python-like language that also has a Cranelift backend. Compile speed comes first and code quality second. The baseline is the current Cranelift: its latest release, now 0.138.1, with `main` checked as well. thinjit has to be competitive with it, both at `opt_level` `speed` and with Cranelift's fastest settings (`none`, `regalloc_algorithm=single_pass`).
 
 Non-goals:
 
@@ -319,6 +319,37 @@ For listings, every instruction carries a `SourceLoc` (a `u32` the front end cho
 - The host currently gives each OS thread its own JIT, so it needs `Send` (made inside the thread is enough today) and, for a background compiler, `Send` compiled code. Sharing one module between threads works but the host does not need it yet.
 
 ## Measurements
+
+### Against current Cranelift (2026-12-13)
+
+`thinjit-ref` is built against Cranelift 0.138.1, the latest release, and `compare` also runs Cranelift with `regalloc_algorithm=single_pass`, its register allocator for compile speed ("1pass" below). Cranelift `main` (0.140.0-dev, wasmtime `b3e41b6`) was built in a separate worktree; it needed no change to the translation. The differential test passes 20,000 cases against both, with Cranelift's verifier on (`THINJIT_REF_VERIFY=1`) and off.
+
+i7-13620H, one P-core, `-C target-cpu=native`, the builds alternating, mean of 3 runs. Compile time: how many times thinjit's time Cranelift takes (small / medium / large functions):
+
+| Cranelift setting | 0.138.1 | `main` |
+|---|---|---|
+| `speed` | 17.7 / 14.3 / 9.1 | 17.2 / 13.9 / 8.8 |
+| `none` | 14.3 / 13.6 / 9.8 | 14.5 / 13.7 / 9.8 |
+| `speed`, 1pass | 13.1 / 10.0 / 6.3 | 12.6 / 9.6 / 6.0 |
+| `none`, 1pass | 7.6 / 5.7 / 4.0 | 7.8 / 5.8 / 4.0 |
+
+thinjit took 83 / 88 / 88 ns per IR instruction. Run time of the random functions, thinjit's time ÷ Cranelift's (below 1: thinjit's code is faster):
+
+| Cranelift setting | 0.138.1 | `main` |
+|---|---|---|
+| `speed` | 0.99 / 0.84 / 0.79 | 0.99 / 0.83 / 0.79 |
+| `none` | 0.76 / 0.71 / 0.74 | 0.77 / 0.70 / 0.73 |
+| `speed`, 1pass | 0.81 / 0.79 / 0.76 | 0.81 / 0.78 / 0.76 |
+| `none`, 1pass | 0.66 / 0.69 / 0.72 | 0.66 / 0.69 / 0.72 |
+
+- The gap is smallest on large functions at `speed`: 9× in compile time. Cranelift's code for them is half the size of thinjit's (2.4 bytes per IR instruction against 4.8), though it runs slower here.
+- Cranelift's fastest setting, `none` with `single_pass`, still takes 4.0–7.8 times thinjit's time, and its code runs 1.4–1.5 times as long.
+- `main` is within a few percent of 0.138.1 everywhere.
+- Open question: the random functions are programs no real front end writes. The host's benchmarks run against its own Cranelift backend, which is on an older release; they should be measured again once it moves to the current one.
+
+### Earlier measurements
+
+The figures below were taken against the Cranelift release of their day, which was older.
 
 `cargo run --release -p thinjit-ref --bin compare`: the same random functions compiled by thinjit and by Cranelift. The random functions mix integer and float arithmetic, narrow integers, branches, stack memory and calls. Compile time runs from finished IR to callable code, best of 5.
 

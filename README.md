@@ -2,7 +2,7 @@
 
 A small compiler backend in Rust for JIT compilers, such as those of dynamic-language runtimes. It turns a low-level SSA IR into x86-64 or AArch64 machine code in executable memory, and is built to compile fast. Its API follows Cranelift's, so a front end written for Cranelift is easy to move to it.
 
-- **It compiles 11–18 times faster than Cranelift** without IR verification.
+- **It compiles 9–18 times faster than Cranelift** at `opt_level=speed`, and 4–8 times faster than Cranelift's fastest settings, without IR verification.
 - **The code it generates is competitive with Cranelift's optimized code,** though thinjit does only cheap optimizations.
 - **In a real JIT runtime** that uses thinjit as its backend, benchmarks take 1.09–1.14 times as long with Cranelift's optimized code as with thinjit's, on a range of hardware configurations, x86-64 and ARM (geometric mean, compiling included).
 
