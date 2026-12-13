@@ -424,6 +424,19 @@ Measured with the host changed to use both (it builds each function into the las
 | Run time against `none` | 0.75× | 0.96× | 0.71× |
 | Run time against `speed` | 0.92× | 1.09× | 0.76× |
 
+2026-12-13, x86-64, after the ported AArch64 techniques (variables' liveness, values computed into variables, `base + constant` folded at every use). The generator now also makes helper calls with the internal convention and computed addresses, so the functions differ from the runs above:
+
+| | 2000 small functions | 200 medium | 10 large |
+|---|---:|---:|---:|
+| IR instructions | 273,715 | 206,140 | 149,719 |
+| thinjit | 23.2 ms (85 ns/inst) | 18.5 ms (90 ns/inst) | 13.0 ms (87 ns/inst) |
+| thinjit, verifying first | 31.5 ms | 26.0 ms | 18.3 ms |
+| Cranelift `none` | 352 ms (15.2×) | 258 ms (13.9×) | 148 ms (11.4×) |
+| Cranelift `speed` | 419 ms (18.1×) | 289 ms (15.6×) | 165 ms (12.7×) |
+| Code, bytes/inst (thinjit / Cranelift `speed`) | 5.7 / 5.0 | 4.8 / 4.6 | 4.8 / 4.0 |
+| Run time against `none` | 0.82× | 0.87× | 0.73× |
+| Run time against `speed` | 0.97× | 0.98× | 0.78× |
+
 2026-12-12, AArch64 on a 2.0 GHz Cortex-A76 (`compare`, best of 5):
 
 | | 2000 small functions | 200 medium | 10 large |
