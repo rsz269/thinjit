@@ -98,11 +98,12 @@ pub fn helper_internal_signature() -> Signature {
 // `helper_internal` is `internal_helper` for thinjit: that also overwrites
 // the registers the convention keeps, as a callee with the internal
 // convention may. Cranelift, which knows no such convention, calls
-// `clobbering_helper` for both.
+// `clobbering_helper` for both. The two are named through `sym` operands,
+// which give them the leading underscore Mach-O names have on macOS.
 #[cfg(target_arch = "aarch64")]
 std::arch::global_asm!(
-    ".globl thinjit_ref_clobbering_helper",
-    "thinjit_ref_clobbering_helper:",
+    ".globl {c}",
+    "{c}:",
     "stp x29, x30, [sp, #-16]!",
     "mov x29, sp",
     "bl {h}",
@@ -149,11 +150,11 @@ std::arch::global_asm!(
     "fmov d31, x7",
     "ldp x29, x30, [sp], #16",
     "ret",
-    ".globl thinjit_ref_internal_helper",
-    "thinjit_ref_internal_helper:",
+    ".globl {i}",
+    "{i}:",
     "stp x29, x30, [sp, #-16]!",
     "mov x29, sp",
-    "bl thinjit_ref_clobbering_helper",
+    "bl {c}",
     "mov x19, #0x1919",
     "mov x20, #0x2020",
     "mov x21, #0x2121",
@@ -175,11 +176,13 @@ std::arch::global_asm!(
     "ldp x29, x30, [sp], #16",
     "ret",
     h = sym helper,
+    c = sym thinjit_ref_clobbering_helper,
+    i = sym thinjit_ref_internal_helper,
 );
 #[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
-    ".globl thinjit_ref_clobbering_helper",
-    "thinjit_ref_clobbering_helper:",
+    ".globl {c}",
+    "{c}:",
     "push rbp",
     "mov rbp, rsp",
     "call {h}",
@@ -209,11 +212,11 @@ std::arch::global_asm!(
     "movq xmm15, r11",
     "pop rbp",
     "ret",
-    ".globl thinjit_ref_internal_helper",
-    "thinjit_ref_internal_helper:",
+    ".globl {i}",
+    "{i}:",
     "push rbp",
     "mov rbp, rsp",
-    "call thinjit_ref_clobbering_helper",
+    "call {c}",
     "mov rbx, 0x1b1b",
     "mov r12, 0x1212",
     "mov r13, 0x1313",
@@ -222,6 +225,8 @@ std::arch::global_asm!(
     "pop rbp",
     "ret",
     h = sym helper,
+    c = sym thinjit_ref_clobbering_helper,
+    i = sym thinjit_ref_internal_helper,
 );
 
 unsafe extern "C" {
@@ -870,7 +875,11 @@ impl Gen<'_> {
                     }
                     1 => {
                         let w = 1 + self.rng.below(bits as usize);
-                        let mask = if w == 64 { -1 } else { (1i64 << w) - 1 };
+                        let mask = if w == 64 {
+                            -1
+                        } else {
+                            (1i64 << w).wrapping_sub(1)
+                        };
                         // As a constant of the type: sign-extended.
                         let mask = (mask << (64 - bits)) >> (64 - bits);
                         let f = b.ins().ushr_imm(x, c);

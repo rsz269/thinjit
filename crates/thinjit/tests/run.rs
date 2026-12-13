@@ -101,7 +101,11 @@ fn build_shift_form(b: &mut FunctionBuilder, p: &[Value], ty: Type, c: i64, form
             }
         }
         ShiftForm::Field(w) => {
-            let mask = if w == 64 { -1 } else { (1i64 << w) - 1 };
+            let mask = if w == 64 {
+                -1
+            } else {
+                (1i64 << w).wrapping_sub(1)
+            };
             let mask = (mask << (64 - bits)) >> (64 - bits);
             let f = b.ins().ushr_imm(x, c);
             b.ins().band_imm(f, mask)
@@ -355,7 +359,7 @@ fn external_and_indirect_calls() {
         let d = b.ins().iconst(I32, 3);
         let r1 = b.ins().call(fr, &[a, p[0], c, d]);
         let r1 = b.inst_results(r1)[0];
-        let addr = b.ins().iconst(I64, mix as usize as i64);
+        let addr = b.ins().iconst(I64, mix as *const () as usize as i64);
         let r2 = b.ins().call_indirect(sr, addr, &[p[0], a, r1, d]);
         let r2 = b.inst_results(r2)[0];
         b.ins().return_(&[r2]);
@@ -1159,7 +1163,7 @@ fn a_callee_made_where_argument_registers_are_free() {
         let r = b.inst_results(r)[0];
         b.ins().return_(&[r]);
     });
-    let not_addr = !(weigh6 as usize as i64);
+    let not_addr = !(weigh6 as *const () as usize as i64);
     for x in [0i64, 3, -5, 1 << 33] {
         let a: Vec<i64> = (1..=4).map(|k| x.wrapping_mul(k).wrapping_add(1)).collect();
         let e = x.wrapping_mul(5 + 6 + 7);
@@ -2307,7 +2311,7 @@ mod listing {
         #[cfg(target_arch = "x86_64")]
         {
             let word = |o: usize| u64::from_le_bytes(installed[o..o + 8].try_into().unwrap());
-            assert_eq!(word(r0), helper as usize as u64);
+            assert_eq!(word(r0), helper as *const () as usize as u64);
             assert_eq!(installed[r0 + 8..r0 + 10], [0xff, 0xd0]); // call rax
             assert_ne!(word(r1), 0);
             assert_eq!(installed[r1 + 8..r1 + 10], [0xff, 0x10]); // call [rax]
@@ -2320,7 +2324,7 @@ mod listing {
                 let lit = o + ((insn(o) >> 5) & 0x7ffff) as usize * 4;
                 u64::from_le_bytes(installed[lit..lit + 8].try_into().unwrap())
             };
-            assert_eq!(decode_addr(r0), helper as usize as u64);
+            assert_eq!(decode_addr(r0), helper as *const () as usize as u64);
             assert_eq!(insn(r0 + 4), 0xd503_201f); // nop (direct extern call)
             assert_ne!(decode_addr(r1), 0);
             assert_eq!(insn(r1 + 4), 0xf940_0210); // ldr x16, [x16] (local cell call)
