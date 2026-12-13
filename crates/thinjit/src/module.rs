@@ -293,9 +293,12 @@ extern "C" fn unresolved() -> ! {
 /// Executable memory holding a batch of functions, unmapped on drop.
 struct Region {
     ptr: *mut u8,
+    /// Unused on Windows, where `VirtualFree` releases the whole allocation.
+    #[cfg_attr(windows, allow(dead_code))]
     len: usize,
 }
 
+#[cfg(unix)]
 impl Region {
     fn new(code: &[u8]) -> std::io::Result<Region> {
         // SAFETY: `sysconf` has no preconditions.
@@ -331,6 +334,55 @@ impl Region {
     }
 }
 
+#[cfg(windows)]
+mod win {
+    pub const MEM_COMMIT: u32 = 0x1000;
+    pub const MEM_RESERVE: u32 = 0x2000;
+    pub const MEM_RELEASE: u32 = 0x8000;
+    pub const PAGE_READWRITE: u32 = 0x04;
+    pub const PAGE_EXECUTE_READ: u32 = 0x20;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn VirtualAlloc(addr: *mut u8, size: usize, kind: u32, protect: u32) -> *mut u8;
+        pub fn VirtualProtect(addr: *mut u8, size: usize, protect: u32, old: *mut u32) -> i32;
+        pub fn VirtualFree(addr: *mut u8, size: usize, kind: u32) -> i32;
+        pub fn GetCurrentProcess() -> *mut u8;
+        pub fn FlushInstructionCache(process: *mut u8, addr: *const u8, size: usize) -> i32;
+    }
+}
+
+#[cfg(windows)]
+impl Region {
+    fn new(code: &[u8]) -> std::io::Result<Region> {
+        let len = code.len().div_ceil(4096) * 4096;
+        // SAFETY: fresh read-write pages; nothing aliases them.
+        let ptr = unsafe {
+            win::VirtualAlloc(
+                std::ptr::null_mut(),
+                len,
+                win::MEM_COMMIT | win::MEM_RESERVE,
+                win::PAGE_READWRITE,
+            )
+        };
+        if ptr.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `ptr` is `len >= code.len()` writable bytes, just allocated.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len()) };
+        let mut old = 0;
+        // SAFETY: the pages are ours; from now on they are only executed.
+        if unsafe { win::VirtualProtect(ptr, len, win::PAGE_EXECUTE_READ, &mut old) } == 0 {
+            let e = std::io::Error::last_os_error();
+            // SAFETY: releasing what was just allocated.
+            unsafe { win::VirtualFree(ptr, 0, win::MEM_RELEASE) };
+            return Err(e);
+        }
+        // SAFETY: `[ptr, ptr + len)` is ours, just written.
+        unsafe { win::FlushInstructionCache(win::GetCurrentProcess(), ptr, len) };
+        Ok(Region { ptr, len })
+    }
+}
+
 // SAFETY: a region is memory the module owns and nothing writes once it is
 // made: any thread may run the code in it, and it may be unmapped from any
 // thread (when the module, which owns it, is dropped).
@@ -339,15 +391,22 @@ unsafe impl Sync for Region {}
 
 impl Drop for Region {
     fn drop(&mut self) {
-        // SAFETY: the mapping was made by `Region::new`, and the module, which
-        // owns it, is going away with every function it holds.
-        unsafe { libc::munmap(self.ptr.cast(), self.len) };
+        // SAFETY: the memory was allocated by `Region::new`, and the module,
+        // which owns it, is going away with every function it holds.
+        #[cfg(unix)]
+        unsafe {
+            libc::munmap(self.ptr.cast(), self.len)
+        };
+        #[cfg(windows)]
+        unsafe {
+            win::VirtualFree(self.ptr, 0, win::MEM_RELEASE)
+        };
     }
 }
 
 /// Cleans the data cache to PoU and invalidates the instruction cache for
 /// `[ptr, ptr + len)` so freshly written code is visible to instruction fetch.
-#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+#[cfg(all(target_arch = "aarch64", unix, not(target_os = "macos")))]
 fn flush_icache(ptr: *const u8, len: usize) {
     if len == 0 {
         return;

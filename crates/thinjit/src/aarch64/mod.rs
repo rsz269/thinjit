@@ -420,7 +420,9 @@ impl Codegen {
         let frame = self.frame;
         self.asm.stp_pre(FP, LR, SP, -16);
         self.asm.mov_sp(FP, SP);
-        if frame > 0 {
+        if cfg!(windows) && frame >= 4096 {
+            self.probe_stack(frame as u32);
+        } else if frame > 0 {
             self.asm.add_offset(SP, SP, -(frame as i64), SCRATCH0);
         }
 
@@ -3939,6 +3941,28 @@ impl Codegen {
         self.asm.ldr_lit(X16.0, false, 0, false);
         self.asm.ldr_off(Size::S64, false, X16, X16, 0, X17);
         self.asm.blr(X16);
+    }
+
+    /// `sub sp, sp, #frame` on Windows, which maps a thread's stack a page
+    /// at a time as the page below the lowest one touched is reached: the
+    /// frame is made a page at a time, each page touched as it comes.
+    fn probe_stack(&mut self, frame: u32) {
+        let (pages, rest) = (frame / 4096, frame % 4096);
+        if pages <= 8 {
+            for _ in 0..pages {
+                self.asm.sub_imm(true, SP, SP, 1, true);
+                self.asm.str_off(Size::S64, XZR, SP, 0, SCRATCH0);
+            }
+        } else {
+            self.asm.mov_imm64(SCRATCH0, u64::from(pages));
+            self.asm.sub_imm(true, SP, SP, 1, true);
+            self.asm.str_off(Size::S64, XZR, SP, 0, SCRATCH1);
+            self.asm.sub_imm(true, SCRATCH0, SCRATCH0, 1, false);
+            self.asm.cbnz_rel(true, SCRATCH0, -3);
+        }
+        if rest > 0 {
+            self.asm.sub_imm(true, SP, SP, rest, false);
+        }
     }
 
     /// After a call that clobbers the callee-saved registers: the pinned

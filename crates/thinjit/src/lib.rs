@@ -29,8 +29,14 @@
 //!
 //! See `docs/design.md` for the design and what is not done yet.
 
-#[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), unix)))]
-compile_error!("thinjit generates code only for x86-64 and AArch64 on Unix so far");
+// The x86-64 backend emits the System V calling convention, not Windows'.
+#[cfg(not(any(
+    all(any(target_arch = "x86_64", target_arch = "aarch64"), unix),
+    all(target_arch = "aarch64", windows)
+)))]
+compile_error!(
+    "thinjit generates code only for x86-64 and AArch64 on Unix, and AArch64 on Windows, so far"
+);
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;

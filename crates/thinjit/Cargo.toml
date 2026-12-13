@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[dependencies]
-# Executable memory: `mmap`, `mprotect`, `munmap`.
+# Executable memory: `mmap`, `mprotect`, `munmap`. On Windows, the few
+# kernel32 functions needed are declared in `module.rs`.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"

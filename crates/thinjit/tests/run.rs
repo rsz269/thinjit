@@ -781,6 +781,32 @@ fn comparisons() {
 }
 
 #[test]
+fn frames_larger_than_a_page() {
+    // Windows maps a thread's stack a page at a time, as the page below the
+    // lowest one used is touched: a frame of more than a page must be made a
+    // page at a time. The far end of each slot is written first, on a fresh
+    // thread whose stack has had no deep frames yet. Five pages and less are
+    // made unrolled, more in a loop.
+    for size in [5000u32, 100_000] {
+        let mut m = Module::new();
+        let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+            let ss = b.create_stack_slot(size);
+            let base = b.ins().stack_addr(ss, 0);
+            b.ins().store(p[0], base, 0);
+            b.ins().store(p[1], base, size as i32 - 8);
+            let x = b.ins().load(I64, base, 0);
+            let y = b.ins().load(I64, base, size as i32 - 8);
+            let r = b.ins().bxor(x, y);
+            b.ins().return_(&[r]);
+        });
+        let got = std::thread::spawn(move || f(0x1234, 0x5678_0000))
+            .join()
+            .unwrap();
+        assert_eq!((size, got), (size, 0x5678_1234));
+    }
+}
+
+#[test]
 fn memory_and_stack_slots() {
     // Writes the bytes of x into a stack slot piece by piece, then reads them
     // back in other widths.
