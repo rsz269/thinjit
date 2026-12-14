@@ -473,8 +473,10 @@ impl Codegen {
                 && let Some((_, sig)) = func.entries().iter().find(|e| e.0 == block)
             {
                 (self.avail, self.flags) = (None, None);
-                self.starts
-                    .push((self.asm.pos() as u32, SourceLoc::default()));
+                // The prologue is listed with the block's first instruction.
+                let first = func.block_insts(block).first();
+                let loc = first.map_or(SourceLoc::default(), |&i| func.srcloc(i));
+                self.starts.push((self.asm.pos() as u32, loc));
                 self.prologue(func, block, sig)?;
             }
             let insts = func.block_insts(block);

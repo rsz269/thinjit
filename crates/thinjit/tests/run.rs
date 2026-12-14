@@ -2268,6 +2268,32 @@ mod listing {
     }
 
     #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn an_entry_prologue_has_its_first_instructions_location() {
+        // The first entry at loc 1, the second at loc 2: the second's
+        // prologue is in loc 2's span, which starts where the entry does.
+        let sig = Signature::new(&[I64], &[I64]);
+        let mut func = Function::new("f", sig.clone());
+        let mut b = FunctionBuilder::new(&mut func);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let x = b.block_params(entry)[0];
+        b.set_srcloc(SourceLoc::new(1));
+        b.ins().return_(&[x]);
+        let second = b.create_entry_block(sig);
+        b.switch_to_block(second);
+        let y = b.block_params(second)[0];
+        b.set_srcloc(SourceLoc::new(2));
+        let r = b.ins().iadd_imm(y, 1);
+        b.ins().return_(&[r]);
+        let code = Compiler::new().compile(&func).unwrap();
+        let at = code.entries()[0];
+        let span = code.srclocs().iter().find(|s| s.start == at).copied();
+        assert_eq!(span.map(|s| s.loc.bits()), Some(2));
+    }
+
+    #[test]
     fn a_cleared_function_builds_like_a_new_one() {
         // `clear` keeps the emptied blocks for reuse: none of their
         // parameters or instructions may come back.
