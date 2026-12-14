@@ -1,5 +1,7 @@
 //! Random functions compiled by thinjit and by Cranelift must compute the same
-//! results. `THINJIT_DIFF_CASES` sets how many functions (default 400).
+//! results. `THINJIT_DIFF_CASES` sets how many functions (default 400). Each
+//! is compiled twice by thinjit: calling its helpers through their addresses,
+//! and directly from code placed near them (`Module::with_code_near`).
 
 use thinjit::{Function, Module};
 use thinjit_ref::Reference;
@@ -16,8 +18,10 @@ fn same_results_as_cranelift() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(400);
     let mut ours = Module::new();
+    let mut near = Module::with_code_near(reference_externs()[0].1);
     let mut theirs = Reference::new("speed", &reference_externs());
     let h = declare_helpers(&mut ours);
+    declare_helpers(&mut near);
     declare_reference_helpers(&mut theirs);
     let mut funcs = Vec::new();
     let mut rng = Rng::new(1);
@@ -30,13 +34,17 @@ fn same_results_as_cranelift() {
         let name = format!("f{seed}");
         generate(&mut Rng::new(seed), &name, shape, Some(h), &mut func);
         let id = ours.declare_function(&name, signature());
+        near.declare_function(&name, signature());
         theirs.declare_function(&name, &signature());
         ours.define_function(id, &func)
+            .unwrap_or_else(|e| panic!("{e}\n{func}"));
+        near.define_function(id, &func)
             .unwrap_or_else(|e| panic!("{e}\n{func}"));
         theirs.define(id, &func);
         funcs.push((id, func));
     }
     ours.finalize().unwrap();
+    near.finalize().unwrap();
     theirs.finalize();
     let mut inputs = vec![
         (0, 0),
@@ -49,12 +57,14 @@ fn same_results_as_cranelift() {
     inputs.extend((0..5).map(|_| (rng.int(), rng.int())));
     for (id, func) in &funcs {
         let a: F = unsafe { std::mem::transmute(ours.get_function(*id).unwrap()) };
+        let n: F = unsafe { std::mem::transmute(near.get_function(*id).unwrap()) };
         let b: F = unsafe { std::mem::transmute(theirs.get(*id)) };
         for &(x, y) in &inputs {
-            let (got, want) = (a(x, y), b(x, y));
+            let (got, got_near, want) = (a(x, y), n(x, y), b(x, y));
             assert_eq!(
-                got, want,
-                "{}({x}, {y}): thinjit {got:#x}, Cranelift {want:#x}\n{func}",
+                (got, got_near),
+                (want, want),
+                "{}({x}, {y}): thinjit {got:#x}, with near calls {got_near:#x}, Cranelift {want:#x}\n{func}",
                 func.name
             );
         }

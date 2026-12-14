@@ -912,6 +912,11 @@ impl Asm {
         self.buf.extend_from_slice(&[0xff, 0x10]);
     }
 
+    /// `call rel32` (`E8`), its displacement zero until installed.
+    pub fn call_rel32(&mut self) {
+        self.buf.extend_from_slice(&[0xe8, 0, 0, 0, 0]);
+    }
+
     /// `call r/m64`.
     pub fn call(&mut self, target: impl Into<Rm>) {
         self.op(0, false, false, &[0xff], 2, target.into());

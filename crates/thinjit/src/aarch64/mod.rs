@@ -340,6 +340,9 @@ impl Codegen {
         Codegen::default()
     }
 
+    /// Calls are never near here: `bl` reaches only 128 MiB.
+    pub(crate) fn set_near(&mut self, _: &[bool]) {}
+
     pub fn compile(&mut self, func: &Function, out: &mut CompiledFunction) -> Result<(), Error> {
         // Validate signature limits.
         let (mut ni, mut nf) = (0usize, 0usize);
@@ -3935,7 +3938,11 @@ impl Codegen {
 
     fn emit_call_direct(&mut self, id: FuncId) {
         let offset = self.asm.pos();
-        self.relocs.push(Reloc { offset, func: id });
+        self.relocs.push(Reloc {
+            offset,
+            func: id,
+            near: false,
+        });
         // `ldr x16, lit` of the address `patch_call` writes, then
         // `ldr x16, [x16]` (through a function's cell) or `nop`, and the call.
         self.asm.ldr_lit(X16.0, false, 0, false);

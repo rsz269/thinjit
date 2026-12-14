@@ -16,12 +16,14 @@ use crate::Error;
 use crate::arch::Codegen;
 use crate::ir::{FuncId, Function, Signature, SourceLoc};
 
-/// A call of a module's function: the offset of the 8-byte address in the code
-/// that installing fills in, and the function.
+/// A call of a module's function: the offset in the code of what installing
+/// fills in, and the function. That is an 8-byte address, or for a `near` call
+/// (`Compiler::set_near_calls`) the 4-byte displacement of a `call rel32`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Reloc {
     pub offset: u32,
     pub func: FuncId,
+    pub near: bool,
 }
 
 /// The bytes `start..end` of a function's code come from instructions with
@@ -127,6 +129,15 @@ impl Compiler {
             codegen: Codegen::new(),
             verify: true,
         }
+    }
+
+    /// Which functions calls may reach directly, with a `call rel32` on x86-64
+    /// (true at a `FuncId`'s index): those a module placing code near the host's
+    /// (`Module::with_code_near`) finds within reach, as `Module::near_calls`
+    /// gives them. Calls of the others load the address first. None by default;
+    /// ignored on other architectures.
+    pub fn set_near_calls(&mut self, near: &[bool]) {
+        self.codegen.set_near(near);
     }
 
     /// Whether functions are verified before they are compiled (on by default).

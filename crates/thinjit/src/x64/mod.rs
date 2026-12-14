@@ -106,6 +106,8 @@ const FLOAT_ARGS: usize = 8;
 pub struct Codegen {
     /// Whether the processor has SSE4.1, for `roundsd`.
     pub sse41: bool,
+    /// Which functions are called with `call rel32` (`Compiler::set_near_calls`).
+    near: Vec<bool>,
     asm: Asm,
     labels: Vec<Label>,
     slot_disp: Vec<i32>,
@@ -337,6 +339,11 @@ impl Codegen {
             sse41: std::arch::is_x86_feature_detected!("sse4.1"),
             ..Codegen::default()
         }
+    }
+
+    pub(crate) fn set_near(&mut self, near: &[bool]) {
+        self.near.clear();
+        self.near.extend_from_slice(near);
     }
 
     /// Compiles `func`, which must have been verified, into `out`: machine code
@@ -3290,14 +3297,21 @@ impl Codegen {
                 self.asm.call(g);
             }
             Target::Func(func) => {
-                let a = &mut self.asm;
-                a.movabs(RAX, 0);
-                let offset = a.pos() as u32 - 8;
-                out.relocs.push(Reloc { offset, func });
                 if !out.callees.iter().any(|(id, s)| *id == func && s == sig) {
                     out.callees.push((func, sig.clone()));
                 }
-                a.call_through_rax();
+                let a = &mut self.asm;
+                let near = self.near.get(func.index()).copied().unwrap_or(false);
+                if near {
+                    a.call_rel32();
+                } else {
+                    a.movabs(RAX, 0);
+                    a.call_through_rax();
+                }
+                // The 4-byte displacement, or the 8-byte address before
+                // `call [rax]`.
+                let offset = a.pos() as u32 - if near { 4 } else { 10 };
+                out.relocs.push(Reloc { offset, func, near });
             }
         }
         Ok(())

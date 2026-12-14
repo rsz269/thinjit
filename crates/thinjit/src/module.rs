@@ -32,6 +32,16 @@
 //! the cell is set (a release store), and executable memory is never written
 //! again, so no thread can run code that is being changed.
 //!
+//! # Near calls
+//!
+//! On x86-64 a call of an absolute address takes two instructions:
+//! `movabs rax, imm64` and `call rax`. A module made with `with_code_near`
+//! reserves address space within 1 GiB of an address in the host's code, and
+//! puts its code there, as LuaJIT does. Calls of external functions within
+//! 1 GiB of that address are then one `call rel32`, whose displacement
+//! `finalize` fills in once it knows where the code goes. If no such space can
+//! be reserved, the module works as one made with `new`.
+//!
 //! Dropping the module unmaps all its code. No thread may be running it or
 //! about to call it then; that is the owner's to ensure, as with any JIT.
 
@@ -71,6 +81,14 @@ pub struct Module {
     /// Every finalized landing pad: return address to pad address.
     pads: BTreeMap<usize, usize>,
     regions: Vec<Region>,
+    /// Address space near the host's code (`with_code_near`), if reserved.
+    near: Option<Near>,
+    /// For each declared function, whether calls reach it directly
+    /// (`near_calls`).
+    near_ids: Vec<bool>,
+    /// The near calls in `pending`: where each displacement is, and the
+    /// address it is to reach.
+    pending_near: Vec<(usize, usize)>,
 }
 
 impl Default for Module {
@@ -90,7 +108,30 @@ impl Module {
             pending_pads: Vec::new(),
             pads: BTreeMap::new(),
             regions: Vec::new(),
+            near: None,
+            near_ids: Vec::new(),
+            pending_near: Vec::new(),
         }
+    }
+
+    /// A module whose code goes within 1 GiB of `anchor`, an address in the
+    /// host's code, so that calls of external functions also within 1 GiB of
+    /// it are direct (`call rel32`; see "Near calls" above). On architectures
+    /// other than x86-64, or when no address space can be reserved there, the
+    /// same as `new`.
+    pub fn with_code_near(anchor: *const u8) -> Module {
+        let mut m = Module::new();
+        if cfg!(target_arch = "x86_64") {
+            m.near = Near::new(anchor as usize);
+        }
+        m
+    }
+
+    /// For each declared function, by its index: whether calls reach it
+    /// directly. For a host that compiles with a `Compiler` of its own and
+    /// installs the result (`Compiler::set_near_calls`).
+    pub fn near_calls(&self) -> &[bool] {
+        &self.near_ids
     }
 
     /// Whether `define_function` verifies functions first (on by default).
@@ -111,6 +152,8 @@ impl Module {
     }
 
     fn declare(&mut self, name: &str, sig: Signature, kind: Kind, addr: usize) -> FuncId {
+        let near = kind == Kind::Extern && self.near.as_ref().is_some_and(|n| n.reaches(addr));
+        self.near_ids.push(near);
         self.decls.push(Decl {
             name: name.to_string(),
             sig,
@@ -142,6 +185,7 @@ impl Module {
         func: &Function,
     ) -> Result<&CompiledFunction, Error> {
         let mut compiled = std::mem::take(&mut self.compiled);
+        self.compiler.set_near_calls(&self.near_ids);
         let result = self
             .compiler
             .compile_into(func, &mut compiled)
@@ -182,6 +226,14 @@ impl Module {
                     compiled.name, r.func
                 )));
             }
+            if r.near && !self.near_ids[r.func.index()] {
+                return Err(Error::Define(format!(
+                    "%{} calls {} directly, but this module cannot put code within reach of it \
+                     (compile with `Compiler::set_near_calls(module.near_calls())`)",
+                    compiled.name,
+                    self.decls[r.func.index()].name
+                )));
+            }
         }
         for (callee, sig) in &compiled.callees {
             let Some(cdecl) = self.decls.get(callee.index()) else {
@@ -205,8 +257,12 @@ impl Module {
         self.pending_funcs.push((id, start));
         self.pending.extend_from_slice(&compiled.code);
         let mut pending = std::mem::take(&mut self.pending);
-        self.relocate(compiled, &mut pending[start..]);
+        let mut near = std::mem::take(&mut self.pending_near);
+        self.relocate(compiled, &mut pending[start..], |offset, target| {
+            near.push((start + offset, target));
+        });
         self.pending = pending;
+        self.pending_near = near;
         for &(ret, pad) in &compiled.landing_pads {
             self.pending_pads
                 .push((start + ret as usize, start + pad as usize));
@@ -220,8 +276,30 @@ impl Module {
         if self.pending_funcs.is_empty() {
             return Ok(());
         }
-        let region = Region::new(&self.pending).map_err(Error::Memory)?;
-        let base = region.ptr as usize;
+        let len = self.pending.len().div_ceil(page_size()) * page_size();
+        let base = match self.near.as_mut().and_then(|n| n.take(len)) {
+            Some(ptr) => {
+                let base = ptr as usize;
+                for &(offset, target) in &self.pending_near {
+                    patch_near_call(&mut self.pending, offset, base, target)
+                        .expect("code near the anchor reaches what is near it");
+                }
+                commit(ptr, len, &self.pending).map_err(Error::Memory)?;
+                base
+            }
+            None if self.pending_near.is_empty() => {
+                let region = Region::new(&self.pending).map_err(Error::Memory)?;
+                let base = region.ptr as usize;
+                self.regions.push(region);
+                base
+            }
+            None => {
+                return Err(Error::Memory(std::io::Error::other(
+                    "no address space is left within reach of the host's code \
+                     for code that calls it directly",
+                )));
+            }
+        };
         for &(ret, pad) in &self.pending_pads {
             self.pads.insert(base + ret, base + pad);
         }
@@ -232,27 +310,46 @@ impl Module {
                 .cell
                 .store(base + offset, Ordering::Release);
         }
-        self.regions.push(region);
         self.pending.clear();
         self.pending_funcs.clear();
         self.pending_pads.clear();
+        self.pending_near.clear();
         Ok(())
     }
 
-    /// The code of `compiled` as `install` writes it: each call of a function
-    /// of the module through its cell (`call [rax]`), each of an external
-    /// function direct (`call rax`). For listings. Panics if a callee is not
-    /// declared in this module.
-    pub fn relocated(&self, compiled: &CompiledFunction) -> Vec<u8> {
+    /// The code of `compiled` as it runs at `base`, where it was installed
+    /// (`get_function`): each call of a function of the module through its
+    /// cell (`call [rax]`), each of an external function with its address
+    /// (`call rax`) or, if near, by its displacement (`call rel32`). For
+    /// listings. Panics if a callee is not declared in this module.
+    pub fn relocated(&self, compiled: &CompiledFunction, base: usize) -> Vec<u8> {
         let mut code = compiled.code.clone();
-        self.relocate(compiled, &mut code);
+        let mut near = Vec::new();
+        self.relocate(compiled, &mut code, |offset, target| {
+            near.push((offset, target))
+        });
+        for (offset, target) in near {
+            // Out of reach only if `base` is not where the code was installed.
+            let _ = patch_near_call(&mut code, offset, base, target);
+        }
         code
     }
 
-    /// Writes the callees' addresses into `code`, a copy of `compiled`'s.
-    fn relocate(&self, compiled: &CompiledFunction, code: &mut [u8]) {
+    /// Writes the callees' addresses into `code`, a copy of `compiled`'s, and
+    /// gives each near call's offset and target to `near`, to be filled in
+    /// once the code's address is known.
+    fn relocate(
+        &self,
+        compiled: &CompiledFunction,
+        code: &mut [u8],
+        mut near: impl FnMut(usize, usize),
+    ) {
         for r in &compiled.relocs {
             let callee = &self.decls[r.func.index()];
+            if r.near {
+                near(r.offset as usize, callee.cell.load(Ordering::Relaxed));
+                continue;
+            }
             let (target, is_extern) = match callee.kind {
                 Kind::Extern => (callee.cell.load(Ordering::Relaxed), true),
                 Kind::Local => (&*callee.cell as *const AtomicUsize as usize, false),
@@ -301,9 +398,7 @@ struct Region {
 #[cfg(unix)]
 impl Region {
     fn new(code: &[u8]) -> std::io::Result<Region> {
-        // SAFETY: `sysconf` has no preconditions.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-        let len = code.len().div_ceil(page) * page;
+        let len = code.len().div_ceil(page_size()) * page_size();
         // SAFETY: an anonymous private mapping of fresh memory; nothing aliases it.
         let ptr = unsafe {
             libc::mmap(
@@ -339,6 +434,7 @@ mod win {
     pub const MEM_COMMIT: u32 = 0x1000;
     pub const MEM_RESERVE: u32 = 0x2000;
     pub const MEM_RELEASE: u32 = 0x8000;
+    pub const PAGE_NOACCESS: u32 = 0x01;
     pub const PAGE_READWRITE: u32 = 0x04;
     pub const PAGE_EXECUTE_READ: u32 = 0x20;
     #[link(name = "kernel32")]
@@ -354,7 +450,7 @@ mod win {
 #[cfg(windows)]
 impl Region {
     fn new(code: &[u8]) -> std::io::Result<Region> {
-        let len = code.len().div_ceil(4096) * 4096;
+        let len = code.len().div_ceil(page_size()) * page_size();
         // SAFETY: fresh read-write pages; nothing aliases them.
         let ptr = unsafe {
             win::VirtualAlloc(
@@ -402,6 +498,221 @@ impl Drop for Region {
             win::VirtualFree(self.ptr, 0, win::MEM_RELEASE)
         };
     }
+}
+
+#[cfg(unix)]
+fn page_size() -> usize {
+    // SAFETY: `sysconf` has no preconditions.
+    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+}
+
+#[cfg(windows)]
+fn page_size() -> usize {
+    4096
+}
+
+/// Fills in a near call (`call rel32`) whose displacement is at `offset`, in
+/// code that runs at `base`. `None` if `target` is out of its reach.
+fn patch_near_call(code: &mut [u8], offset: usize, base: usize, target: usize) -> Option<()> {
+    let next = base as i64 + offset as i64 + 4;
+    let disp = i32::try_from(target as i64 - next).ok()?;
+    code[offset..offset + 4].copy_from_slice(&disp.to_le_bytes());
+    Some(())
+}
+
+/// Code goes within this distance of the anchor (`Module::with_code_near`),
+/// and calls reach directly the functions within this distance of it, less a
+/// page: two such addresses are less than 2 GiB apart, the reach of a
+/// `call rel32`.
+const WINDOW: usize = 1 << 30;
+
+/// Address space is reserved near the anchor this much at a time, at
+/// addresses that are multiples of it.
+const CHUNK: usize = 64 << 20;
+
+/// The alignment of a random address to reserve at: Windows reserves address
+/// space in units of 64 KiB.
+const ALIGN: usize = 64 << 10;
+
+/// A random number, different in each process and at each call.
+fn random_seed() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_usize(&h as *const _ as usize);
+    h.finish() | 1
+}
+
+/// Address space reserved near the host's code, inaccessible until code is
+/// written to it (`commit`), handed out a page at a time and never reused.
+struct Near {
+    anchor: usize,
+    /// Each reserved range: its start, length, and how much of it is used.
+    chunks: Vec<(*mut u8, usize, usize)>,
+}
+
+impl Near {
+    /// Reserves the first chunk; `None` if none can be had near `anchor`.
+    fn new(anchor: usize) -> Option<Near> {
+        let mut near = Near {
+            anchor,
+            chunks: Vec::new(),
+        };
+        near.grow(CHUNK)?;
+        Some(near)
+    }
+
+    /// Whether code near the anchor reaches `target` with a `call rel32`.
+    fn reaches(&self, target: usize) -> bool {
+        target.abs_diff(self.anchor) < WINDOW - 4096
+    }
+
+    /// `len` bytes, a whole number of pages, of reserved memory near the
+    /// anchor; `None` if no more can be reserved there.
+    fn take(&mut self, len: usize) -> Option<*mut u8> {
+        if !(self.chunks.last()).is_some_and(|&(_, size, used)| size - used >= len) {
+            self.grow(len)?;
+        }
+        let (start, _, used) = self.chunks.last_mut().expect("a chunk was reserved");
+        // Within the chunk: `used + len <= size`.
+        let ptr = start.wrapping_add(*used);
+        *used += len;
+        Some(ptr)
+    }
+
+    /// Reserves a chunk of at least `len` bytes within the window. Tries
+    /// random addresses in it first, as LuaJIT does, so that the code's
+    /// address stays random (and not a fixed distance from the host's code),
+    /// then every multiple of `CHUNK` in it from the ends inward, below the
+    /// anchor first: the host's `brk` heap grows up from just above its code.
+    fn grow(&mut self, len: usize) -> Option<()> {
+        let len = len.next_multiple_of(CHUNK);
+        let span = (2 * WINDOW - len) / ALIGN;
+        let lowest = self.anchor.saturating_sub(WINDOW).next_multiple_of(ALIGN);
+        let mut random = random_seed();
+        let random = (0..32).filter_map(|_| {
+            // xorshift64
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            lowest.checked_add((random % span as u64) as usize * ALIGN)
+        });
+        let base = self.anchor & !(CHUNK - 1);
+        let below = (1..16).rev().filter_map(|k| base.checked_sub(k * CHUNK));
+        let above = (1..16).rev().filter_map(|k| base.checked_add(k * CHUNK));
+        for hint in random.chain(below).chain(above) {
+            let Some(ptr) = reserve(hint, len) else {
+                continue;
+            };
+            let start = ptr as usize;
+            if start.abs_diff(self.anchor) <= WINDOW
+                && (start + len).abs_diff(self.anchor) <= WINDOW
+            {
+                self.chunks.push((ptr, len, 0));
+                return Some(());
+            }
+            // SAFETY: just reserved, and not handed out.
+            unsafe { release(ptr, len) };
+        }
+        None
+    }
+}
+
+// SAFETY: as for `Region`: the module owns the address space, and code in it
+// is never written once it runs.
+unsafe impl Send for Near {}
+unsafe impl Sync for Near {}
+
+impl Drop for Near {
+    fn drop(&mut self) {
+        for &(ptr, len, _) in &self.chunks {
+            // SAFETY: reserved by `grow`, and the module, which owns it, is
+            // going away with every function in it.
+            unsafe { release(ptr, len) };
+        }
+    }
+}
+
+/// Reserves `len` bytes of address space, inaccessible, at `hint` if it is
+/// free, otherwise where the system puts it (on Windows, nowhere).
+#[cfg(unix)]
+fn reserve(hint: usize, len: usize) -> Option<*mut u8> {
+    // SAFETY: an anonymous mapping, not fixed: it replaces nothing.
+    let ptr = unsafe {
+        libc::mmap(
+            hint as *mut libc::c_void,
+            len,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        )
+    };
+    (ptr != libc::MAP_FAILED).then_some(ptr.cast())
+}
+
+#[cfg(windows)]
+fn reserve(hint: usize, len: usize) -> Option<*mut u8> {
+    // SAFETY: reserving address space allocates nothing and aliases nothing.
+    let ptr =
+        unsafe { win::VirtualAlloc(hint as *mut u8, len, win::MEM_RESERVE, win::PAGE_NOACCESS) };
+    (!ptr.is_null()).then_some(ptr)
+}
+
+/// Gives back what `reserve` reserved.
+///
+/// # Safety
+///
+/// `[ptr, ptr + len)` is one whole reservation, and nothing runs in it.
+unsafe fn release(ptr: *mut u8, len: usize) {
+    // SAFETY: the caller's.
+    #[cfg(unix)]
+    unsafe {
+        libc::munmap(ptr.cast(), len)
+    };
+    #[cfg(windows)]
+    {
+        let _ = len;
+        // SAFETY: the caller's.
+        unsafe { win::VirtualFree(ptr, 0, win::MEM_RELEASE) };
+    }
+}
+
+/// Makes `len` reserved bytes at `ptr` hold `code` and nothing else, then
+/// executable and never again writable.
+#[cfg(unix)]
+fn commit(ptr: *mut u8, len: usize, code: &[u8]) -> std::io::Result<()> {
+    // SAFETY: `[ptr, ptr + len)` was reserved by this module and handed out
+    // once (`Near::take`); nothing else refers to it yet.
+    unsafe {
+        if libc::mprotect(ptr.cast(), len, libc::PROT_READ | libc::PROT_WRITE) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        std::ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len());
+        if libc::mprotect(ptr.cast(), len, libc::PROT_READ | libc::PROT_EXEC) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    flush_icache(ptr, code.len());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn commit(ptr: *mut u8, len: usize, code: &[u8]) -> std::io::Result<()> {
+    // SAFETY: `[ptr, ptr + len)` was reserved by this module and handed out
+    // once (`Near::take`); nothing else refers to it yet.
+    unsafe {
+        if win::VirtualAlloc(ptr, len, win::MEM_COMMIT, win::PAGE_READWRITE).is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        std::ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len());
+        let mut old = 0;
+        if win::VirtualProtect(ptr, len, win::PAGE_EXECUTE_READ, &mut old) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        win::FlushInstructionCache(win::GetCurrentProcess(), ptr, len);
+    }
+    Ok(())
 }
 
 /// Cleans the data cache to PoU and invalidates the instruction cache for

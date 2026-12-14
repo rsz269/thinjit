@@ -2330,7 +2330,7 @@ mod listing {
             assert_eq!(insn(r1 + 4), 0xf940_0210); // ldr x16, [x16] (local cell call)
         }
         // `relocated` gives the same bytes without reading the installed code.
-        assert_eq!(m.relocated(&code), installed);
+        assert_eq!(m.relocated(&code, at as usize), installed);
         // SAFETY: `at` is `f`, finalized with this signature; `m` outlives the calls.
         let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(at) };
         assert_eq!(f(0), 1 + 10); // helper(0) is 0
@@ -3498,4 +3498,128 @@ fn calls_of_addresses_and_float_bits() {
         b.ins().return_(&[three]);
     });
     assert_eq!(g([3.0, 5.0].as_ptr()), 18.0);
+}
+
+extern "C" fn triple(x: i64) -> i64 {
+    x * 3
+}
+
+/// Code of a module made with `with_code_near` goes within 1 GiB of the
+/// anchor, and calls the external functions near it with `call rel32`; others
+/// still through their address.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn near_calls() {
+    let anchor = triple as *const u8;
+    let mut m = Module::with_code_near(anchor);
+    let sig = Signature::new(&[I64], &[I64]);
+    let near = m.declare_extern("triple", sig.clone(), anchor);
+    // Nothing is mapped this far from the test's own code, and nothing calls it.
+    let far_addr = (anchor as usize).wrapping_add(3 << 30) as *const u8;
+    let far = m.declare_extern("far", sig.clone(), far_addr);
+    let local = m.declare_function("local", sig.clone());
+    assert_eq!(m.near_calls(), [true, false, false]);
+    let calls = |callee: FuncId| {
+        let mut f = Function::new("f", sig.clone());
+        let mut b = FunctionBuilder::new(&mut f);
+        let e = b.create_block();
+        b.append_block_params_for_function_params(e);
+        b.switch_to_block(e);
+        let x = b.block_params(e)[0];
+        let fr = b.import_function(callee, sig.clone());
+        let r = b.ins().call(fr, &[x]);
+        let r = b.inst_results(r)[0];
+        let r = b.ins().iadd_imm(r, 1);
+        b.ins().return_(&[r]);
+        f
+    };
+    let id = m.declare_function("f", sig.clone());
+    let code = m.define_function(id, &calls(near)).unwrap().clone();
+    let r = code.relocs()[0];
+    assert_eq!((r.func, r.near), (near, true));
+    assert_eq!(code.code()[r.offset as usize - 1], 0xe8);
+    m.finalize().unwrap();
+    let at = m.get_function(id).unwrap();
+    assert!((at as usize).abs_diff(anchor as usize) < 1 << 30);
+    // SAFETY: the code is mapped readable and executable, and as long as `m`.
+    let installed = unsafe { std::slice::from_raw_parts(at, code.size()) };
+    assert_eq!(m.relocated(&code, at as usize), installed);
+    // SAFETY: `at` is `f`, finalized with this signature; `m` outlives the call.
+    let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(at) };
+    assert_eq!(f(5), 16);
+    // The far function and the module's own: through an address.
+    for callee in [far, local] {
+        let id = m.declare_function("g", sig.clone());
+        let code = m.define_function(id, &calls(callee)).unwrap();
+        assert!(!code.relocs()[0].near);
+    }
+}
+
+/// Code with near calls cannot go in a module that does not put its code near
+/// their targets; code without them can go in either.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn near_calls_need_a_module_near_their_targets() {
+    let sig = Signature::new(&[I64], &[I64]);
+    let mut near = Module::with_code_near(triple as *const u8);
+    let mut far = Module::new();
+    let ext = near.declare_extern("triple", sig.clone(), triple as *const u8);
+    far.declare_extern("triple", sig.clone(), triple as *const u8);
+    let mut f = Function::new("f", sig.clone());
+    let mut b = FunctionBuilder::new(&mut f);
+    let e = b.create_block();
+    b.append_block_params_for_function_params(e);
+    b.switch_to_block(e);
+    let x = b.block_params(e)[0];
+    let fr = b.import_function(ext, sig.clone());
+    let r = b.ins().call(fr, &[x]);
+    let r = b.inst_results(r)[0];
+    b.ins().return_(&[r]);
+    let mut compiler = thinjit::Compiler::new();
+    compiler.set_near_calls(near.near_calls());
+    let code = compiler.compile(&f).unwrap();
+    let id = far.declare_function("f", sig.clone());
+    let err = far.install(id, &code).unwrap_err().to_string();
+    assert!(err.contains("calls triple directly"), "{err}");
+    let id = near.declare_function("f", sig.clone());
+    near.install(id, &code).unwrap();
+    near.finalize().unwrap();
+    // SAFETY: `f`, finalized with this signature; `near` outlives the call.
+    let g: extern "C" fn(i64) -> i64 =
+        unsafe { std::mem::transmute(near.get_function(id).unwrap()) };
+    assert_eq!(g(4), 12);
+}
+
+/// Past the first range reserved near the anchor (64 MiB, a page per
+/// `finalize`), code goes on in another, still near.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn near_code_past_the_first_reservation() {
+    let anchor = triple as *const u8;
+    let mut m = Module::with_code_near(anchor);
+    m.set_verify(false);
+    let sig = Signature::new(&[I64], &[I64]);
+    let ext = m.declare_extern("triple", sig.clone(), anchor);
+    let mut f = Function::new("f", sig.clone());
+    let mut b = FunctionBuilder::new(&mut f);
+    let e = b.create_block();
+    b.append_block_params_for_function_params(e);
+    b.switch_to_block(e);
+    let x = b.block_params(e)[0];
+    let fr = b.import_function(ext, sig.clone());
+    let r = b.ins().call(fr, &[x]);
+    let r = b.inst_results(r)[0];
+    b.ins().return_(&[r]);
+    let pages = (64 << 20) / 4096 + 2;
+    let mut last = std::ptr::null();
+    for _ in 0..pages {
+        let id = m.declare_function("f", sig.clone());
+        m.define_function(id, &f).unwrap();
+        m.finalize().unwrap();
+        last = m.get_function(id).unwrap();
+    }
+    assert!((last as usize).abs_diff(anchor as usize) < 1 << 30);
+    // SAFETY: `f`, finalized with this signature; `m` outlives the call.
+    let g: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(last) };
+    assert_eq!(g(7), 21);
 }
