@@ -1000,8 +1000,15 @@ impl Function {
         );
         hot.clear();
         hot.resize(self.blocks.len(), false);
+        // From the first entry and every other one not marked cold.
         hot[entry.index()] = true;
         to_visit.push(entry);
+        for &(b, _) in &self.entries {
+            if !self.blocks[b.index()].cold {
+                hot[b.index()] = true;
+                to_visit.push(b);
+            }
+        }
         while let Some(b) = to_visit.pop() {
             if let Some(&last) = self.blocks[b.index()].insts.last() {
                 for_each_target(self, last, |c| {

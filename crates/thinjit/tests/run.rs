@@ -2294,6 +2294,53 @@ mod listing {
     }
 
     #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn an_entry_not_marked_cold_is_laid_out_with_the_hot_code() {
+        // The first entry branches to a cold block (loc 9); the second entry,
+        // not cold, comes after it in the layout, with a block only it leads
+        // to: both go before the cold block.
+        let sig = Signature::new(&[I64], &[I64]);
+        let mut func = Function::new("f", sig.clone());
+        let mut b = FunctionBuilder::new(&mut func);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        let (cold, hot) = (b.create_block(), b.create_block());
+        b.switch_to_block(entry);
+        let x = b.block_params(entry)[0];
+        b.set_srcloc(SourceLoc::new(1));
+        b.ins().brif(x, hot, &[], cold, &[]);
+        b.set_cold_block(cold);
+        b.switch_to_block(cold);
+        b.set_srcloc(SourceLoc::new(9));
+        let k = b.ins().iconst(I64, 9);
+        b.ins().return_(&[k]);
+        let second = b.create_entry_block(sig);
+        b.switch_to_block(second);
+        b.set_srcloc(SourceLoc::new(2));
+        let y = b.block_params(second)[0];
+        let only = b.create_block();
+        b.ins().jump(only, &[]);
+        b.switch_to_block(only);
+        b.set_srcloc(SourceLoc::new(3));
+        let r = b.ins().iadd_imm(y, 1);
+        b.ins().return_(&[r]);
+        b.switch_to_block(hot);
+        b.set_srcloc(SourceLoc::new(4));
+        b.ins().return_(&[x]);
+        b.finalize();
+        let code = Compiler::new().compile(&func).unwrap();
+        let start = |loc: u32| {
+            let spans = code.srclocs().iter();
+            spans.filter(|s| s.loc.bits() == loc).map(|s| s.start).min()
+        };
+        let cold_at = start(9).unwrap();
+        assert_eq!(
+            [2, 3, 4].map(|loc| start(loc).is_some_and(|at| at < cold_at)),
+            [true; 3]
+        );
+    }
+
+    #[test]
     fn a_cleared_function_builds_like_a_new_one() {
         // `clear` keeps the emptied blocks for reuse: none of their
         // parameters or instructions may come back.
