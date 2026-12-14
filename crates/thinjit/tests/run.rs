@@ -34,6 +34,7 @@ fn build(
     b.switch_to_block(entry);
     let ps = b.block_params(entry).to_vec();
     body(&mut b, &ps);
+    b.finalize();
     (id, func)
 }
 
@@ -2750,6 +2751,52 @@ fn unreachable_block_does_not_break_dom_order() {
 /// one reads, needs no more frame with an unreachable block than without.
 /// (Widened over the loop, the twelve values would all be live at once, and
 /// some would go to the frame.)
+/// A cold block's code goes after the hot blocks laid out after it, but its
+/// values are placed by the layout as built: the positions its code is
+/// emitted with must be the layout's. Many values live over different
+/// distances in the cold block, before hot blocks of every length.
+#[test]
+fn a_cold_block_laid_out_before_hot_ones() {
+    let mut got = Vec::new();
+    let mut want = Vec::new();
+    for hot_len in 0..=40i64 {
+        let mut m = Module::new();
+        let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+            let (cold, hot) = (b.create_block(), b.create_block());
+            b.set_cold_block(cold);
+            let neg = b.ins().icmp_imm(IntCC::Slt, p[0], 0);
+            b.ins().brif(neg, cold, &[], hot, &[]);
+            b.switch_to_block(cold);
+            let vs: Vec<Value> = (0..24).map(|k| b.ins().iadd_imm(p[0], k * 7 + 1)).collect();
+            // Read in reverse: each lives a different distance.
+            let mut s = b.ins().iconst(I64, 0);
+            for &v in vs.iter().rev() {
+                s = b.ins().iadd(s, v);
+            }
+            b.ins().return_(&[s]);
+            b.switch_to_block(hot);
+            let mut x = p[0];
+            for _ in 0..hot_len {
+                x = b.ins().iadd_imm(x, 3);
+            }
+            b.ins().return_(&[x]);
+        });
+        for x in [-5i64, -1, 4] {
+            got.push((hot_len, x, f(x)));
+            want.push((
+                hot_len,
+                x,
+                if x < 0 {
+                    24 * x + 1956
+                } else {
+                    x + 3 * hot_len
+                },
+            ));
+        }
+    }
+    assert_eq!(got, want);
+}
+
 #[test]
 fn an_unreachable_block_costs_no_registers() {
     use thinjit::Compiler;

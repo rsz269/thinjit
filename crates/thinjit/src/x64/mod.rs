@@ -433,15 +433,17 @@ impl Codegen {
             self.asm.store64(mem(RBP, self.pinned_disp), RBX);
         }
 
-        let layout = func.layout();
-        for (i, &block) in layout.iter().enumerate() {
-            let next = layout.get(i + 1).copied();
+        // In the order of the code, which may not be the layout's: each
+        // block's positions are the layout's, as `analyze` counts them.
+        let order = func.code_order();
+        for (i, &block) in order.iter().enumerate() {
+            let next = order.get(i + 1).copied();
             self.asm.bind(self.labels[block.index()]);
             // Reached from elsewhere: nothing known about `rax`.
             self.rax = None;
             let insts = func.block_insts(block);
             self.block = Some(block);
-            self.ord += 1; // the block's start, as `analyze` counts
+            self.ord = self.block_start[block.index()] + 1; // the block's start
             for (k, &inst) in insts.iter().enumerate() {
                 self.pos = k;
                 // A new span where the source location changes: neighbours
@@ -3664,32 +3666,6 @@ fn extend(v: i64, size: Size, signed: bool) -> i64 {
         (Size::S32, false) => v as u32 as i64,
         (Size::S32, true) => v as i32 as i64,
         (Size::S64, _) => v,
-    }
-}
-
-/// Calls `g` with each destination of `inst`, if it is a branch.
-fn for_each_target(f: &Function, inst: Inst, mut g: impl FnMut(BlockCall)) {
-    match *f.inst(inst) {
-        InstData::Jump { dest } => g(dest),
-        InstData::Brif {
-            then_dest,
-            else_dest,
-            ..
-        } => {
-            g(then_dest);
-            g(else_dest);
-        }
-        InstData::BrTable { table, .. } => {
-            let t = f.jump_table(table);
-            g(t.default);
-            t.targets.iter().for_each(|&c| g(c));
-        }
-        InstData::TryCall { dests, .. } | InstData::TryCallIndirect { dests, .. } => {
-            let TryDestsData { normal, pad } = f.try_dests(dests);
-            g(normal);
-            g(pad);
-        }
-        _ => {}
     }
 }
 

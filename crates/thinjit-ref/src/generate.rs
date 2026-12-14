@@ -539,6 +539,13 @@ pub fn generate(
             fill_hops(&mut b, &pending);
         }
     }
+    // A quarter of the blocks cold: their code laid out last.
+    for &blk in &blocks[1..] {
+        if g.rng.below(4) == 0 {
+            b.set_cold_block(blk);
+        }
+    }
+    b.finalize();
 }
 
 /// Fills the blocks of `Gen::hops`: each jumps on to the next.

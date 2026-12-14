@@ -679,6 +679,8 @@ pub(crate) struct BlockData {
     pub params: Vec<Value>,
     pub insts: Vec<Inst>,
     pub in_layout: bool,
+    /// Rarely run (`FunctionBuilder::set_cold_block`): laid out last.
+    pub cold: bool,
 }
 
 /// A function this one calls directly: its module id and signature.
@@ -705,6 +707,14 @@ pub struct Function {
     /// Blocks in the order their code is laid out: the order they were first
     /// switched to while building.
     pub(crate) layout: Vec<Block>,
+    /// The order the code of the blocks is laid out in, if not `layout`'s:
+    /// the cold blocks last (`cold_last`). Values are placed by `layout`'s
+    /// order all the same.
+    code_order: Vec<Block>,
+    /// Whether any block is cold, and the buffers `cold_last` reuses.
+    any_cold: bool,
+    hot: Vec<bool>,
+    to_visit: Vec<Block>,
     pub(crate) pool: Vec<Value>,
     pub(crate) stack_slots: Vec<u32>,
     /// The stack slots that are zeroed on entry.
@@ -753,9 +763,12 @@ impl Function {
             b.params.clear();
             b.insts.clear();
             b.in_layout = false;
+            b.cold = false;
             self.spare_blocks.push(b);
         }
         self.layout.clear();
+        self.code_order.clear();
+        self.any_cold = false;
         self.pool.clear();
         self.stack_slots.clear();
         self.zeroed_slots.clear();
@@ -909,6 +922,62 @@ impl Function {
     /// The blocks in layout order; the first is the entry block.
     pub fn layout(&self) -> &[Block] {
         &self.layout
+    }
+
+    /// Marks `block` as rarely run, for `cold_last`.
+    pub(crate) fn set_cold(&mut self, block: Block) {
+        self.blocks[block.index()].cold = true;
+        self.any_cold = true;
+    }
+
+    /// The blocks in the order their code is laid out: `layout`'s, but
+    /// with the cold blocks last (`cold_last`).
+    pub fn code_order(&self) -> &[Block] {
+        match self.code_order.is_empty() {
+            true => &self.layout,
+            false => &self.code_order,
+        }
+    }
+
+    /// Lays the code of these blocks out last, in the order they had: the
+    /// blocks marked cold and those only they lead to, which are the blocks
+    /// not reached from the entry through blocks not marked. The hot path
+    /// then falls through from one block to the next instead of jumping over
+    /// the code it rarely runs. `layout` stays as it was, for placing values:
+    /// a cold block's branch back to the code after the hot block it left
+    /// would look like a loop round all the hot code laid out between.
+    pub(crate) fn cold_last(&mut self) {
+        let Some(&entry) = self.layout.first() else {
+            return;
+        };
+        if !self.any_cold {
+            return;
+        }
+        let (mut hot, mut to_visit) = (
+            std::mem::take(&mut self.hot),
+            std::mem::take(&mut self.to_visit),
+        );
+        hot.clear();
+        hot.resize(self.blocks.len(), false);
+        hot[entry.index()] = true;
+        to_visit.push(entry);
+        while let Some(b) = to_visit.pop() {
+            if let Some(&last) = self.blocks[b.index()].insts.last() {
+                for_each_target(self, last, |c| {
+                    let t = c.block.index();
+                    if !hot[t] && !self.blocks[t].cold {
+                        hot[t] = true;
+                        to_visit.push(c.block);
+                    }
+                });
+            }
+        }
+        // The hot blocks first, then the cold, each in the order they had.
+        let order = &mut self.code_order;
+        order.clear();
+        order.extend(self.layout.iter().filter(|b| hot[b.index()]));
+        order.extend(self.layout.iter().filter(|b| !hot[b.index()]));
+        (self.hot, self.to_visit) = (hot, to_visit);
     }
 
     pub fn num_values(&self) -> usize {
@@ -1218,5 +1287,31 @@ impl Function {
                 )
             }
         }
+    }
+}
+
+/// Calls `g` with each destination of `inst`, if it is a branch.
+pub(crate) fn for_each_target(f: &Function, inst: Inst, mut g: impl FnMut(BlockCall)) {
+    match *f.inst(inst) {
+        InstData::Jump { dest } => g(dest),
+        InstData::Brif {
+            then_dest,
+            else_dest,
+            ..
+        } => {
+            g(then_dest);
+            g(else_dest);
+        }
+        InstData::BrTable { table, .. } => {
+            let t = f.jump_table(table);
+            g(t.default);
+            t.targets.iter().for_each(|&c| g(c));
+        }
+        InstData::TryCall { dests, .. } | InstData::TryCallIndirect { dests, .. } => {
+            let TryDestsData { normal, pad } = f.try_dests(dests);
+            g(normal);
+            g(pad);
+        }
+        _ => {}
     }
 }

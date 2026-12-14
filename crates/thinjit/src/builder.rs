@@ -85,6 +85,17 @@ impl<'f> FunctionBuilder<'f> {
         self.func.block_params(block)
     }
 
+    /// Marks `block` as rarely run: `finalize` lays it out after the blocks
+    /// that are not, with any block only cold blocks lead to.
+    pub fn set_cold_block(&mut self, block: Block) {
+        self.func.set_cold(block);
+    }
+
+    /// Finishes the function: lays out the cold blocks last.
+    pub fn finalize(self) {
+        self.func.cold_last();
+    }
+
     /// Goes on appending to `block`. The first block switched to is the entry
     /// block, and blocks are laid out in the order they are first switched to.
     pub fn switch_to_block(&mut self, block: Block) {
