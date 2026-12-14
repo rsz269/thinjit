@@ -932,6 +932,26 @@ fn verifier_finds_problems() {
     );
 }
 
+/// A `notrap` load whose result nothing uses makes no code: here one from an
+/// address with nothing there, which would fault if it ran, and another kept
+/// only in a variable nothing reads. One that is used reads as any load does.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn an_unused_notrap_load_makes_no_code() {
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+        let nowhere = b.ins().iconst(I64, 8);
+        b.ins().load_notrap(I64, nowhere, 0);
+        let unread = b.declare_var(I64);
+        let x = b.ins().load_notrap(I64, nowhere, 16);
+        b.def_var(unread, x);
+        let got = b.ins().load_notrap(I64, p[0], 8);
+        b.ins().return_(&[got]);
+    });
+    let words = [3_i64, 41];
+    assert_eq!(f(words.as_ptr() as i64), 41);
+}
+
 #[test]
 fn printing() {
     let mut m = Module::new();
@@ -941,6 +961,8 @@ fn printing() {
         let c = b.ins().iconst(I64, 3);
         let s = b.ins().iadd(p[0], c);
         let l = b.ins().sload8(I64, s, -4);
+        let w = b.ins().load_notrap(I64, s, 8);
+        let l = b.ins().iadd(l, w);
         b.ins().jump(next, &[l]);
         b.switch_to_block(next);
         b.ins().return_(&[v]);
@@ -948,7 +970,7 @@ fn printing() {
     assert_eq!(
         func.to_string(),
         "function %show(i64, f64) -> i64 {\n\
-         block0(v0: i64, v1: f64):\n    v3 = iconst.i64 3\n    v4 = iadd v0, v3\n    v5 = sload8.i64 v4 - 4\n    jump block1(v5)\n\
+         block0(v0: i64, v1: f64):\n    v3 = iconst.i64 3\n    v4 = iadd v0, v3\n    v5 = sload8.i64 v4 - 4\n    v6 = load.i64 notrap v4 + 8\n    v7 = iadd v5, v6\n    jump block1(v7)\n\
          block1(v2: i64):\n    return v2\n}\n"
     );
 }

@@ -1211,6 +1211,7 @@ impl Gen<'_> {
                         let (base, off) = self.address(b, access.bytes());
                         let signed = self.rng.below(2) == 0;
                         match (access, signed) {
+                            _ if access == t && signed => b.ins().load_notrap(t, base, off),
                             _ if access == t => b.ins().load(t, base, off),
                             (Type::I8, false) => b.ins().uload8(t, base, off),
                             (Type::I8, true) => b.ins().sload8(t, base, off),

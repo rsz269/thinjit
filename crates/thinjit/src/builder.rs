@@ -246,7 +246,7 @@ macro_rules! ext_load {
     ($($name:ident => $access:ident, $signed:literal),* $(,)?) => {
         $(
             pub fn $name(self, ty: Type, addr: Value, offset: i32) -> Value {
-                let data = InstData::Load { ty, access: Type::$access, signed: $signed, addr, offset };
+                let data = InstData::Load { ty, access: Type::$access, signed: $signed, notrap: false, addr, offset };
                 self.b.append1(data, ty)
             }
         )*
@@ -362,6 +362,23 @@ impl InstBuilder<'_, '_> {
                 ty,
                 access: ty,
                 signed: false,
+                notrap: false,
+                addr,
+                offset,
+            },
+            ty,
+        )
+    }
+
+    /// `load` of memory the front end promises is there: no code at all
+    /// where nothing uses the result.
+    pub fn load_notrap(self, ty: Type, addr: Value, offset: i32) -> Value {
+        self.b.append1(
+            InstData::Load {
+                ty,
+                access: ty,
+                signed: false,
+                notrap: true,
                 addr,
                 offset,
             },

@@ -288,11 +288,13 @@ impl Reference {
                         ty,
                         access,
                         signed,
+                        notrap,
                         addr,
                         offset,
                     } => {
                         let (p, t) = (v(&vals, addr), cl_type(ty));
                         vec![match (access, signed) {
+                            _ if notrap => b.ins().load(t, flags.with_notrap(), p, offset),
                             _ if access == ty => b.ins().load(t, flags, p, offset),
                             (Type::I8, false) => b.ins().uload8(t, flags, p, offset),
                             (Type::I8, true) => b.ins().sload8(t, flags, p, offset),

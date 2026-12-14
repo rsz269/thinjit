@@ -531,11 +531,14 @@ pub enum InstData {
     },
     /// Reads `access.bytes()` bytes at `addr + offset` and gives them as `ty`,
     /// extending with zeros or (if `signed`) the sign bit when `access` is
-    /// narrower than `ty`. Unaligned accesses are allowed.
+    /// narrower than `ty`. Unaligned accesses are allowed. A load marked
+    /// `notrap` reads memory the front end promises is there, so it may be
+    /// left out when nothing uses its result (`FunctionBuilder::load_notrap`).
     Load {
         ty: Type,
         access: Type,
         signed: bool,
+        notrap: bool,
         addr: Value,
         offset: i32,
     },
@@ -1189,11 +1192,13 @@ impl Function {
                 ty,
                 access,
                 signed,
+                notrap,
                 addr,
                 offset,
             } => {
                 if access == ty {
-                    write!(f, "load.{ty} {addr}{}", Off(offset))
+                    let notrap = if notrap { " notrap" } else { "" };
+                    write!(f, "load.{ty}{notrap} {addr}{}", Off(offset))
                 } else {
                     let s = if signed { "s" } else { "u" };
                     write!(f, "{s}load{}.{ty} {addr}{}", access.bits(), Off(offset))

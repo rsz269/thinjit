@@ -250,6 +250,10 @@ pub struct Codegen {
     /// slot and the position; and every `stack_store`'s position, slot and value.
     slot_loads: Vec<(Inst, Value, u32, u32)>,
     slot_stores: Vec<(u32, u32, Value)>,
+    /// By slot: 1 when nothing reads it and its stores' values have lost
+    /// the use each store gave them (`drop_unread_stores`), 2 while that is
+    /// being done.
+    unread: Vec<u8>,
     /// Each variable in a register, as a bit of the masks below: integer
     /// variables 0-2, `xmm` ones 3-5 (`var_bit` by slot, `var_slot_of` by
     /// bit).
@@ -549,6 +553,8 @@ impl Codegen {
         self.loops.clear();
         self.slot_loads.clear();
         self.slot_stores.clear();
+        self.unread.clear();
+        self.unread.resize(f.num_stack_slots(), 0);
         self.call_insts.clear();
         self.addr_insts.clear();
         let addr_insts = &mut self.addr_insts;
@@ -854,8 +860,10 @@ impl Codegen {
         }
         loops.truncate(merged);
         self.has_internal_calls = has_internal_calls;
-        self.fold_addrs(f);
+        // Unused loads first, so that addresses are folded only into the
+        // loads and stores that make code.
         self.drop_unused(f);
+        self.fold_addrs(f);
     }
 
     /// Folds single-use `iadd` (and optional `ishl`/`imul` by 2, 4, or 8)
@@ -865,6 +873,9 @@ impl Codegen {
     fn fold_addrs(&mut self, f: &Function) {
         for n in 0..self.addr_insts.len() {
             let (mem_inst, mem_ord) = self.addr_insts[n];
+            if self.no_code[mem_inst.index()] {
+                continue;
+            }
             let addr = match *f.inst(mem_inst) {
                 InstData::Load { addr, .. } | InstData::Store { addr, .. } => addr,
                 _ => continue,
@@ -903,12 +914,13 @@ impl Codegen {
                     if o > last {
                         break;
                     }
-                    if let InstData::Load {
-                        addr: x, offset, ..
-                    }
-                    | InstData::Store {
-                        addr: x, offset, ..
-                    } = *f.inst(i)
+                    if !self.no_code[i.index()]
+                        && let InstData::Load {
+                            addr: x, offset, ..
+                        }
+                        | InstData::Store {
+                            addr: x, offset, ..
+                        } = *f.inst(i)
                         && x == addr
                         && c.checked_add(offset).is_some()
                     {
@@ -967,6 +979,42 @@ impl Codegen {
     /// else, as making no code. The last first, as one may leave an earlier
     /// one's result unused.
     fn drop_unused(&mut self, f: &Function) {
+        // A store into a slot nothing reads (a variable set but never used) is
+        // no use of its value either; dropping a read of a slot may leave
+        // another slot's stores so, until none is.
+        self.drop_unused_values(f);
+        while self.drop_unread_stores() {
+            self.drop_unused_values(f);
+        }
+    }
+
+    /// Takes a use off each value stored into a slot nothing reads
+    /// (`write_only`): such a store makes no code. Gives whether there were
+    /// any such slots not done before.
+    fn drop_unread_stores(&mut self) -> bool {
+        let mut any = false;
+        for k in 0..self.unread.len() {
+            if self.unread[k] == 0 && self.write_only(StackSlot::new(k)) {
+                self.unread[k] = 2;
+                any = true;
+            }
+        }
+        if any {
+            for &(_, slot, value) in &self.slot_stores {
+                if self.unread[slot as usize] == 2 {
+                    self.uses[value.index()] -= 1;
+                }
+            }
+            for u in &mut self.unread {
+                *u = (*u).min(1);
+            }
+        }
+        any
+    }
+
+    /// The values nothing uses, from the last: their instructions make no
+    /// code where they do nothing else.
+    fn drop_unused_values(&mut self, f: &Function) {
         for &v in self.order.iter().rev() {
             if self.uses[v as usize] != 0 {
                 continue;
@@ -995,12 +1043,21 @@ impl Codegen {
                     BinaryOp::Sdiv | BinaryOp::Srem | BinaryOp::Udiv | BinaryOp::Urem
                 ),
                 InstData::Overflow { .. } => self.uses[f.inst_results(inst)[1].index()] == 0,
+                // Memory the front end promises is there.
+                InstData::Load { notrap, .. } => notrap,
                 _ => false,
             };
             if pure {
                 self.no_code[inst.index()] = true;
                 if let InstData::StackLoad { slot, .. } = *f.inst(inst) {
                     self.slot_reads[slot.index()] -= 1;
+                }
+                // (A load from a stack slot's address, folded into
+                // `[rbp + disp]`, did not count the address as a use.)
+                if let InstData::Load { addr, offset, .. } = *f.inst(inst)
+                    && stack_addr_fold(f, addr, offset).is_some()
+                {
+                    continue;
                 }
                 let uses = &mut self.uses;
                 for_each_operand(f, inst, |x| uses[x.index()] -= 1);
@@ -2371,6 +2428,7 @@ impl Codegen {
                 signed,
                 addr,
                 offset,
+                ..
             } => {
                 if let Some((slot, off)) = stack_addr_fold(f, addr, offset) {
                     let m = mem(RBP, self.slot_disp[slot.index()] + off);
