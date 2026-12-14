@@ -223,12 +223,17 @@ pub struct Codegen {
     /// that type. Variables used so get registers (`var_reg`).
     slot_uses: Vec<u32>,
     /// For each stack slot, how often it is read whole (`StackLoad` at offset
-    /// 0), and whether the entry block writes it whole before reading it: a
-    /// zeroed slot read nowhere needs no code at all, and one the entry block
-    /// writes first needs no zeroing, as the entry block runs first.
+    /// 0), and which entry blocks write it whole before reading it, a bit for
+    /// each (`entry_bit`): a zeroed slot read nowhere needs no code at all, and
+    /// one an entry block writes first needs no zeroing in its prologue, as
+    /// the entry block runs first.
     slot_reads: Vec<u32>,
-    read_first: Vec<bool>,
-    set_first: Vec<bool>,
+    read_first: Vec<u64>,
+    set_first: Vec<u64>,
+    /// For each block, its bit if it is an entry: 1 for the first, the next
+    /// for each of `Function::entries` (none past the 63rd, whose prologues
+    /// zero every slot).
+    entry_bit: Vec<u64>,
     slot_ty: Vec<Option<Type>>,
     /// Scratch for `br_table`: argument stubs and target labels.
     jt_stubs: Vec<(Label, BlockCall)>,
@@ -350,6 +355,82 @@ impl Codegen {
         self.near.extend_from_slice(near);
     }
 
+    /// The code at the start of `entry`, an entry block with signature `sig`:
+    /// the frame, the registers it saves, the variables zeroed, and the
+    /// parameters taken from the registers they arrive in.
+    fn prologue(&mut self, func: &Function, entry: Block, sig: &Signature) -> Result<(), Error> {
+        let frame = self.frame;
+        let a = &mut self.asm;
+        a.push_rbp();
+        a.mov_rbp_rsp();
+        if frame > 0 {
+            a.alu_imm(true, Alu::Sub, RSP, frame);
+        }
+        if let Some(disp) = self.saved_disp {
+            for (k, &r) in self.saved.iter().enumerate() {
+                a.store64(mem(RBP, disp + 8 * k as i32), r);
+            }
+        }
+        for &ss in func.zeroed_stack_slots() {
+            // Read nowhere, or written whole by the entry block first.
+            if self.write_only(ss)
+                || self.set_first[ss.index()] & self.entry_bit[entry.index()] != 0
+            {
+                continue;
+            }
+            if self.var_reg[ss.index()] != NO_REG {
+                let g = Gpr(self.var_reg[ss.index()]);
+                self.asm.alu(false, Alu::Xor, g, g);
+                continue;
+            }
+            if self.var_xreg[ss.index()] != NO_REG {
+                let x = Xmm(self.var_xreg[ss.index()]);
+                self.asm.xorps(x, x);
+                continue;
+            }
+            let size = func.stack_slot_size(ss) as i32;
+            for k in (0..size).step_by(8) {
+                self.asm
+                    .mov_imm32(true, mem(RBP, self.slot_disp[ss.index()] + k), 0);
+            }
+        }
+        // The entry's parameters: an entry besides the first has no
+        // parameter of its own for the pinned one.
+        let first = func.layout()[0] == entry;
+        let mut params = func.block_params(entry).iter().copied();
+        let (mut ints, mut floats) = (0, 0);
+        for n in 0..sig.params.len() {
+            let p = match func.pinned {
+                Some(k) if k == n && !first => func.pinned_value().expect("a pinned parameter"),
+                _ => params
+                    .next()
+                    .expect("a parameter for each of the signature's"),
+            };
+            if func.value_type(p) == Type::F64 {
+                if floats == FLOAT_ARGS {
+                    return Err(too_many_args(func, "parameters"));
+                }
+                if self.span[p.index()].first != UNSEEN {
+                    self.fdef(p, Xmm(floats as u8));
+                }
+                floats += 1;
+            } else {
+                let Some(&r) = INT_ARGS.get(ints) else {
+                    return Err(too_many_args(func, "parameters"));
+                };
+                // Unused parameters have no place.
+                if self.span[p.index()].first != UNSEEN {
+                    self.def(p, r);
+                }
+                ints += 1;
+            }
+        }
+        if self.pinned_saved {
+            self.asm.store64(mem(RBP, self.pinned_disp), RBX);
+        }
+        Ok(())
+    }
+
     /// Compiles `func`, which must have been verified, into `out`: machine code
     /// valid at any address once its relocations are patched.
     pub fn compile(&mut self, func: &Function, out: &mut CompiledFunction) -> Result<(), Error> {
@@ -377,65 +458,7 @@ impl Codegen {
         self.var_liveness(func);
         self.ord = 0;
 
-        // Prologue.
-        let frame = self.frame;
-        let a = &mut self.asm;
-        a.push_rbp();
-        a.mov_rbp_rsp();
-        if frame > 0 {
-            a.alu_imm(true, Alu::Sub, RSP, frame);
-        }
-        if let Some(disp) = self.saved_disp {
-            for (k, &r) in self.saved.iter().enumerate() {
-                a.store64(mem(RBP, disp + 8 * k as i32), r);
-            }
-        }
-        for &ss in func.zeroed_stack_slots() {
-            // Read nowhere, or written whole by the entry block first.
-            if self.write_only(ss) || self.set_first[ss.index()] {
-                continue;
-            }
-            if self.var_reg[ss.index()] != NO_REG {
-                let g = Gpr(self.var_reg[ss.index()]);
-                self.asm.alu(false, Alu::Xor, g, g);
-                continue;
-            }
-            if self.var_xreg[ss.index()] != NO_REG {
-                let x = Xmm(self.var_xreg[ss.index()]);
-                self.asm.xorps(x, x);
-                continue;
-            }
-            let size = func.stack_slot_size(ss) as i32;
-            for k in (0..size).step_by(8) {
-                self.asm
-                    .mov_imm32(true, mem(RBP, self.slot_disp[ss.index()] + k), 0);
-            }
-        }
-        let entry = func.layout()[0];
-        let (mut ints, mut floats) = (0, 0);
-        for &p in func.block_params(entry) {
-            if func.value_type(p) == Type::F64 {
-                if floats == FLOAT_ARGS {
-                    return Err(too_many_args(func, "parameters"));
-                }
-                if self.span[p.index()].first != UNSEEN {
-                    self.fdef(p, Xmm(floats as u8));
-                }
-                floats += 1;
-            } else {
-                let Some(&r) = INT_ARGS.get(ints) else {
-                    return Err(too_many_args(func, "parameters"));
-                };
-                // Unused parameters have no place.
-                if self.span[p.index()].first != UNSEEN {
-                    self.def(p, r);
-                }
-                ints += 1;
-            }
-        }
-        if self.pinned_saved {
-            self.asm.store64(mem(RBP, self.pinned_disp), RBX);
-        }
+        self.prologue(func, func.layout()[0], &func.signature)?;
 
         // In the order of the code, which may not be the layout's: each
         // block's positions are the layout's, as `analyze` counts them.
@@ -445,6 +468,15 @@ impl Codegen {
             self.asm.bind(self.labels[block.index()]);
             // Reached from elsewhere: nothing known about `rax`.
             self.rax = None;
+            // An entry of its own: its prologue.
+            if i > 0
+                && let Some((_, sig)) = func.entries().iter().find(|e| e.0 == block)
+            {
+                (self.avail, self.flags) = (None, None);
+                self.starts
+                    .push((self.asm.pos() as u32, SourceLoc::default()));
+                self.prologue(func, block, sig)?;
+            }
             let insts = func.block_insts(block);
             self.block = Some(block);
             self.ord = self.block_start[block.index()] + 1; // the block's start
@@ -498,6 +530,9 @@ impl Codegen {
         self.asm.finish();
         for &(ret, stub) in &self.pads {
             out.landing_pads.push((ret, self.asm.offset(stub)));
+        }
+        for (b, _) in func.entries() {
+            out.entries.push(self.asm.offset(self.labels[b.index()]));
         }
         out.code.extend_from_slice(&self.asm.buf);
         // The return address, the saved `rbp`, and the frame.
@@ -611,12 +646,20 @@ impl Codegen {
         self.slot_reads.clear();
         self.slot_reads.resize(f.num_stack_slots(), 0);
         self.set_first.clear();
-        self.set_first.resize(f.num_stack_slots(), false);
+        self.set_first.resize(f.num_stack_slots(), 0);
         // In the entry block: slots read there so far, before any write.
         self.read_first.clear();
-        self.read_first.resize(f.num_stack_slots(), false);
+        self.read_first.resize(f.num_stack_slots(), 0);
         let read_first = &mut self.read_first[..];
-        let entry_block = f.layout().first().copied();
+        self.entry_bit.clear();
+        self.entry_bit.resize(f.num_blocks(), 0);
+        if let Some(&first) = f.layout().first() {
+            self.entry_bit[first.index()] = 1;
+        }
+        for (n, e) in f.entries().iter().enumerate() {
+            self.entry_bit[e.0.index()] = 2u64.checked_shl(n as u32).unwrap_or(0);
+        }
+        let entry_bit = &self.entry_bit[..];
         self.slot_ty.clear();
         self.slot_ty.resize(f.num_stack_slots(), None);
         let (slot_uses, slot_ty) = (&mut self.slot_uses[..], &mut self.slot_ty[..]);
@@ -676,7 +719,7 @@ impl Codegen {
                         slot_use(slot, Some(ty), offset == 0);
                         slot_loads.push((inst, f.inst_results(inst)[0], slot.index() as u32, ord));
                         slot_reads[slot.index()] += 1;
-                        read_first[slot.index()] |= Some(b) == entry_block;
+                        read_first[slot.index()] |= entry_bit[b.index()];
                     }
                     InstData::StackStore {
                         value,
@@ -687,14 +730,15 @@ impl Codegen {
                         slot_use(slot, Some(ty), offset == 0);
                         slot_stores.push((ord, slot.index() as u32, value));
                         let whole = offset == 0 && ty.bytes() == f.stack_slot_size(slot);
-                        if Some(b) == entry_block && whole && !read_first[slot.index()] {
-                            set_first[slot.index()] = true;
+                        if whole {
+                            let e = entry_bit[b.index()] & !read_first[slot.index()];
+                            set_first[slot.index()] |= e;
                         }
                     }
                     InstData::StackAddr { slot, .. } => {
                         slot_use(slot, None, false);
                         slot_reads[slot.index()] += 1;
-                        read_first[slot.index()] |= Some(b) == entry_block;
+                        read_first[slot.index()] |= entry_bit[b.index()];
                     }
                     InstData::Call { func, args } => {
                         calls.push(ord);
@@ -809,7 +853,7 @@ impl Codegen {
                 };
                 // A block reached only from blocks it dominates, or not at
                 // all, marks nothing (`dom_order`).
-                let reached = Some(b) == entry_block || entered[b.index()] & 1 != 0;
+                let reached = f.is_entry(b) || entered[b.index()] & 1 != 0;
                 for_each_target(f, inst, |c| {
                     for (n, &p) in f.block_params(c.block).iter().enumerate() {
                         at(p, ord, SHARED, false);
@@ -1336,11 +1380,12 @@ impl Codegen {
         // The end of the interval in `held` that ends first: none ends before.
         let mut soonest = u32::MAX;
         let mut used = 0u16;
-        let entry_params = f.block_params(f.layout()[0]);
+        // Every entry's parameters, which arrive in the argument registers.
+        let entry_param =
+            |v: Value| matches!(f.value_def(v), ValueDef::Param(b, _) if f.is_entry(b));
         // The pinned parameter has `rbx` (`REGS[2]`) to itself.
         self.pinned = f
-            .pinned
-            .and_then(|n| entry_params.get(n).copied())
+            .pinned_value()
             .filter(|&p| f.value_type(p).is_int() && self.uses[p.index()] > 0);
         if let Some(p) = self.pinned {
             self.reg[p.index()] = RBX.0;
@@ -1456,8 +1501,7 @@ impl Codegen {
             // where `rdx_clobbers` meets the interval.
             let allowed: u16 = if crosses {
                 CALLEE_SAVED_BITS
-            } else if inside(&self.clobbers, lo, hi.saturating_add(1)) || entry_params.contains(&v)
-            {
+            } else if inside(&self.clobbers, lo, hi.saturating_add(1)) || entry_param(v) {
                 0x7f
             } else if meets(&self.rdx_clobbers, lo, hi) {
                 0x7ff
@@ -1482,7 +1526,7 @@ impl Codegen {
                 && !crosses
                 && !inside(&self.clobbers, lo, hi)
                 && (hint_r != 11 || !meets(&self.rdx_clobbers, lo, hi))
-                && !entry_params.contains(&v)
+                && !entry_param(v)
                 && free & (1 << hint_r) != 0
             {
                 Some(usize::from(hint_r))

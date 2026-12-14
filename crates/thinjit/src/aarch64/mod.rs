@@ -344,6 +344,12 @@ impl Codegen {
     pub(crate) fn set_near(&mut self, _: &[bool]) {}
 
     pub fn compile(&mut self, func: &Function, out: &mut CompiledFunction) -> Result<(), Error> {
+        if !func.entries().is_empty() {
+            return Err(Error::Unsupported(format!(
+                "%{}: entries besides the first are not supported on aarch64 yet",
+                func.name
+            )));
+        }
         // Validate signature limits.
         let (mut ni, mut nf) = (0usize, 0usize);
         for &t in &func.signature.params {

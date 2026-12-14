@@ -280,11 +280,34 @@ pub fn generate(
     let mut b = FunctionBuilder::new(func);
     let n = shape.blocks.max(1);
     let blocks: Vec<_> = (0..n).map(|_| b.create_block()).collect();
-    b.append_block_params_for_function_params(blocks[0]);
+    // A quarter have a second entry (`add_entry`): the first entry block then
+    // only jumps to the first of `blocks` with its parameters, and so does
+    // the second, laid out before or after the rest.
+    let first = (rng.below(4) == 0).then(|| b.create_block());
+    match first {
+        Some(first) => {
+            b.append_block_params_for_function_params(first);
+            for t in signature().params {
+                b.append_block_param(blocks[0], t);
+            }
+        }
+        None => b.append_block_params_for_function_params(blocks[0]),
+    }
     // Half keep a parameter in a register throughout (`pin_param`).
     if rng.below(2) == 0 {
         b.pin_param(rng.below(2));
     }
+    let second = first.map(|first| {
+        b.switch_to_block(first);
+        let params = b.block_params(first).to_vec();
+        b.ins().jump(blocks[0], &params);
+        let second = b.create_entry_block(signature());
+        let early = rng.below(2) == 0;
+        if early {
+            second_entry(&mut b, rng, second, blocks[0]);
+        }
+        (second, early)
+    });
     for &blk in &blocks[1..] {
         for _ in 0..rng.below(4) {
             b.append_block_param(blk, rng.pick(&BLOCK_PARAM_TYPES));
@@ -300,7 +323,7 @@ pub fn generate(
     let slot = b.create_stack_slot(64);
     let vars = VAR_TYPES.map(|t| (b.declare_var(t), t));
     let mut g = Gen {
-        rng,
+        rng: &mut *rng,
         slot,
         helper,
         helper_internal,
@@ -539,13 +562,45 @@ pub fn generate(
             fill_hops(&mut b, &pending);
         }
     }
-    // A quarter of the blocks cold: their code laid out last.
-    for &blk in &blocks[1..] {
+    if let Some((second, false)) = second {
+        second_entry(&mut b, g.rng, second, blocks[0]);
+    }
+    // A quarter of the blocks cold: their code laid out last; the second
+    // entry too.
+    let second = second.map(|(second, _)| second);
+    for &blk in blocks[1..].iter().chain(&second) {
         if g.rng.below(4) == 0 {
             b.set_cold_block(blk);
         }
     }
     b.finalize();
+}
+
+/// Fills `second`, an entry (`add_entry`) of the function's signature: it
+/// jumps to `to`, which takes the same parameters, with its own, each
+/// sometimes changed by a constant, and the pinned parameter's value.
+fn second_entry(
+    b: &mut FunctionBuilder,
+    rng: &mut Rng,
+    second: thinjit::Block,
+    to: thinjit::Block,
+) {
+    b.switch_to_block(second);
+    let mut own = b.block_params(second).to_vec().into_iter();
+    let pinned = b.func.pinned_value();
+    let mut args = Vec::new();
+    for n in 0..signature().params.len() {
+        let v = match b.func.pinned_param() {
+            Some(k) if k == n => pinned.expect("a pinned parameter"),
+            _ => own.next().expect("a parameter for each but the pinned one"),
+        };
+        let v = match rng.below(3) {
+            0 => b.ins().iadd_imm(v, rng.int() >> 8),
+            _ => v,
+        };
+        args.push(v);
+    }
+    b.ins().jump(to, &args);
 }
 
 /// Fills the blocks of `Gen::hops`: each jumps on to the next.

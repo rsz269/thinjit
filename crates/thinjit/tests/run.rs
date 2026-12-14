@@ -952,6 +952,142 @@ fn an_unused_notrap_load_makes_no_code() {
     assert_eq!(f(words.as_ptr() as i64), 41);
 }
 
+/// Entries besides the first (`add_entry`): each has its own parameters and
+/// prologue, and shares the pinned one. Here the first entry and two others
+/// meet in one block, which reads a variable (zeroed by each prologue) and
+/// the pinned pointer.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn entries_besides_the_first() {
+    let mut m = Module::new();
+    let sig = Signature::new(&[I64, I64], &[I64]);
+    let id = m.declare_function("f", sig.clone());
+    let mut func = Function::new("f", sig);
+    let mut b = FunctionBuilder::new(&mut func);
+    let (first, body) = (b.create_block(), b.create_block());
+    b.append_block_params_for_function_params(first);
+    b.pin_param(0);
+    let v = b.append_block_param(body, I64);
+    let w = b.append_block_param(body, F64);
+    let var = b.declare_var(I64);
+    // f(ctx, a): body(2a, 1.5)
+    b.switch_to_block(first);
+    let a = b.block_params(first)[1];
+    let a2 = b.ins().iadd(a, a);
+    let half = b.ins().f64const(1.5);
+    b.ins().jump(body, &[a2, half]);
+    // g(ctx, a, z, c): body(a + c, z), laid out before the body.
+    let g = b.create_entry_block(Signature::new(&[I64, I64, F64, I64], &[I64]));
+    b.switch_to_block(g);
+    let [a, z, c] = b.block_params(g).to_vec()[..] else {
+        unreachable!()
+    };
+    let sum = b.ins().iadd(a, c);
+    b.ins().jump(body, &[sum, z]);
+    // body: ctx[0] + v + trunc(w) + var, and var set to 100.
+    b.switch_to_block(body);
+    let ctx = b.func.pinned_value().unwrap();
+    let k = b.ins().load(I64, ctx, 0);
+    let t = b.ins().fcvt_to_sint(I64, w);
+    let r = b.ins().iadd(k, v);
+    let r = b.ins().iadd(r, t);
+    let old = b.use_var(var);
+    let r = b.ins().iadd(r, old);
+    let hundred = b.ins().iconst(I64, 100);
+    b.def_var(var, hundred);
+    b.ins().return_(&[r]);
+    // h(ctx): body(7, 2.0), laid out last.
+    let h = b.create_entry_block(Signature::new(&[I64], &[I64]));
+    b.switch_to_block(h);
+    let seven = b.ins().iconst(I64, 7);
+    let two = b.ins().f64const(2.0);
+    b.ins().jump(body, &[seven, two]);
+    b.finalize();
+    assert!(
+        func.to_string()
+            .contains("    entry block2 = (i64, i64, f64, i64) -> (i64)\n")
+    );
+    let entries = m.define_function(id, &func).unwrap().entries().to_vec();
+    m.finalize().unwrap();
+    let code = m.get_function(id).unwrap();
+    // SAFETY: each entry has the signature it is called with.
+    let (f, g, h) = unsafe {
+        (
+            std::mem::transmute::<*const u8, extern "C" fn(*const i64, i64) -> i64>(code),
+            std::mem::transmute::<*const u8, extern "C" fn(*const i64, i64, f64, i64) -> i64>(
+                code.add(entries[0] as usize),
+            ),
+            std::mem::transmute::<*const u8, extern "C" fn(*const i64) -> i64>(
+                code.add(entries[1] as usize),
+            ),
+        )
+    };
+    let ctx = [1000_i64];
+    assert_eq!(
+        (f(&ctx[0], 5), g(&ctx[0], 5, 3.75, 20), h(&ctx[0])),
+        (1011, 1028, 1009)
+    );
+}
+
+/// Entries the verifier refuses, and branches to one.
+#[test]
+fn verifier_checks_entries() {
+    let mut m = Module::new();
+    let (id, mut func) = build(&mut m, "bad_entries", &[I64, I64], &[I64], |b, p| {
+        b.pin_param(0);
+        // Takes the pinned parameter as its own as well.
+        let e = b.create_block();
+        b.append_block_param(e, I64);
+        b.append_block_param(e, I64);
+        b.func.add_entry(e, Signature::new(&[I64, I64], &[I64]));
+        // Returns something else.
+        let r = b.create_entry_block(Signature::new(&[I64], &[F64]));
+        // Takes no integer where the pinned one goes.
+        let f = b.create_entry_block(Signature::new(&[F64], &[I64]));
+        b.ins().jump(r, &[]);
+        for blk in [e, r, f] {
+            b.switch_to_block(blk);
+            b.ins().return_(&[p[1]]);
+        }
+    });
+    // No code.
+    let none = func.create_block();
+    func.add_entry(none, Signature::new(&[I64], &[I64]));
+    // Twice.
+    let first = func.layout()[0];
+    func.add_entry(first, Signature::new(&[I64, I64], &[I64]));
+    let err = m.define_function(id, &func).unwrap_err().to_string();
+    let parts = [
+        "entry block1 takes [I64, I64], but its signature less the pinned parameter is [I64]",
+        "entry block2 must return what the function does, in its calling convention",
+        "entry block3 must take the pinned parameter, an integer, where the function does",
+        "entry block4 has no code",
+        "entry block0 is an entry already",
+        "branch to an entry block",
+    ];
+    assert_eq!(
+        parts.map(|part| (part, err.contains(part))),
+        parts.map(|part| (part, true)),
+        "{err}"
+    );
+}
+
+/// Off x86-64, entries besides the first are not supported yet.
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn entries_besides_the_first_are_x86_only() {
+    let mut m = Module::new();
+    let (id, func) = build(&mut m, "two", &[I64], &[I64], |b, p| {
+        let e = b.create_entry_block(Signature::new(&[I64], &[I64]));
+        b.ins().return_(&[p[0]]);
+        b.switch_to_block(e);
+        let x = b.block_params(e)[0];
+        b.ins().return_(&[x]);
+    });
+    let err = m.define_function(id, &func).unwrap_err().to_string();
+    assert!(err.contains("not supported on aarch64 yet"), "{err}");
+}
+
 #[test]
 fn printing() {
     let mut m = Module::new();

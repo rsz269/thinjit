@@ -48,6 +48,7 @@ pub struct CompiledFunction {
     pub(crate) data: Vec<(u32, u32)>,
     pub(crate) landing_pads: Vec<(u32, u32)>,
     pub(crate) frame_size: u32,
+    pub(crate) entries: Vec<u32>,
 }
 
 impl CompiledFunction {
@@ -60,6 +61,13 @@ impl CompiledFunction {
         self.data.clear();
         self.landing_pads.clear();
         self.frame_size = 0;
+        self.entries.clear();
+    }
+
+    /// Where each entry `Function::add_entry` added starts, in order, as an
+    /// offset in the code.
+    pub fn entries(&self) -> &[u32] {
+        &self.entries
     }
 
     pub fn name(&self) -> &str {

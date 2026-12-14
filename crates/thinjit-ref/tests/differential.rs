@@ -35,13 +35,24 @@ fn same_results_as_cranelift() {
         generate(&mut Rng::new(seed), &name, shape, Some(h), &mut func);
         let id = ours.declare_function(&name, signature());
         near.declare_function(&name, signature());
-        theirs.declare_function(&name, &signature());
-        ours.define_function(id, &func)
-            .unwrap_or_else(|e| panic!("{e}\n{func}"));
-        near.define_function(id, &func)
-            .unwrap_or_else(|e| panic!("{e}\n{func}"));
-        theirs.define(id, &func);
-        funcs.push((id, func));
+        let theirs_id = theirs.declare_function(&name, &signature());
+        let entries = (ours.define_function(id, &func))
+            .unwrap_or_else(|e| panic!("{e}\n{func}"))
+            .entries()
+            .to_vec();
+        let near_entries = (near.define_function(id, &func))
+            .unwrap_or_else(|e| panic!("{e}\n{func}"))
+            .entries()
+            .to_vec();
+        theirs.define(theirs_id, &func);
+        // Each entry besides the first: Cranelift's is a function of its own.
+        let mut others = Vec::new();
+        for n in 0..entries.len() {
+            let other = theirs.declare_function(&format!("{name}_{n}"), &signature());
+            theirs.define_entry(other, &func, Some(n));
+            others.push((entries[n], near_entries[n], other));
+        }
+        funcs.push((id, theirs_id, func, others));
     }
     ours.finalize().unwrap();
     near.finalize().unwrap();
@@ -55,18 +66,31 @@ fn same_results_as_cranelift() {
     ];
     let mut rng = Rng::new(99);
     inputs.extend((0..5).map(|_| (rng.int(), rng.int())));
-    for (id, func) in &funcs {
-        let a: F = unsafe { std::mem::transmute(ours.get_function(*id).unwrap()) };
-        let n: F = unsafe { std::mem::transmute(near.get_function(*id).unwrap()) };
-        let b: F = unsafe { std::mem::transmute(theirs.get(*id)) };
-        for &(x, y) in &inputs {
-            let (got, got_near, want) = (a(x, y), n(x, y), b(x, y));
-            assert_eq!(
-                (got, got_near),
-                (want, want),
-                "{}({x}, {y}): thinjit {got:#x}, with near calls {got_near:#x}, Cranelift {want:#x}\n{func}",
-                func.name
-            );
+    let mut entered = 0;
+    for (id, theirs_id, func, others) in &funcs {
+        let (a, n) = (
+            ours.get_function(*id).unwrap(),
+            near.get_function(*id).unwrap(),
+        );
+        let first = (0, 0, *theirs_id);
+        for (e, &(at, near_at, theirs_id)) in std::iter::once(&first).chain(others).enumerate() {
+            // SAFETY: each entry has the signature `F`, and `at` is where it
+            // starts in the function's code.
+            let a: F = unsafe { std::mem::transmute(a.add(at as usize)) };
+            let n: F = unsafe { std::mem::transmute(n.add(near_at as usize)) };
+            let b: F = unsafe { std::mem::transmute(theirs.get(theirs_id)) };
+            for &(x, y) in &inputs {
+                let (got, got_near, want) = (a(x, y), n(x, y), b(x, y));
+                assert_eq!(
+                    (got, got_near),
+                    (want, want),
+                    "{}({x}, {y}) by entry {e}: thinjit {got:#x}, with near calls {got_near:#x}, Cranelift {want:#x}\n{func}",
+                    func.name
+                );
+            }
+            entered += usize::from(e > 0);
         }
     }
+    // Functions with a second entry are among them.
+    assert!(cases < 40 || entered > 0);
 }

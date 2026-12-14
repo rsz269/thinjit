@@ -728,6 +728,9 @@ pub struct Function {
     pub(crate) try_dests: Vec<TryDestsData>,
     /// The parameter kept in a register for the whole function (`pin_param`).
     pub(crate) pinned: Option<usize>,
+    /// The entries besides the first block, each a block and its signature
+    /// (`add_entry`).
+    pub(crate) entries: Vec<(Block, Signature)>,
 }
 
 /// Where a `try_call` goes: on a normal return, and when what it calls raises.
@@ -780,6 +783,7 @@ impl Function {
         self.jump_tables.clear();
         self.try_dests.clear();
         self.pinned = None;
+        self.entries.clear();
     }
 
     /// Keeps the integer parameter numbered `n` in a callee-saved register
@@ -791,6 +795,40 @@ impl Function {
     /// to other values.
     pub fn pin_param(&mut self, n: usize) {
         self.pinned = Some(n);
+    }
+
+    /// Makes `block` an entry of its own, called with `sig` in the function's
+    /// calling convention: a second way in, with a prologue of its own, that
+    /// a caller may use instead of the function's start (`CompiledFunction::
+    /// entries` gives where it starts). Its parameters are the signature's,
+    /// less the pinned one (`pin_param`), which it shares with the first
+    /// entry: the pinned value is the same whichever entry the code came in
+    /// by. Nothing may branch to the block, and the signature returns what the
+    /// function's does. Only on x86-64 so far.
+    pub fn add_entry(&mut self, block: Block, sig: Signature) {
+        self.entries.push((block, sig));
+    }
+
+    /// The entries `add_entry` added, in order.
+    pub fn entries(&self) -> &[(Block, Signature)] {
+        &self.entries
+    }
+
+    /// Whether `block` is an entry: the first block or one `add_entry` made.
+    pub fn is_entry(&self, block: Block) -> bool {
+        self.layout.first() == Some(&block) || self.entries.iter().any(|e| e.0 == block)
+    }
+
+    /// The number of the pinned parameter (`pin_param`), if there is one.
+    pub fn pinned_param(&self) -> Option<usize> {
+        self.pinned
+    }
+
+    /// The pinned parameter's value (`pin_param`), if the function has one.
+    pub fn pinned_value(&self) -> Option<Value> {
+        let entry = *self.layout.first()?;
+        self.pinned
+            .and_then(|n| self.block_params(entry).get(n).copied())
     }
 
     /// Makes a function of a module callable from this one.
@@ -1130,6 +1168,14 @@ impl fmt::Display for Function {
                 "    sig{n} = ({}) -> ({})",
                 types(&s.params),
                 types(&s.returns)
+            )?;
+        }
+        for (block, sig) in &self.entries {
+            writeln!(
+                f,
+                "    entry {block} = ({}) -> ({})",
+                types(&sig.params),
+                types(&sig.returns)
             )?;
         }
         for &block in &self.layout {

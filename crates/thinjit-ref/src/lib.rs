@@ -100,13 +100,16 @@ impl Reference {
         s
     }
 
-    pub fn declare_function(&mut self, name: &str, sig: &Signature) {
+    /// Declares a function; gives its number here, which `define` and `get`
+    /// take (the same as thinjit's while both modules declare the same).
+    pub fn declare_function(&mut self, name: &str, sig: &Signature) -> thinjit::FuncId {
         let s = self.signature(sig);
         self.ids.push(
             self.module
                 .declare_function(name, Linkage::Local, &s)
                 .unwrap(),
         );
+        thinjit::FuncId::from_index(self.ids.len() - 1)
     }
 
     /// An external function, which must be among those `new` was given.
@@ -126,7 +129,20 @@ impl Reference {
     /// Translates `func` and compiles it as function number `id`; gives the size
     /// of its code.
     pub fn define(&mut self, id: thinjit::FuncId, func: &Function) -> usize {
-        self.translate(func);
+        self.define_entry(id, func, None)
+    }
+
+    /// `define`, of the function as entered at its entry numbered `entry`
+    /// (`Function::add_entry`) if one is given: Cranelift has one entry a
+    /// function, so each of thinjit's is a function of its own here, its entry
+    /// block a jump to the block.
+    pub fn define_entry(
+        &mut self,
+        id: thinjit::FuncId,
+        func: &Function,
+        entry: Option<usize>,
+    ) -> usize {
+        self.translate(func, entry);
         self.module
             .define_function(self.ids[id.index()], &mut self.ctx)
             .unwrap_or_else(|e| panic!("{e:?}\n{func}"));
@@ -137,7 +153,7 @@ impl Reference {
 
     /// Only translates `func` into Cranelift's IR, for measuring that alone.
     pub fn translate_only(&mut self, func: &Function) {
-        self.translate(func);
+        self.translate(func, None);
         self.module.clear_context(&mut self.ctx);
     }
 
@@ -150,9 +166,14 @@ impl Reference {
     }
 
     /// Builds `func` in `self.ctx.func`, block by block in reverse
-    /// postorder, which puts every definition before its uses.
-    fn translate(&mut self, func: &Function) {
-        self.ctx.func.signature = self.signature(&func.signature);
+    /// postorder, which puts every definition before its uses; from its entry
+    /// numbered `entry`, if one is given.
+    fn translate(&mut self, func: &Function, entry: Option<usize>) {
+        let (start, sig) = match entry {
+            Some(n) => (func.entries()[n].0, &func.entries()[n].1),
+            None => (func.layout()[0], &func.signature),
+        };
+        self.ctx.func.signature = self.signature(sig);
         let mut sigs = Vec::new();
         for n in 0..func.num_sig_refs() {
             sigs.push(self.signature(func.sig_ref(thinjit::SigRef::from_index(n))));
@@ -196,9 +217,28 @@ impl Reference {
                 .map(|&x| BlockArg::Value(v(vals, x)))
                 .collect::<Vec<_>>()
         };
-        for blk in reverse_postorder(func) {
-            b.switch_to_block(blocks[blk.index()]);
-            if blk == func.layout()[0] {
+        // An entry besides the first: a block of the signature's parameters,
+        // the pinned one the value of the first entry's.
+        let first = blocks[start.index()];
+        let jump_in = entry.map(|_| {
+            let jump_in = b.create_block();
+            b.append_block_params_for_function_params(jump_in);
+            let params = b.block_params(jump_in).to_vec();
+            let mut args = Vec::new();
+            for (n, &p) in params.iter().enumerate() {
+                match func.pinned_value() {
+                    Some(pinned) if func.pinned_param() == Some(n) => {
+                        vals[pinned.index()] = Some(p)
+                    }
+                    _ => args.push(BlockArg::Value(p)),
+                }
+            }
+            (jump_in, args)
+        });
+        for blk in reverse_postorder(func, start) {
+            if blk == start {
+                let entry_block = jump_in.as_ref().map_or(first, |j| j.0);
+                b.switch_to_block(entry_block);
                 // Zeroed slots: Cranelift's are not, so zero them on entry.
                 for &ss in func.zeroed_stack_slots() {
                     let zero = b.ins().iconst(types::I64, 0);
@@ -206,6 +246,12 @@ impl Reference {
                         b.ins().stack_store(ptr, zero, slots[ss.index()], k);
                     }
                 }
+                if let Some((_, args)) = &jump_in {
+                    b.ins().jump(first, args);
+                    b.switch_to_block(first);
+                }
+            } else {
+                b.switch_to_block(blocks[blk.index()]);
             }
             for &inst in func.block_insts(blk) {
                 let results: Vec<cl::Value> = match *func.inst(inst) {
@@ -519,8 +565,7 @@ fn float_cc(cc: FloatCC) -> CFloat {
 
 /// The blocks reachable from the entry, each after its dominators: reverse
 /// postorder of a depth-first walk.
-fn reverse_postorder(func: &Function) -> Vec<thinjit::Block> {
-    let entry = func.layout()[0];
+fn reverse_postorder(func: &Function, entry: thinjit::Block) -> Vec<thinjit::Block> {
     let mut seen = vec![false; func.num_blocks()];
     let mut post = Vec::new();
     // (block, its successors not yet walked)

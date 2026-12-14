@@ -81,6 +81,20 @@ impl<'f> FunctionBuilder<'f> {
         }
     }
 
+    /// A new block that is an entry of its own (`Function::add_entry`), with
+    /// a parameter for each of `sig`'s but the pinned one: call `pin_param`
+    /// first.
+    pub fn create_entry_block(&mut self, sig: Signature) -> Block {
+        let block = self.func.create_block();
+        for (n, &ty) in sig.params.iter().enumerate() {
+            if self.func.pinned != Some(n) {
+                self.func.append_block_param(block, ty);
+            }
+        }
+        self.func.add_entry(block, sig);
+        block
+    }
+
     pub fn block_params(&self, block: Block) -> &[Value] {
         self.func.block_params(block)
     }

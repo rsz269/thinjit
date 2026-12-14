@@ -83,6 +83,7 @@ impl Verifier<'_> {
                 _ => {}
             }
         }
+        self.check_entries();
         for (bi, &block) in f.layout().iter().enumerate() {
             let insts = f.block_insts(block);
             match insts.last() {
@@ -179,6 +180,50 @@ impl Verifier<'_> {
         Some(self.func.try_dests(d))
     }
 
+    /// Checks the entries `add_entry` added: blocks with code, other than the
+    /// first, each once, whose parameters are the signature's but the pinned
+    /// one, which must be an integer, in the function's calling convention
+    /// and returning what it returns.
+    fn check_entries(&mut self) {
+        let f = self.func;
+        for (n, (block, sig)) in f.entries().iter().enumerate() {
+            let block = *block;
+            let msg = if block.index() >= f.num_blocks() || !f.blocks[block.index()].in_layout {
+                Some("has no code".to_string())
+            } else if f.layout()[0] == block || f.entries()[..n].iter().any(|e| e.0 == block) {
+                Some("is an entry already".to_string())
+            } else if sig.returns != f.signature.returns || sig.call_conv != f.signature.call_conv {
+                Some("must return what the function does, in its calling convention".to_string())
+            } else if f
+                .pinned
+                .is_some_and(|k| sig.params.get(k).is_none_or(|t| !t.is_int()))
+            {
+                Some(
+                    "must take the pinned parameter, an integer, where the function does"
+                        .to_string(),
+                )
+            } else {
+                let mut want = sig.params.clone();
+                if let Some(k) = f.pinned {
+                    want.remove(k);
+                }
+                let have: Vec<Type> = f
+                    .block_params(block)
+                    .iter()
+                    .map(|&v| f.value_type(v))
+                    .collect();
+                (have != want).then(|| {
+                    format!(
+                        "takes {have:?}, but its signature less the pinned parameter is {want:?}"
+                    )
+                })
+            };
+            if let Some(msg) = msg {
+                self.error(None, format_args!("entry {block} {msg}"));
+            }
+        }
+    }
+
     fn check_block_call(&mut self, inst: Inst, call: BlockCall) {
         self.check_block_call_after(inst, call, &[]);
     }
@@ -194,8 +239,8 @@ impl Verifier<'_> {
             );
             return;
         }
-        if f.layout()[0] == call.block {
-            self.error(Some(inst), format_args!("branch to the entry block"));
+        if f.is_entry(call.block) {
+            self.error(Some(inst), format_args!("branch to an entry block"));
         }
         let bparams = f.block_params(call.block);
         if bparams.len() < results.len()
@@ -494,7 +539,9 @@ impl Verifier<'_> {
 
     /// Checks that each value is defined before its uses, in reachable code, with
     /// dominators computed as Cooper, Harvey and Kennedy do ("A simple, fast
-    /// dominance algorithm", 2001).
+    /// dominance algorithm", 2001). With several entries, a root of no code
+    /// comes before them all (numbered after the blocks); the pinned
+    /// parameter, which every entry gives, is defined there.
     fn check_dominance(&mut self) {
         let f = self.func;
         let nb = f.layout().len();
@@ -502,7 +549,14 @@ impl Verifier<'_> {
         for (i, &b) in f.layout().iter().enumerate() {
             layout_index[b.index()] = i;
         }
+        let root = nb;
+        let roots: Vec<usize> = std::iter::once(0)
+            .chain(f.entries().iter().map(|e| layout_index[e.0.index()]))
+            .collect();
         let succs = |bi: usize| -> Vec<usize> {
+            if bi == root {
+                return roots.clone();
+            }
             let last = *f.block_insts(f.layout()[bi]).last().unwrap();
             let mut dests = Vec::new();
             f.branch_destinations(last, &mut dests);
@@ -511,12 +565,13 @@ impl Verifier<'_> {
                 .map(|c| layout_index[c.block.index()])
                 .collect()
         };
-        // Reverse postorder from the entry, iteratively.
+        let nb = nb + 1;
+        // Reverse postorder from the root, iteratively.
         let mut rpo_num = vec![usize::MAX; nb];
         let mut postorder = Vec::with_capacity(nb);
         let mut visited = vec![false; nb];
-        let mut stack = vec![(0usize, succs(0), 0usize)];
-        visited[0] = true;
+        let mut stack = vec![(root, succs(root), 0usize)];
+        visited[root] = true;
         while let Some((b, ss, i)) = stack.last_mut() {
             if *i < ss.len() {
                 let s = ss[*i];
@@ -538,6 +593,12 @@ impl Verifier<'_> {
         let mut dests = Vec::new();
         let mut preds = vec![Vec::new(); nb];
         for &b in &rpo {
+            if b == root {
+                for &r in &roots {
+                    preds[r].push(root);
+                }
+                continue;
+            }
             dests.clear();
             let last = *f.block_insts(f.layout()[b]).last().unwrap();
             f.branch_destinations(last, &mut dests);
@@ -546,7 +607,7 @@ impl Verifier<'_> {
             }
         }
         let mut idom = vec![usize::MAX; nb];
-        idom[0] = 0;
+        idom[root] = root;
         let intersect = |idom: &[usize], mut a: usize, mut b: usize| {
             while a != b {
                 while rpo_num[a] > rpo_num[b] {
@@ -582,11 +643,12 @@ impl Verifier<'_> {
             if a == b {
                 return true;
             }
-            if b == 0 || idom[b] == usize::MAX {
+            if b == root || idom[b] == usize::MAX {
                 return false;
             }
             b = idom[b];
         };
+        let pinned = f.pinned_value();
         for (bi, &block) in f.layout().iter().enumerate() {
             if !visited[bi] {
                 continue; // unreachable code is not checked
@@ -594,6 +656,7 @@ impl Verifier<'_> {
             for (n, &inst) in f.block_insts(block).iter().enumerate() {
                 for_each_operand(f, inst, |v| {
                     let ok = match f.value_def(v) {
+                        _ if Some(v) == pinned => true,
                         ValueDef::Param(b, _) => {
                             let db = layout_index[b.index()];
                             db != usize::MAX && visited[db] && dominates(db, bi)
