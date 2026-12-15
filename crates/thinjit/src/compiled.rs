@@ -138,7 +138,7 @@ impl CompiledFunction {
         &self.landing_pads
     }
 
-    /// For each call of a `CallConv::Internal` function: the offset it returns
+    /// For each call of a function with an internal convention (`Internal`, `Pinned`): the offset it returns
     /// to, and the source location of the call. A front end that walks the
     /// native stack along the frame pointers finds by a frame's return address
     /// which call its caller is at.

@@ -112,5 +112,5 @@ fn same_results_as_cranelift() {
         }
     }
     // Functions with a second entry are among them.
-    assert!(cases < 40 || entered > 0);
+    assert!(cases < 40 || entered > 0 || cfg!(not(target_arch = "x86_64")));
 }

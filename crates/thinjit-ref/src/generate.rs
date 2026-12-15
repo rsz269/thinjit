@@ -427,8 +427,9 @@ pub fn generate_in(
     let blocks: Vec<_> = (0..n).map(|_| b.create_block()).collect();
     // A quarter have a second entry (`add_entry`): the first entry block then
     // only jumps to the first of `blocks` with its parameters, and so does
-    // the second, laid out before or after the rest.
-    let first = (rng.below(4) == 0).then(|| b.create_block());
+    // the second, laid out before or after the rest. Only x86-64 has them.
+    let second = cfg!(target_arch = "x86_64") && rng.below(4) == 0;
+    let first = second.then(|| b.create_block());
     match first {
         Some(first) => {
             b.append_block_params_for_function_params(first);

@@ -18,6 +18,10 @@ use thinjit_ref::generate::{
     Rng, Shape, declare_helpers, declare_reference_helpers, generate, reference_externs, signature,
 };
 
+/// How many helpers there are, declared before the functions
+/// (`declare_helpers`).
+const HELPERS: usize = 3;
+
 const RUNS: usize = 5;
 
 struct Workload {
@@ -103,7 +107,7 @@ fn cranelift(funcs: &[Function], opt: &str, regalloc: &str, translate_only: bool
         let start = Instant::now();
         let mut code = 0;
         for (n, f) in funcs.iter().enumerate() {
-            let id = FuncId::from_index(n + 2);
+            let id = FuncId::from_index(n + HELPERS);
             if translate_only {
                 r.translate_only(f);
             } else {
@@ -154,7 +158,7 @@ fn main() {
         let funcs: Vec<Function> = (0..w.count)
             .map(|n| {
                 let mut f = Function::default();
-                // The helpers are declared first in both modules: FuncId 0 and 1.
+                // The helpers are declared first in both modules: FuncId 0 on.
                 generate(
                     &mut Rng::new(rng.next_u64()),
                     &format!("{}{n}", w.name),
@@ -243,11 +247,11 @@ fn main() {
             declare_reference_helpers(&mut c);
             for (n, f) in funcs.iter().enumerate() {
                 c.declare_function(&f.name, &signature());
-                c.define(FuncId::from_index(n + 2), f);
+                c.define(FuncId::from_index(n + HELPERS), f);
             }
             c.finalize();
             let theirs: Vec<*const u8> = (0..funcs.len())
-                .map(|n| c.get(FuncId::from_index(n + 2)))
+                .map(|n| c.get(FuncId::from_index(n + HELPERS)))
                 .collect();
             let t = run_time(&theirs, &inputs);
             print!(

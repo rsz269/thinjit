@@ -1,4 +1,4 @@
-//! AArch64 (ARMv8.0-A) code generation, AAPCS64 and `CallConv::Internal`.
+//! AArch64 (ARMv8.0-A) code generation, AAPCS64 and the internal conventions.
 //!
 //! Frame layout (16-byte aligned SP at all times):
 //!   [FP + 8]          caller's LR (x30)
@@ -22,9 +22,8 @@ use crate::ir::*;
 use crate::verify::for_each_operand;
 use asm::*;
 
-/// Patches a call site emitted by `emit_call_direct`:
-///   `movz x16, #imm0; movk x16, #imm1, lsl #16; movk x16, #imm2, lsl #32;
-///    movk x16, #imm3, lsl #48; ldr x16, [x16] | nop; blr x16`
+/// Patches an address emitted by `emit_address`, here for a call:
+///   `ldr x16, lit; ldr x16, [x16] | nop; blr x16`
 pub(crate) fn patch_call(code: &mut [u8], offset: usize, addr: usize, is_extern: bool) {
     // `ldr x16, lit`: the literal it reads gets the address.
     let w = u32::from_le_bytes(code[offset..offset + 4].try_into().expect("4 bytes"));
@@ -72,8 +71,10 @@ const INT_REGS: [Gpr; 25] = [
 ];
 const NUM_CALLER_GPR: usize = 7;
 const NUM_GPR_BEFORE_SAVED: usize = NUM_CALLER_GPR + INT_ARGS.len();
-const PINNED_GPR: Gpr = X19;
-const PINNED_POOL_IDX: usize = NUM_GPR_BEFORE_SAVED; // X19
+/// Where the pinned parameters are (`Function::pinned_params`), which
+/// `CallConv::Pinned` passes there, and their places in `INT_REGS`.
+const PINS: [Gpr; 2] = [X19, X20];
+const PINS_POOL_IDX: [usize; 2] = [NUM_GPR_BEFORE_SAVED, NUM_GPR_BEFORE_SAVED + 1];
 
 /// Allocatable FPR pool: caller-saved first (`0..14`), then the argument
 /// registers (`14..22`), then callee-saved (`22..30`).
@@ -296,9 +297,23 @@ pub(crate) struct Codegen {
     fold: Vec<Fold>,
     /// What the flags hold for the next instruction.
     flags: Option<Flags>,
-    pinned: Option<Value>,
+    /// The parameters kept in registers throughout (`PINS`), if they are used
+    /// or the convention keeps them, and their slots, which landing pads read
+    /// them back from.
+    pinned: [Option<Value>; 2],
+    pinned_disp: [i32; 2],
+    /// Whether the function has landing pads or calls that lose a pinned
+    /// parameter (`loses_pins`), and so they need slots.
     pinned_saved: bool,
-    pinned_disp: i32,
+    /// Whether the function's own convention gives them back.
+    pinned_kept: bool,
+    loses_pins: bool,
+    /// Whether the function, of another convention, calls one with
+    /// `CallConv::Pinned`: no value is then kept in `PINS`.
+    sets_pins: bool,
+    /// For the call being made: the pinned parameters it loses
+    /// (`Function::pins_lost`), and what it adds to the second.
+    lost: ([bool; 2], i32),
     saved_gpr: Vec<Gpr>,
     saved_fpr: Vec<Fpr>,
     saved_gpr_disp: i32,
@@ -496,15 +511,14 @@ impl Codegen {
             let mut fi = 0usize;
             for (&v, &t) in params.iter().zip(&func.signature.params) {
                 if t.is_int() {
+                    // `CallConv::Pinned`'s come in their registers.
+                    let pinned = self.pinned.contains(&Some(v));
+                    if pinned && self.pinned_kept {
+                        continue;
+                    }
                     let arg = INT_ARGS[gi];
                     gi += 1;
-                    if self.pinned == Some(v) {
-                        self.asm.mov_reg(true, PINNED_GPR, arg);
-                        if self.pinned_saved {
-                            self.asm
-                                .str_off(Size::S64, PINNED_GPR, FP, self.pinned_disp, SCRATCH0);
-                        }
-                    } else if self.uses[v.index()] > 0 {
+                    if pinned || self.uses[v.index()] > 0 {
                         self.store_gpr(v, arg);
                     }
                 } else {
@@ -513,6 +527,15 @@ impl Codegen {
                     if self.uses[v.index()] > 0 {
                         self.store_fpr(v, arg);
                     }
+                }
+            }
+        }
+
+        if self.pinned_saved {
+            for (k, r) in PINS.into_iter().enumerate() {
+                if self.pinned[k].is_some() {
+                    self.asm
+                        .str_off(Size::S64, r, FP, self.pinned_disp[k], SCRATCH0);
                 }
             }
         }
@@ -603,6 +626,7 @@ impl Codegen {
         self.plain_calls.clear();
         self.try_calls.clear();
         self.has_internal_calls = false;
+        (self.loses_pins, self.sets_pins) = (false, false);
         self.uses.clear();
         self.uses.resize(nv, 0);
         self.no_code.clear();
@@ -661,6 +685,17 @@ impl Codegen {
                 for_each_operand(func, inst, |v| {
                     self.uses[v.index()] += 1;
                 });
+                if let Some((sig, args)) = call_of(func, inst) {
+                    let conv = sig.call_conv;
+                    self.loses_pins |= func.pins_lost(conv, args).contains(&true);
+                    if conv == CallConv::Pinned {
+                        self.sets_pins |= func.signature.call_conv != conv;
+                        // Made in its register by the call.
+                        if func.pinned_step(args).is_some_and(|k| k != 0) {
+                            self.uses[func.list(args)[1].index()] -= 1;
+                        }
+                    }
+                }
                 match *func.inst(inst) {
                     InstData::Iconst { ty, imm } => {
                         let c = stored_const(ty, imm);
@@ -690,16 +725,6 @@ impl Codegen {
                     _ => {}
                 }
             }
-        }
-
-        // Pin parameter if requested and used.
-        self.pinned = None;
-        if let Some(pidx) = func.pinned
-            && let Some(&entry) = func.layout().first()
-            && let Some(&v) = func.block_params(entry).get(pidx)
-            && func.value_type(v).is_int()
-        {
-            self.pinned = Some(v);
         }
 
         // Mark dead pure instructions.
@@ -859,7 +884,8 @@ impl Codegen {
                         _ => unreachable!(),
                     };
                     let (mut gi, mut fi) = (0, 0);
-                    for (&a, &t) in args.iter().zip(&sig.params) {
+                    let pins = pins_of(sig.call_conv);
+                    for (&a, &t) in args.iter().zip(&sig.params).skip(pins) {
                         let k = if t.is_int() {
                             gi += 1;
                             NUM_CALLER_GPR + gi - 1
@@ -875,7 +901,7 @@ impl Codegen {
                         self.calls.push(ord);
                         self.call_insts.push(inst);
                         self.bad_call |= unsupported_call(&func.func_ref(f).sig);
-                        if func.func_ref(f).sig.call_conv == CallConv::Internal {
+                        if func.func_ref(f).sig.call_conv.is_internal() {
                             self.has_internal_calls = true;
                             self.try_calls.push(ord);
                         }
@@ -884,7 +910,7 @@ impl Codegen {
                         self.calls.push(ord);
                         self.call_insts.push(inst);
                         self.bad_call |= unsupported_call(func.sig_ref(sig));
-                        if func.sig_ref(sig).call_conv == CallConv::Internal {
+                        if func.sig_ref(sig).call_conv.is_internal() {
                             self.has_internal_calls = true;
                             self.try_calls.push(ord);
                         }
@@ -894,7 +920,7 @@ impl Codegen {
                         self.call_insts.push(inst);
                         self.try_calls.push(ord);
                         self.bad_call |= unsupported_call(&func.func_ref(f).sig);
-                        if func.func_ref(f).sig.call_conv == CallConv::Internal {
+                        if func.func_ref(f).sig.call_conv.is_internal() {
                             self.has_internal_calls = true;
                         }
                         let d = func.try_dests(dests);
@@ -906,7 +932,7 @@ impl Codegen {
                         self.call_insts.push(inst);
                         self.try_calls.push(ord);
                         self.bad_call |= unsupported_call(func.sig_ref(sig));
-                        if func.sig_ref(sig).call_conv == CallConv::Internal {
+                        if func.sig_ref(sig).call_conv.is_internal() {
                             self.has_internal_calls = true;
                         }
                         let d = func.try_dests(dests);
@@ -1884,10 +1910,17 @@ impl Codegen {
             }
         }
 
-        // Build sorted order by `span.lo` (skipping pinned param and deferred constants).
+        // The parameters kept in registers throughout.
+        self.pinned_kept = func.signature.call_conv == CallConv::Pinned;
+        let (kept, uses) = (self.pinned_kept, &self.uses);
+        self.pinned = func
+            .pinned_values()
+            .map(|p| p.filter(|&p| func.value_type(p).is_int() && (kept || uses[p.index()] > 0)));
+
+        // Build sorted order by `span.lo` (skipping pinned params and deferred constants).
         self.early.clear();
         self.early.extend(self.order.iter().copied().filter(|&v| {
-            self.pinned != Some(v)
+            !self.pinned.contains(&Some(v))
                 && self.konst[v.index()].is_none()
                 && self.spans[v.index()].lo != UNSEEN
         }));
@@ -1899,7 +1932,8 @@ impl Codegen {
         self.param_reg.resize(nv, NO_REG);
         if let Some(&entry) = func.layout().first() {
             let (mut gi, mut fi) = (0, 0);
-            for &p in func.block_params(entry) {
+            let own = pins_of(func.signature.call_conv);
+            for &p in func.block_params(entry).iter().skip(own) {
                 if func.value_type(p).is_int() {
                     self.param_reg[p.index()] = (NUM_CALLER_GPR + gi) as u8;
                     gi += 1;
@@ -1920,18 +1954,16 @@ impl Codegen {
         let mut gpr_used_mask = 0u64;
         let mut fpr_used_mask = 0u64;
 
-        let pinned_active = self.pinned.is_some();
-        if pinned_active {
-            gpr_used_mask |= 1 << PINNED_POOL_IDX;
+        let mut pinned_mask = 0;
+        for (p, k) in self.pinned.iter().zip(PINS_POOL_IDX) {
+            if p.is_some() || self.sets_pins {
+                pinned_mask |= 1 << k;
+            }
         }
+        gpr_used_mask |= pinned_mask;
         // The argument registers, as masks over the pools.
         let gpr_args = ((1u64 << NUM_GPR_BEFORE_SAVED) - 1) & !((1u64 << NUM_CALLER_GPR) - 1);
         let fpr_args = ((1u64 << NUM_FPR_BEFORE_SAVED) - 1) & !((1u64 << NUM_CALLER_FPR) - 1);
-        let pinned_mask = if pinned_active {
-            1 << PINNED_POOL_IDX
-        } else {
-            0
-        };
         let gpr_all = ((1u64 << INT_REGS.len()) - 1) & !pinned_mask & !self.var_gpr_mask;
         let fpr_all = ((1u64 << FLT_REGS.len()) - 1) & !self.var_fpr_mask;
         gpr_used_mask |= self.var_gpr_mask;
@@ -2204,16 +2236,21 @@ impl Codegen {
             self.ret_disp = 0;
         }
 
-        // 5. Pinned parameter save slot.
-        self.pinned_saved = self.pinned.is_some() && (has_pads || self.has_internal_calls);
+        // 5. The pinned parameters' slots.
+        let pinned = self.pinned.iter().any(Option::is_some);
+        self.pinned_saved = pinned && (has_pads || self.loses_pins);
         if self.pinned_saved {
-            size += 8;
-            check(size)?;
-            self.pinned_disp = -size as i32;
+            for k in 0..PINS.len() {
+                if self.pinned[k].is_some() {
+                    size += 8;
+                    check(size)?;
+                    self.pinned_disp[k] = -size as i32;
+                }
+            }
         }
 
         // 6. Callee-saved GPRs and FPRs.
-        if func.signature.call_conv == CallConv::Internal {
+        if func.signature.call_conv.is_internal() {
             self.saved_gpr.clear();
             self.saved_fpr.clear();
         } else if has_pads || self.has_internal_calls {
@@ -2246,8 +2283,8 @@ impl Codegen {
     // =========================================================================
 
     fn gpr_of(&self, v: Value) -> Option<Gpr> {
-        if self.pinned == Some(v) {
-            return Some(PINNED_GPR);
+        if let Some(k) = self.pinned.iter().position(|&p| p == Some(v)) {
+            return Some(PINS[k]);
         }
         let r = self.reg[v.index()];
         (r != NO_REG).then_some(Gpr(r))
@@ -2803,6 +2840,10 @@ impl Codegen {
                     self.asm.fstr_off(fv, FP, off, SCRATCH0);
                 }
             }
+            InstData::IsLinked { func: fref } => {
+                self.emit_address(func.func_ref(fref).id);
+                self.store_gpr(res[0], X16);
+            }
             InstData::GetFramePointer => {
                 let v = res[0];
                 let d = self.dst_gpr(v);
@@ -2858,12 +2899,12 @@ impl Codegen {
             }
             InstData::Call { func: fref, args } => {
                 let f = func.func_ref(fref);
-                let is_internal = f.sig.call_conv == CallConv::Internal;
+                let is_internal = f.sig.call_conv.is_internal();
                 let live = self.live_after.get(inst.index()).copied().unwrap_or(0);
                 if is_internal {
                     self.sync_vars(true, live);
                 }
-                self.emit_call_args(func.list(args), &f.sig);
+                self.emit_call_args(func, args, &f.sig);
                 self.emit_call_direct(f.id);
                 if is_internal {
                     self.note_internal_call();
@@ -2873,13 +2914,13 @@ impl Codegen {
             }
             InstData::CallIndirect { sig, callee, args } => {
                 let s = func.sig_ref(sig);
-                let is_internal = s.call_conv == CallConv::Internal;
+                let is_internal = s.call_conv.is_internal();
                 let live = self.live_after.get(inst.index()).copied().unwrap_or(0);
                 if is_internal {
                     self.sync_vars(true, live);
                 }
-                let target = self.call_target(callee);
-                self.emit_call_args(func.list(args), s);
+                let target = self.call_target(callee, s.call_conv);
+                self.emit_call_args(func, args, s);
                 self.asm.blr(target);
                 if is_internal {
                     self.note_internal_call();
@@ -2893,12 +2934,12 @@ impl Codegen {
                 dests,
             } => {
                 let f = func.func_ref(fref);
-                let is_internal = f.sig.call_conv == CallConv::Internal;
+                let is_internal = f.sig.call_conv.is_internal();
                 let has_ret = !f.sig.returns.is_empty();
                 let ret_ty = f.sig.returns.first().copied();
                 let keep = self.try_keep(func, dests, is_internal);
                 self.sync_vars(true, keep);
-                self.emit_call_args(func.list(args), &f.sig);
+                self.emit_call_args(func, args, &f.sig);
                 self.emit_call_direct(f.id);
                 let ret_addr = self.asm.pos();
                 if is_internal {
@@ -2921,13 +2962,13 @@ impl Codegen {
                 dests,
             } => {
                 let s = func.sig_ref(sig);
-                let is_internal = s.call_conv == CallConv::Internal;
+                let is_internal = s.call_conv.is_internal();
                 let has_ret = !s.returns.is_empty();
                 let ret_ty = s.returns.first().copied();
                 let keep = self.try_keep(func, dests, is_internal);
                 self.sync_vars(true, keep);
-                let target = self.call_target(callee);
-                self.emit_call_args(func.list(args), s);
+                let target = self.call_target(callee, s.call_conv);
+                self.emit_call_args(func, args, s);
                 self.asm.blr(target);
                 let ret_addr = self.asm.pos();
                 if is_internal {
@@ -3854,10 +3895,12 @@ impl Codegen {
     /// The register to call `callee` through: its own, or `x8`. Setting up
     /// the arguments writes only the argument registers, which hold no value
     /// live after the call (`args_ok`), so a callee in one moves to `x8`.
-    fn call_target(&mut self, callee: Value) -> Gpr {
+    /// So does one in a register that `conv` passes an argument in.
+    fn call_target(&mut self, callee: Value, conv: CallConv) -> Gpr {
         if let Some(r) = self.gpr_of(callee)
             && self.konst[callee.index()].is_none()
             && !INT_ARGS.contains(&r)
+            && !(conv == CallConv::Pinned && PINS.contains(&r))
         {
             return r;
         }
@@ -3868,12 +3911,23 @@ impl Codegen {
     /// Moves `args` into the argument registers. A value in an argument
     /// register is used last by the call (`args_ok`); when there are such,
     /// the moves are made as one parallel move: those into a register no
-    /// pending move reads first, a cycle through `x17` or `d17`.
-    fn emit_call_args(&mut self, args: &[Value], sig: &Signature) {
-        let in_args = args.iter().any(|&v| {
-            self.gpr_of(v).is_some_and(|r| INT_ARGS.contains(&r))
-                || self.fpr_of(v).is_some_and(|r| FLOAT_ARGS.contains(&r))
-        });
+    /// pending move reads first, a cycle through `x17` or `d17`. So are the
+    /// moves into `PINS` with `CallConv::Pinned`, but for this function's own
+    /// second pinned parameter plus a constant, which is added last.
+    fn emit_call_args(&mut self, func: &Function, args: ValueList, sig: &Signature) {
+        let conv = sig.call_conv;
+        let step = match conv {
+            CallConv::Pinned => func.pinned_step(args),
+            _ => None,
+        };
+        self.lost = (func.pins_lost(conv, args), step.unwrap_or(0));
+        let args = func.list(args);
+        let pins = pins_of(conv);
+        let in_args = pins > 0
+            || args.iter().any(|&v| {
+                self.gpr_of(v).is_some_and(|r| INT_ARGS.contains(&r))
+                    || self.fpr_of(v).is_some_and(|r| FLOAT_ARGS.contains(&r))
+            });
         let mut gi = 0usize;
         let mut fi = 0usize;
         if !in_args {
@@ -3891,11 +3945,16 @@ impl Codegen {
         // Pending moves: destination register number, whether a float, the
         // value, and its register now if one (`x17`/`d17` once a cycle is
         // broken), else `NO_REG`.
-        // At most 8 integer and 8 float arguments.
-        let mut buf = [(0u8, false, Value::from_index(0), 0u8); 16];
+        // At most 8 integer and 8 float arguments, and the pinned.
+        let mut buf = [(0u8, false, Value::from_index(0), 0u8); 16 + PINS.len()];
         let mut n = 0;
-        for (&v, &t) in args.iter().zip(&sig.params) {
-            let (dst, float) = if t.is_int() {
+        for (k, (&v, &t)) in args.iter().zip(&sig.params).enumerate() {
+            if k < pins && k == 1 && step.is_some() {
+                continue;
+            }
+            let (dst, float) = if k < pins {
+                (PINS[k].0, false)
+            } else if t.is_int() {
                 gi += 1;
                 (INT_ARGS[gi - 1].0, false)
             } else {
@@ -3958,9 +4017,21 @@ impl Codegen {
                 }
             }
         }
+        if self.lost.1 != 0 {
+            let step = i64::from(self.lost.1);
+            self.asm.add_offset(PINS[1], PINS[1], step, SCRATCH0);
+        }
     }
 
+    /// Calls function `id`.
     fn emit_call_direct(&mut self, id: FuncId) {
+        self.emit_address(id);
+        self.asm.blr(X16);
+    }
+
+    /// Puts the address of function `id` in `x16`: 0 for a link that stands for
+    /// none.
+    fn emit_address(&mut self, id: FuncId) {
         let offset = self.asm.pos();
         self.relocs.push(Reloc {
             offset,
@@ -3968,10 +4039,9 @@ impl Codegen {
             near: false,
         });
         // `ldr x16, lit` of the address `patch_call` writes, then
-        // `ldr x16, [x16]` (through a function's cell) or `nop`, and the call.
+        // `ldr x16, [x16]` (through a function's cell) or `nop`.
         self.asm.ldr_lit(X16.0, false, 0, false);
         self.asm.ldr_off(Size::S64, false, X16, X16, 0, X17);
-        self.asm.blr(X16);
     }
 
     /// `sub sp, sp, #frame` on Windows, which maps a thread's stack a page
@@ -4003,13 +4073,25 @@ impl Codegen {
     }
 
     /// After a call that clobbers the callee-saved registers: the pinned
-    /// parameter and the variables in registers come back.
+    /// parameters it lost and the variables in registers come back.
     fn after_internal_call(&mut self, live: u16) {
-        if self.pinned_saved {
-            self.asm
-                .ldr_off(Size::S64, false, PINNED_GPR, FP, self.pinned_disp, SCRATCH0);
+        let (lost, step) = self.lost;
+        if step != 0 {
+            let back = -i64::from(step);
+            self.asm.add_offset(PINS[1], PINS[1], back, SCRATCH0);
         }
+        self.load_pins(lost);
         self.sync_vars(false, live);
+    }
+
+    /// Reads back those of the pinned parameters in `which` from their slots.
+    fn load_pins(&mut self, which: [bool; 2]) {
+        for (k, r) in PINS.into_iter().enumerate() {
+            if which[k] && self.pinned[k].is_some() {
+                self.asm
+                    .ldr_off(Size::S64, false, r, FP, self.pinned_disp[k], SCRATCH0);
+            }
+        }
     }
 
     /// The variables in registers a try_call must store before it: those
@@ -4105,8 +4187,7 @@ impl Codegen {
             self.asm.mov_sp(SP, FP);
         }
         if self.pinned_saved {
-            self.asm
-                .ldr_off(Size::S64, false, PINNED_GPR, FP, self.pinned_disp, SCRATCH0);
+            self.load_pins([true; 2]);
         }
         let live = self
             .var_live_in
@@ -4288,6 +4369,7 @@ fn keeps_flags(inst: &InstData) -> bool {
         | InstData::StackAddr { .. }
         | InstData::StackLoad { .. }
         | InstData::StackStore { .. }
+        | InstData::IsLinked { .. }
         | InstData::GetFramePointer
         | InstData::GetStackPointer => true,
         InstData::Binary { op, .. } => !matches!(
@@ -4322,6 +4404,27 @@ fn ext(k: i64, ty: Type, signed: bool) -> i64 {
 
 /// Whether a call with `sig` has more than 8 integer or 8 float arguments,
 /// or more than one result.
+/// How many of the first arguments `conv` passes in `PINS`.
+fn pins_of(conv: CallConv) -> usize {
+    match conv {
+        CallConv::Pinned => PINS.len(),
+        _ => 0,
+    }
+}
+
+/// The signature and arguments of `inst`, if it is a call.
+fn call_of(f: &Function, inst: Inst) -> Option<(&Signature, ValueList)> {
+    match *f.inst(inst) {
+        InstData::Call { func, args } | InstData::TryCall { func, args, .. } => {
+            Some((&f.func_ref(func).sig, args))
+        }
+        InstData::CallIndirect { sig, args, .. } | InstData::TryCallIndirect { sig, args, .. } => {
+            Some((f.sig_ref(sig), args))
+        }
+        _ => None,
+    }
+}
+
 fn unsupported_call(sig: &Signature) -> bool {
     let ints = sig.params.iter().filter(|t| t.is_int()).count();
     ints > INT_ARGS.len() || sig.params.len() - ints > FLOAT_ARGS.len() || sig.returns.len() > 1
@@ -4374,6 +4477,7 @@ fn is_pure(inst: &InstData) -> bool {
         | InstData::Fcmp { .. }
         | InstData::Select { .. }
         | InstData::StackAddr { .. }
+        | InstData::IsLinked { .. }
         | InstData::GetFramePointer
         | InstData::GetStackPointer => true,
         InstData::Binary { op, .. } => !matches!(

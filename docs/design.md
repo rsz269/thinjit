@@ -353,6 +353,36 @@ On x86-64 a call of an absolute address took two instructions, `movabs rax, imm6
 
 The differential test compiles each random function twice, with and without near calls. In the host: instructions −0.10% over its 65 benchmarks (one per call); cycles −0.48% (best of three alternating runs), single benchmarks moving −12% to +14% with the same instruction counts: where the code falls.
 
+### The pinned convention (2026-12-15)
+
+Nearly every compiled function of the host takes the same two things: a context, the same in every call, and a pointer into an array it uses as a stack, which a call moves on by a constant. With `CallConv::Internal` both were moved into argument registers for each call, moved to their own registers by the callee, and read back from the caller's frame after it.
+
+`CallConv::Pinned` is `Internal` but for its first two parameters, which must be integers (the verifier checks). They are in `rbx` and `r15` (`x19` and `x20` on AArch64) in every function of the convention, for the whole function, as `pin_param` would keep one; they are passed there, and the callee gives them back as it got them. A call that passes on the caller's own first one has nothing to do for it. One that passes its own second one plus a constant makes one addition before the call and one subtraction after it (`Function::pinned_step`); the `iadd` in the IR then has no code of its own. A call that passes other values loses the caller's (`Function::pins_lost`), which are read back from the frame after it, as after an `Internal` call. A landing pad reads both back. Entries besides the first share both.
+
+A function of another convention that calls a pinned one keeps nothing in the two registers (`sets_pins`). On AArch64 the arguments that go there are part of the call's parallel move.
+
+Tests: `pinned_parameters_survive_calls_and_unwinding`, `the_pinned_convention_takes_two_integers_first`. In the differential test a third of the functions are pinned; assembly in `generate.rs` enters them and checks that both registers come back, and a pinned helper overwrites all the others. 20,000 cases pass on x86-64, and 10,000 on AArch64 under qemu (there without entries besides the first, which it does not have).
+
+### Links (2026-12-15)
+
+A host that compiles functions one by one as they get hot has calls of functions not compiled yet. It had to read the callee's address from memory, test it and call through it, each time.
+
+`Module::declare_link(name, sig)` declares a function that stands for another: `set_link(id, Some(function))` says which, and `None` again for none. `is_linked` in the IR is nonzero where it stands for one, and only then may the link be called. In a module with code near the host's, where `is_linked` is used only by the `brif` right after it, whose edges have no arguments, the two are one 5-byte instruction: `jmp` to the other way while the link is not set, and `nop` once it is. The call is one `call rel32`. `set_link` rewrites both in place, at every use. Elsewhere, on AArch64 always, the test and the call read the link's cell, which is 0 while it is not set.
+
+Rewriting makes the page writable and then executable again, so no other thread may be running the module's code at the time: a host that shares a module between threads must not set links while they run. `CompiledFunction::link_tests` gives the places, and `Module::relocated` shows the tests as `nop`.
+
+Test: `links_stand_for_what_they_were_last_set_to`.
+
+### Notes for a host that walks frames (2026-12-15)
+
+`create_frame_slot(size)` makes the stack slot right under the frame pointer, at `[rbp - size]`, for what the host keeps in each frame. `CompiledFunction::internal_calls()` gives, for each call with an internal convention, the offset it returns to and its source location, by which the host can tell from a return address which call a frame made. A callee with an internal convention returns without giving `rbp` back; the caller makes it from `rsp`.
+
+### Functions without frames: tried, not kept (2026-12-15)
+
+On x86-64 a function of an internal convention can return without having made its frame on the ways through it that make no call. What has a place in the frame is then in the red zone, at the same address. The code that makes calls builds the frame on its way in; cold code also drops it on its way back. Built (the local branch `no-frames-tried`) and correct: 20,000 differential cases passed.
+
+It saved 5–8% of the instructions of small recursive functions (0.4% over the host's benchmarks), and no time. Cycles over eight placements of the code, with frames and without: 60.2 and 60.6 M in the host's `fib`, 20.6 and 20.6 in `tak`, 74.7 and 78.6 in `ackermann`, 91.9 and 92.1 in `closures`, 280 and 278 in `generators`. A `push`, a `mov` and a `sub` whose results nothing waits for cost next to nothing there. In `fib`, single placements said anything from −19% to +14%.
+
 ### Threads (2026-12-08)
 
 - `Module` is `Send` and `Sync`. Changing it (`declare_*`, `define_function`, `install`, `finalize`) takes `&mut`; calling its code, `get_function` and `landing_pad` work through `&`, from any number of threads.
