@@ -31,6 +31,8 @@
 //! - A result used only by the next instruction, which reads it from `rax` or
 //!   the flags, is not stored at all (`unread`); nor is one used nowhere.
 //! - A `brif` whose else block comes next is one `jcc` to the then block.
+//! - A block that only jumps on makes no code: branches to it go where it
+//!   jumps (`thread_jumps`).
 //! - An `iadd`, `icmp` and the like of two constants is folded: it makes no
 //!   code, and its result is a constant too.
 //! - Division and remainder by a constant use shifts, or a multiply by a
@@ -219,6 +221,9 @@ pub struct Codegen {
     skip: Option<Inst>,
     /// By block, including edges from unreachable blocks.
     entered: Vec<Incoming>,
+    /// By block, where a branch to it goes: to itself, or, for a block that
+    /// only jumps on, which is left out, to where that leads (`thread_jumps`).
+    goto: Vec<Block>,
     /// Whether every block comes after its dominators in the layout.
     dom_order: bool,
     /// The loops as `loops`, before merging: one per back edge, by start.
@@ -491,6 +496,7 @@ impl Codegen {
         self.analyze(func);
         self.layout_frame(func)?;
         self.var_liveness(func);
+        self.thread_jumps(func);
         self.ord = 0;
 
         self.prologue(func, func.layout()[0], &func.signature)?;
@@ -499,7 +505,16 @@ impl Codegen {
         // block's positions are the layout's, as `analyze` counts them.
         let order = func.code_order();
         for (i, &block) in order.iter().enumerate() {
-            let next = order.get(i + 1).copied();
+            if self.goto[block.index()] != block {
+                continue;
+            }
+            if i >= func.hot_blocks() && out.cold_start.is_none() {
+                out.cold_start = Some(self.asm.pos() as u32);
+            }
+            let next = order[i + 1..]
+                .iter()
+                .copied()
+                .find(|b| self.goto[b.index()] == *b);
             self.asm.bind(self.labels[block.index()]);
             // Reached from elsewhere: nothing known about `rax`.
             self.rax = None;
@@ -957,6 +972,43 @@ impl Codegen {
         self.drop_unused(f);
         self.fold_addrs(f);
         self.forward_loads(f);
+    }
+
+    /// Fills `goto`: a branch to a block whose only code is a `jump` to
+    /// another, with no parameters or arguments, goes to that one, whose label
+    /// the block gets. Nothing then goes to the block, which is left out.
+    fn thread_jumps(&mut self, f: &Function) {
+        self.goto.clear();
+        self.goto.extend((0..f.num_blocks()).map(Block::new));
+        let forward = |me: &Self, b: Block| -> Option<Block> {
+            let (&last, before) = f.block_insts(b).split_last()?;
+            match f.inst(last) {
+                InstData::Jump { dest }
+                    if dest.args.is_empty()
+                        && f.block_params(b).is_empty()
+                        && before.iter().all(|i| me.no_code[i.index()])
+                        && !f.is_entry(b) =>
+                {
+                    Some(dest.block)
+                }
+                _ => None,
+            }
+        };
+        for &b in f.layout() {
+            let mut to = b;
+            // A few steps. At the end of a longer chain, or in a cycle of such
+            // blocks, the block stays as it is.
+            for _ in 0..4 {
+                match forward(self, to) {
+                    Some(on) => to = on,
+                    None => {
+                        self.goto[b.index()] = to;
+                        self.labels[b.index()] = self.labels[to.index()];
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     /// Forwards private whole-width stack stores to loads in the same block or
@@ -3075,7 +3127,7 @@ impl Codegen {
                 let normal = f.try_dests(dests).normal;
                 self.after_try_call(f, inst, s, normal, next);
             }
-            InstData::BrTable { index, table } => self.br_table(f, index, table, out)?,
+            InstData::BrTable { index, table } => self.br_table(f, (index, table), next, out)?,
             InstData::GetFramePointer => self.def(result(), RBP),
             InstData::GetStackPointer => self.def(result(), RSP),
             InstData::AtomicLoad { ty, addr } => {
@@ -3138,7 +3190,7 @@ impl Codegen {
             InstData::Fence => a.mfence(),
             InstData::Jump { dest } => {
                 self.block_args(f, dest);
-                if Some(dest.block) != next {
+                if Some(self.goto[dest.block.index()]) != next {
                     self.asm.jmp(self.labels[dest.block.index()]);
                 }
             }
@@ -3157,14 +3209,14 @@ impl Codegen {
                         Cond::NE
                     }
                 };
+                let to_then = Some(self.goto[then_dest.block.index()]) == next;
+                let to_next = Some(self.goto[else_dest.block.index()]) == next;
                 // Branch directly to a then block needing no moves. Otherwise
                 // an else edge with arguments would force a jump to a jump.
-                if then_dest.args.is_empty()
-                    && (Some(else_dest.block) == next || !else_dest.args.is_empty())
-                {
+                if then_dest.args.is_empty() && (to_next || !else_dest.args.is_empty()) {
                     self.asm.jcc(c, self.labels[then_dest.block.index()]);
                     self.block_args(f, else_dest);
-                    if Some(else_dest.block) != next {
+                    if !to_next {
                         self.asm.jmp(self.labels[else_dest.block.index()]);
                     }
                     return Ok(());
@@ -3176,14 +3228,14 @@ impl Codegen {
                 };
                 self.asm.jcc(c.invert(), to_else);
                 self.block_args(f, then_dest);
-                if Some(then_dest.block) != next || !else_dest.args.is_empty() {
+                if !to_then || !else_dest.args.is_empty() {
                     self.asm.jmp(self.labels[then_dest.block.index()]);
                 }
                 if !else_dest.args.is_empty() {
                     self.avail = None;
                     self.asm.bind(to_else);
                     self.block_args(f, else_dest);
-                    if Some(else_dest.block) != next {
+                    if !to_next {
                         self.asm.jmp(self.labels[else_dest.block.index()]);
                     }
                 }
@@ -4127,7 +4179,7 @@ impl Codegen {
                 self.def(params[0], RAX);
             }
         }
-        if Some(normal.block) != next {
+        if Some(self.goto[normal.block.index()]) != next {
             self.asm.jmp(self.labels[normal.block.index()]);
         }
     }
@@ -4136,8 +4188,8 @@ impl Codegen {
     fn br_table(
         &mut self,
         f: &Function,
-        index: Value,
-        table: JumpTable,
+        (index, table): (Value, JumpTable),
+        next: Option<Block>,
         out: &mut CompiledFunction,
     ) -> Result<(), Error> {
         let jt = f.jump_table(table);
@@ -4168,12 +4220,22 @@ impl Codegen {
         self.ld_ext(size_of(f.value_type(index)), false, RAX, index);
         if n <= 1 {
             // No table: the default, or a compare with 0.
+            // The block laid out next is fallen through to.
+            let falls = |c: BlockCall| stubs.is_empty() && Some(self.goto[c.block.index()]) == next;
+            let to_default = falls(jt.default);
+            let to_first = jt.targets.first().is_some_and(|&c| falls(c));
             let a = &mut self.asm;
             if n == 1 {
                 a.test(Size::S64, RAX, RAX);
-                a.jcc(Cond::E, targets[0]);
+                if to_first {
+                    a.jcc(Cond::NE, default);
+                } else {
+                    a.jcc(Cond::E, targets[0]);
+                }
             }
-            a.jmp(default);
+            if !to_default && !to_first {
+                a.jmp(default);
+            }
             self.avail = None;
             for &(l, c) in &stubs {
                 self.asm.bind(l);

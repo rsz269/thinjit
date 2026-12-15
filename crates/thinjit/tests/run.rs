@@ -3409,6 +3409,103 @@ fn internal_calling_convention() {
     }
 }
 
+/// Blocks that only jump on make no code: a branch to one goes where it leads,
+/// and falls through where that is laid out next, so the code is the same with
+/// them and without. `empty` gives how many come one after another on each way.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn empty_blocks_make_no_code() {
+    // f(x) = x == 5 ? x + 1 : x * 3, the second on a cold path; or the same
+    // of a `br_table` (x == 0).
+    let code = |table: bool, empty: usize| {
+        let mut f = Function::new("f", Signature::new(&[I64], &[I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let (entry, yes, no) = (b.create_block(), b.create_block(), b.create_block());
+        b.set_cold_block(no);
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let x = b.block_params(entry)[0];
+        let mut ways = [yes, no];
+        let mut blocks = Vec::new();
+        for way in &mut ways {
+            for _ in 0..empty {
+                let e = b.create_block();
+                blocks.push((e, *way));
+                *way = e;
+            }
+        }
+        if table {
+            let jt = b.create_jump_table((ways[1], &[]), &[(ways[0], &[])]);
+            b.ins().br_table(x, jt);
+        } else {
+            let c = b.ins().icmp_imm(IntCC::Eq, x, 5);
+            b.ins().brif(c, ways[0], &[], ways[1], &[]);
+        }
+        for (e, to) in blocks {
+            b.switch_to_block(e);
+            b.ins().jump(to, &[]);
+        }
+        b.switch_to_block(yes);
+        let r = b.ins().iadd_imm(x, 1);
+        b.ins().return_(&[r]);
+        b.switch_to_block(no);
+        let r = b.ins().imul_imm(x, 3);
+        b.ins().return_(&[r]);
+        b.finalize();
+        let mut m = Module::new();
+        let id = m.declare_function("f", f.signature.clone());
+        m.define_function(id, &f).unwrap();
+        m.finalize().unwrap();
+        // SAFETY: `f` is `(i64) -> i64`, and `m` outlives the calls.
+        let run: extern "C" fn(i64) -> i64 =
+            unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
+        let compiled = thinjit::Compiler::new().compile(&f).unwrap();
+        let cold = compiled.cold_start().unwrap();
+        (compiled.code().to_vec(), cold, [0, 5, 7].map(|x| run(x)))
+    };
+    for table in [false, true] {
+        let (plain, cold, got) = code(table, 0);
+        let want = if table { [1, 15, 21] } else { [0, 6, 21] };
+        assert_eq!((table, got), (table, want));
+        // One branch, to the cold block.
+        let jccs = plain
+            .windows(2)
+            .filter(|w| w[0] == 0x0f && w[1] & 0xf0 == 0x80);
+        let jmps = plain.iter().filter(|&&c| c == 0xe9);
+        assert_eq!((table, jccs.count(), jmps.count()), (table, 1, 0));
+        for empty in 1..4 {
+            assert_eq!(
+                (table, empty, code(table, empty)),
+                (table, empty, (plain.clone(), cold, want))
+            );
+        }
+        // A longer chain is not followed to its end, and still right.
+        assert_eq!((table, code(table, 9).2), (table, want));
+    }
+}
+
+/// Blocks that only jump to one another, in a circle, stay: a loop for ever,
+/// compiled and not entered here.
+#[test]
+fn a_cycle_of_empty_blocks() {
+    let mut m = Module::new();
+    let (id, f) = build(&mut m, "f", &[I64], &[I64], |b, p| {
+        let (one, two, out) = (b.create_block(), b.create_block(), b.create_block());
+        b.ins().brif(p[0], out, &[], one, &[]);
+        b.switch_to_block(one);
+        b.ins().jump(two, &[]);
+        b.switch_to_block(two);
+        b.ins().jump(one, &[]);
+        b.switch_to_block(out);
+        b.ins().return_(&[p[0]]);
+    });
+    m.define_function(id, &f).unwrap();
+    m.finalize().unwrap();
+    // SAFETY: `f` is `(i64) -> i64`, and `m` outlives the call.
+    let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
+    assert_eq!(f(3), 3);
+}
+
 /// A caller of an internal function has its own frame pointer again after the
 /// call, whatever the sizes of the two frames, and reads its frame by it; a
 /// `SystemV` function gives its caller back its frame pointer.

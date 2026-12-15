@@ -49,6 +49,7 @@ pub struct CompiledFunction {
     pub(crate) landing_pads: Vec<(u32, u32)>,
     pub(crate) frame_size: u32,
     pub(crate) entries: Vec<u32>,
+    pub(crate) cold_start: Option<u32>,
 }
 
 impl CompiledFunction {
@@ -62,6 +63,14 @@ impl CompiledFunction {
         self.landing_pads.clear();
         self.frame_size = 0;
         self.entries.clear();
+        self.cold_start = None;
+    }
+
+    /// Where the code of the cold blocks (`set_cold_block`, and those only
+    /// they lead to) starts, after all the rest, if there is any laid out so:
+    /// for listings. Only on x86-64 so far.
+    pub fn cold_start(&self) -> Option<u32> {
+        self.cold_start
     }
 
     /// Where each entry `Function::add_entry` added starts, in order, as an

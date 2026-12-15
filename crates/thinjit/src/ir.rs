@@ -717,6 +717,8 @@ pub struct Function {
     code_order: Vec<Block>,
     /// Whether any block is cold, and the buffers `cold_last` reuses.
     any_cold: bool,
+    /// How many of `code_order`'s blocks come before the cold ones.
+    hot_blocks: usize,
     hot: Vec<bool>,
     to_visit: Vec<Block>,
     pub(crate) pool: Vec<Value>,
@@ -981,6 +983,15 @@ impl Function {
         }
     }
 
+    /// How many blocks of `code_order` come before the cold ones: all of them
+    /// if none are.
+    pub(crate) fn hot_blocks(&self) -> usize {
+        match self.code_order.is_empty() {
+            true => self.layout.len(),
+            false => self.hot_blocks,
+        }
+    }
+
     /// Lays the code of these blocks out last, in the order they had: the
     /// blocks marked cold and those only they lead to, which are the blocks
     /// not reached from the entry through blocks not marked. The hot path
@@ -1025,6 +1036,7 @@ impl Function {
         let order = &mut self.code_order;
         order.clear();
         order.extend(self.layout.iter().filter(|b| hot[b.index()]));
+        self.hot_blocks = order.len();
         order.extend(self.layout.iter().filter(|b| !hot[b.index()]));
         (self.hot, self.to_visit) = (hot, to_visit);
     }
