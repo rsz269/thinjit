@@ -22,7 +22,7 @@
 //!   free: `r10`, `r11`, and `rsi`, `rdi`, `r8`, `r9` where no call or atomic
 //!   meets them (`clobbers`), or a callee-saved one for values live across a
 //!   call. A pinned parameter (`Function::pin_param`) has `rbx` throughout,
-//!   read back from its slot at landing pads. Floats live in `xmm8` up while no call comes inside their interval
+//!   read back from its slot at landing pads and after internal calls. Floats live in `xmm8` up while no call comes inside their interval
 //!   (`xreg`); the others, and values live across a `try_call`, have slots.
 //! - Up to three float variables live in `xmm15` down for the whole function,
 //!   written to their slots around each call and read back after it
@@ -125,9 +125,13 @@ pub struct Codegen {
     /// Whether the function has landing pads or internal calls, and so the
     /// pinned parameter needs a slot.
     pinned_saved: bool,
-    /// Whether the function calls any `CallConv::Internal` callee (which
+    /// Whether it is saved there before each internal call that needs it read
+    /// back, not in the prologue: where all of them are in cold code, and
+    /// there is no landing pad.
+    pinned_late: bool,
+    /// The block of each call of a `CallConv::Internal` callee (which
     /// clobbers callee-saved registers).
-    has_internal_calls: bool,
+    internal_calls: Vec<Block>,
     frame: i32,
     /// Where the callee-saved registers are kept, if the function has a
     /// `try_call` (`CALLEE_SAVED`).
@@ -464,7 +468,7 @@ impl Codegen {
                 ints += 1;
             }
         }
-        if self.pinned_saved {
+        if self.pinned_saved && !self.pinned_late {
             self.asm.store64(mem(RBP, self.pinned_disp), RBX);
         }
         Ok(())
@@ -639,8 +643,8 @@ impl Codegen {
         self.calls.clear();
         self.call_sites.clear();
         self.try_calls.clear();
-        self.has_internal_calls = false;
-        let mut has_internal_calls = false;
+        self.internal_calls.clear();
+        let internal_calls = &mut self.internal_calls;
         self.clobbers.clear();
         self.rdx_clobbers.clear();
         self.loops.clear();
@@ -806,7 +810,7 @@ impl Codegen {
                         clobbers.push(ord);
                         if f.func_ref(func).sig.call_conv == CallConv::Internal {
                             try_calls.push(ord);
-                            has_internal_calls = true;
+                            internal_calls.push(b);
                         }
                         record_arg_hints(f, args, None, ord, arg_hint);
                     }
@@ -817,7 +821,7 @@ impl Codegen {
                         clobbers.push(ord);
                         if f.sig_ref(sig).call_conv == CallConv::Internal {
                             try_calls.push(ord);
-                            has_internal_calls = true;
+                            internal_calls.push(b);
                         }
                         record_arg_hints(f, args, Some(callee), ord, arg_hint);
                     }
@@ -826,7 +830,7 @@ impl Codegen {
                         try_calls.push(ord);
                         clobbers.push(ord);
                         if f.func_ref(func).sig.call_conv == CallConv::Internal {
-                            has_internal_calls = true;
+                            internal_calls.push(b);
                         }
                         record_arg_hints(f, args, None, ord, arg_hint);
                         let TryDestsData { normal, pad } = f.try_dests(dests);
@@ -845,7 +849,7 @@ impl Codegen {
                         try_calls.push(ord);
                         clobbers.push(ord);
                         if f.sig_ref(sig).call_conv == CallConv::Internal {
-                            has_internal_calls = true;
+                            internal_calls.push(b);
                         }
                         record_arg_hints(f, args, Some(callee), ord, arg_hint);
                         let TryDestsData { normal, pad } = f.try_dests(dests);
@@ -966,7 +970,6 @@ impl Codegen {
             }
         }
         loops.truncate(merged);
-        self.has_internal_calls = has_internal_calls;
         // Unused loads first, so that addresses are folded only into the
         // loads and stores that make code.
         self.drop_unused(f);
@@ -1343,6 +1346,7 @@ impl Codegen {
     /// live), writes it, or calls. No operand of an instruction is in a
     /// variable's register but such aliased results, so the instruction
     /// may write its result before it has read its operands, as others do.
+    /// A parameter of the function stored first thing arrives there.
     fn compute_into_vars(&mut self, f: &Function) {
         if self.var_mask == 0 && self.var_xmms == 0 {
             return;
@@ -1356,16 +1360,23 @@ impl Codegen {
             let Span {
                 first, last, home, ..
             } = self.span[v.index()];
-            if home >= SHARED || last != at || first >= at {
+            // An entry's parameter is made by the prologue, which moves it
+            // from the register it arrives in, after zeroing the variables.
+            let home = match f.value_def(v) {
+                ValueDef::Result(def, _) if first < at && !self.no_code[def.index()] => home,
+                ValueDef::Param(b, _)
+                    if f.is_entry(b)
+                        && at.wrapping_sub(self.block_start[b.index()]) as usize
+                            <= f.block_insts(b).len() =>
+                {
+                    b.index() as u32
+                }
+                _ => continue,
+            };
+            if home >= SHARED || last != at {
                 continue;
             }
-            let ValueDef::Result(def, _) = f.value_def(v) else {
-                continue;
-            };
-            if self.no_code[def.index()]
-                || self.reg[v.index()] != NO_REG
-                || self.xreg[v.index()] != NO_REG
-            {
+            if self.reg[v.index()] != NO_REG || self.xreg[v.index()] != NO_REG {
                 continue;
             }
             let call = |calls: &[u32]| {
@@ -2327,6 +2338,15 @@ impl Codegen {
         }
     }
 
+    /// Whether the pinned parameter is read after the internal call being
+    /// compiled, which clobbers its register.
+    fn pinned_after(&self) -> bool {
+        self.pinned_saved
+            && self
+                .pinned
+                .is_some_and(|p| self.ord < self.span[p.index()].hi)
+    }
+
     /// After a call: `rbp`, the pinned parameter, if the call clobbers it, and
     /// the variables `live` it clobbers come back. `rbp` is made from `rsp`,
     /// which is where it was before the call: reading it back from where the
@@ -2334,11 +2354,7 @@ impl Codegen {
     fn after_call(&mut self, conv: CallConv, live: u8) {
         if conv == CallConv::Internal {
             self.asm.lea(true, RBP, mem(RSP, self.frame));
-            if self.pinned_saved
-                && self
-                    .pinned
-                    .is_some_and(|p| self.ord < self.span[p.index()].hi)
-            {
+            if self.pinned_after() {
                 self.asm.load64(RBX, mem(RBP, self.pinned_disp));
             }
             self.sync_vars(false, live);
@@ -2548,7 +2564,13 @@ impl Codegen {
         });
         // The pinned parameter's slot, read back at landing pads and after
         // internal calls (which clobber callee-saved registers).
-        self.pinned_saved = self.pinned.is_some() && (has_pads || self.has_internal_calls);
+        let internal_calls = !self.internal_calls.is_empty();
+        self.pinned_saved = self.pinned.is_some() && (has_pads || internal_calls);
+        let hot = &func.code_order()[..func.hot_blocks()];
+        self.pinned_late = self.pinned_saved
+            && !has_pads
+            && hot.len() < func.layout().len()
+            && !self.internal_calls.iter().any(|b| hot.contains(b));
         if self.pinned_saved {
             size += 8;
             check(size)?;
@@ -2559,7 +2581,7 @@ impl Codegen {
         // since either can clobber every register before returning to its caller.
         if func.signature.call_conv == CallConv::Internal {
             self.saved.clear();
-        } else if has_pads || self.has_internal_calls {
+        } else if has_pads || internal_calls {
             self.saved.clear();
             self.saved.extend_from_slice(&CALLEE_SAVED);
         }
@@ -4092,6 +4114,9 @@ impl Codegen {
                 "%{}: a call with more than one return value is not supported yet",
                 f.name
             )));
+        }
+        if sig.call_conv == CallConv::Internal && self.pinned_late && self.pinned_after() {
+            self.asm.store64(mem(RBP, self.pinned_disp), RBX);
         }
         self.call_args(f, args)?;
         // From here on `rax` holds the callee, then whatever the call left.

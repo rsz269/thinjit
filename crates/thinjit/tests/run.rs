@@ -4544,3 +4544,92 @@ fn forwarded_stack_slots_and_join_invalidation() {
     assert_eq!(f(1, 3.5).to_bits(), (7.0 + 1.0f64).to_bits());
     assert_eq!(f(0, 3.5).to_bits(), (7.0 + 10.0f64).to_bits());
 }
+
+/// A pinned parameter that only internal calls in cold code need read back is
+/// saved before those, not in the prologue; and a parameter whose last use is
+/// a store to a variable goes straight to the variable's register.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_prologue_does_only_what_the_hot_code_needs() {
+    let mut m = Module::new();
+    let internal = Signature::new(&[I64], &[I64]).with_call_conv(thinjit::CallConv::Internal);
+    // Pins its own parameter, so it clobbers the caller's `rbx`.
+    let clobber = m.declare_function("clobber", internal.clone());
+    let mut g = Function::new("clobber", internal.clone());
+    let mut b = FunctionBuilder::new(&mut g);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.pin_param(0);
+    b.switch_to_block(entry);
+    let x = b.block_params(entry)[0];
+    let r = b.ins().iadd_imm(x, 1);
+    b.ins().return_(&[r]);
+    b.finalize();
+    m.define_function(clobber, &g).unwrap();
+    // f(p, n): v = n; p[1] == 0 ? clobber(40) + p[0] + v : p[0] + 4v, with the
+    // call in a cold block, or not.
+    let mut codes = Vec::new();
+    let mut ids = Vec::new();
+    for cold in [true, false] {
+        let sig = Signature::new(&[I64, I64], &[I64]);
+        let id = m.declare_function(if cold { "f" } else { "h" }, sig.clone());
+        let mut f = Function::new("f", sig);
+        let mut b = FunctionBuilder::new(&mut f);
+        let callee = b.import_function(clobber, internal.clone());
+        let (entry, call, other) = (b.create_block(), b.create_block(), b.create_block());
+        if cold {
+            b.set_cold_block(call);
+        }
+        b.append_block_params_for_function_params(entry);
+        b.pin_param(0);
+        let v = b.declare_var(I64);
+        b.switch_to_block(entry);
+        let (p, n) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+        b.def_var(v, n);
+        let x = b.ins().load(I64, p, 8);
+        let zero = b.ins().icmp_imm(IntCC::Eq, x, 0);
+        b.ins().brif(zero, call, &[], other, &[]);
+        b.switch_to_block(call);
+        let forty = b.ins().iconst(I64, 40);
+        let inst = b.ins().call(callee, &[forty]);
+        let r = b.inst_results(inst)[0];
+        let at_p = b.ins().load(I64, p, 0);
+        let r = b.ins().iadd(r, at_p);
+        let x = b.use_var(v);
+        let r = b.ins().iadd(r, x);
+        b.ins().return_(&[r]);
+        b.switch_to_block(other);
+        let mut r = b.ins().load(I64, p, 0);
+        for _ in 0..4 {
+            let x = b.use_var(v);
+            r = b.ins().iadd(r, x);
+        }
+        b.ins().return_(&[r]);
+        b.finalize();
+        let compiled = m.define_function(id, &f).unwrap();
+        // `mov [rbp + disp8], rbx` in the hot code and in the cold (one in
+        // the prologue saves the caller's), and `mov r15, rsi`.
+        let (code, cold_start) = (compiled.code(), compiled.cold_start());
+        let count = |code: &[u8], bytes: &[u8]| code.windows(3).filter(|w| w == &bytes).count();
+        let (hot, late) = code.split_at(cold_start.map_or(code.len(), |at| at as usize));
+        codes.push((
+            [hot, late].map(|part| count(part, &[0x48, 0x89, 0x5d])),
+            count(hot, &[0x4c, 0x8b, 0xfe]),
+        ));
+        ids.push(id);
+    }
+    m.finalize().unwrap();
+    let (zero, one) = ([1000_i64, 0], [1000_i64, 1]);
+    let got: Vec<_> = (ids.iter())
+        .map(|&id| {
+            // SAFETY: both are `(i64, i64) -> i64`, and `m` outlives the calls.
+            let f: extern "C" fn(*const i64, i64) -> i64 =
+                unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
+            (f(zero.as_ptr(), 5), f(one.as_ptr(), 5))
+        })
+        .collect();
+    assert_eq!(
+        (codes, got),
+        (vec![([1, 1], 1), ([2, 0], 1)], vec![(1046, 1020); 2])
+    );
+}
