@@ -196,7 +196,8 @@ pub enum CallConv {
     /// An internal convention for functions called only from thinjit code:
     /// no register is callee-saved, so callees save nothing in their prologue
     /// or epilogue (even with `try_call`), while callers treat the call as
-    /// clobbering every register.
+    /// clobbering every register. On x86-64 that includes `rbp`: the callee
+    /// saves it, for stack walkers, but returns with its own.
     Internal,
 }
 

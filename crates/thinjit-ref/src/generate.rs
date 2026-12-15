@@ -223,6 +223,8 @@ std::arch::global_asm!(
     "mov r14, 0x1414",
     "mov r15, 0x1515",
     "pop rbp",
+    // As a callee with the internal convention may return with its own.
+    "mov rbp, 0x0b0b",
     "ret",
     h = sym helper,
     c = sym thinjit_ref_clobbering_helper,

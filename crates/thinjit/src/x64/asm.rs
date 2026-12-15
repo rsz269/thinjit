@@ -958,6 +958,10 @@ impl Asm {
     /// `leave; ret`.
     pub fn leave_ret(&mut self) {
         self.byte(0xc9);
+        self.ret();
+    }
+
+    pub fn ret(&mut self) {
         self.byte(0xc3);
     }
 

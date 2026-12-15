@@ -3409,6 +3409,70 @@ fn internal_calling_convention() {
     }
 }
 
+/// A caller of an internal function has its own frame pointer again after the
+/// call, whatever the sizes of the two frames, and reads its frame by it; a
+/// `SystemV` function gives its caller back its frame pointer.
+#[test]
+fn the_frame_pointer_after_an_internal_call() {
+    use thinjit::CallConv;
+    for (outer, inner) in [(0, 0), (8, 0), (0, 64), (112, 120), (136, 8), (4096, 5000)] {
+        let mut m = Module::new();
+        let isig = Signature::new(&[I64], &[I64]).with_call_conv(CallConv::Internal);
+        let ids = [
+            ("leaf", isig.clone(), inner, None),
+            ("middle", isig.clone(), outer, Some(0)),
+            ("top", Signature::new(&[I64], &[I64]), outer, Some(1)),
+        ]
+        .map(|(name, sig, size, callee)| {
+            (
+                m.declare_function(name, sig.clone()),
+                name,
+                sig,
+                size,
+                callee,
+            )
+        });
+        for (id, name, sig, size, callee) in &ids {
+            let mut f = Function::new(name, sig.clone());
+            let mut b = FunctionBuilder::new(&mut f);
+            let e = b.create_block();
+            b.append_block_params_for_function_params(e);
+            b.switch_to_block(e);
+            let x = b.block_params(e)[0];
+            let slot = (*size > 0).then(|| b.create_stack_slot(*size));
+            if let Some(s) = slot {
+                b.ins().stack_store(x, s, 0);
+            }
+            let mut r = x;
+            if let Some(c) = callee {
+                let fref = b.import_function(ids[*c].0, isig.clone());
+                let before = b.ins().get_frame_pointer();
+                let before = b.ins().iadd_imm(before, 0);
+                let y = b.ins().iadd_imm(x, 1);
+                let call = b.ins().call(fref, &[y]);
+                let got = b.inst_results(call)[0];
+                let after = b.ins().get_frame_pointer();
+                let moved = b.ins().isub(after, before);
+                r = b.ins().iadd(got, moved);
+            }
+            if let Some(s) = slot {
+                let kept = b.ins().stack_load(I64, s, 0);
+                r = b.ins().iadd(r, kept);
+            }
+            b.ins().return_(&[r]);
+            m.define_function(*id, &f).unwrap();
+        }
+        m.finalize().unwrap();
+        // SAFETY: `top` is SystemV `(i64) -> i64` and `m` outlives the call.
+        let top: extern "C" fn(i64) -> i64 =
+            unsafe { std::mem::transmute(m.get_function(ids[2].0).unwrap()) };
+        // Each function with a slot adds its own argument.
+        let kept = |size, x| if size > 0 { x } else { 0 };
+        let want = 12 + kept(inner, 12) + kept(outer, 11) + kept(outer, 10);
+        assert_eq!((outer, inner, top(10)), (outer, inner, want));
+    }
+}
+
 /// A variable's load used after an internal call, with the variable
 /// written again after that use, so that it is dead after the call: the
 /// loaded value must not be read from the variable's register, which the

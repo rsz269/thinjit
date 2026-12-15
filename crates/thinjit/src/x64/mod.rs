@@ -51,7 +51,9 @@
 //! The frame: `push rbp; mov rbp, rsp; sub rsp, N`, then value slots, stack
 //! slots, a scratch area for branch arguments, and the callee-saved registers
 //! the function uses. Frame pointers are always kept, for debuggers, profilers
-//! and a front end's own stack walker.
+//! and a front end's own stack walker. A `CallConv::Internal` function leaves
+//! its caller's `rbp` in its frame and does not read it back on returning
+//! (`add rsp, N + 8; ret`): the caller makes it again, `lea rbp, [rsp + N]`.
 
 pub(crate) mod asm;
 
@@ -2273,10 +2275,13 @@ impl Codegen {
         }
     }
 
-    /// After a call: the pinned parameter, if the call clobbers it, and the
-    /// variables `live` it clobbers come back.
+    /// After a call: `rbp`, the pinned parameter, if the call clobbers it, and
+    /// the variables `live` it clobbers come back. `rbp` is made from `rsp`,
+    /// which is where it was before the call: reading it back from where the
+    /// callee saved it made each call wait for the one before.
     fn after_call(&mut self, conv: CallConv, live: u8) {
         if conv == CallConv::Internal {
+            self.asm.lea(true, RBP, mem(RSP, self.frame));
             if self.pinned_saved
                 && self
                     .pinned
@@ -3196,7 +3201,14 @@ impl Codegen {
                         self.asm.load64(r, mem(RBP, disp + 8 * k as i32));
                     }
                 }
-                self.asm.leave_ret();
+                if f.signature.call_conv == CallConv::Internal {
+                    // The caller's `rbp` is not read back: the caller makes it
+                    // from `rsp` (`after_call`).
+                    self.asm.alu_imm(true, Alu::Add, RSP, self.frame + 8);
+                    self.asm.ret();
+                } else {
+                    self.asm.leave_ret();
+                }
             }
             InstData::Trap => a.ud2(),
         }
