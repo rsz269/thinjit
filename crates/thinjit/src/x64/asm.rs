@@ -699,7 +699,7 @@ impl Asm {
 
     /// `idiv r/m` (`signed`) or `div r/m`: `rdx:rax` divided, quotient in `rax`,
     /// remainder in `rdx`.
-    pub fn div(&mut self, w: bool, signed: bool, src: Gpr) {
+    pub fn div(&mut self, w: bool, signed: bool, src: impl Into<Rm>) {
         self.op(0, w, false, &[0xf7], if signed { 7 } else { 6 }, src.into());
     }
 
@@ -733,10 +733,18 @@ impl Asm {
         self.sized(size, &[0x84], &[0x85], b.0, a.into());
     }
 
-    /// `test r/m, imm32` (sign-extended to 64 bits with `w`).
-    pub fn test_imm(&mut self, w: bool, a: impl Into<Rm>, imm: i32) {
-        self.op(0, w, false, &[0xf7], 0, a.into());
-        self.i32(imm);
+    /// Tests for zero after masking. Narrow a register test for a byte mask.
+    /// Memory accesses keep their width and fault behavior.
+    pub fn test_imm(&mut self, w: bool, a: Rm, imm: i32) {
+        if matches!(a, Rm::R(_))
+            && let Ok(byte) = u8::try_from(imm)
+        {
+            self.op(0, false, true, &[0xf6], 0, a);
+            self.byte(byte);
+        } else {
+            self.op(0, w, false, &[0xf7], 0, a);
+            self.i32(imm);
+        }
     }
 
     /// `mov r/m, imm` of the size, the immediate truncated to it (for 64 bits,
@@ -865,12 +873,28 @@ impl Asm {
     // ------------------------------------------------------------ control
 
     pub fn jmp(&mut self, l: Label) {
+        let target = self.labels[l.0 as usize];
+        if target != UNBOUND {
+            let rel = target as isize - (self.buf.len() as isize + 2);
+            if let Ok(rel8) = i8::try_from(rel) {
+                self.buf.extend_from_slice(&[0xeb, rel8 as u8]);
+                return;
+            }
+        }
         self.byte(0xe9);
         self.fixups.push((self.buf.len() as u32, l));
         self.i32(0);
     }
 
     pub fn jcc(&mut self, cc: Cond, l: Label) {
+        let target = self.labels[l.0 as usize];
+        if target != UNBOUND {
+            let rel = target as isize - (self.buf.len() as isize + 2);
+            if let Ok(rel8) = i8::try_from(rel) {
+                self.buf.extend_from_slice(&[0x70 | cc as u8, rel8 as u8]);
+                return;
+            }
+        }
         self.byte(0x0f);
         self.byte(0x80 | cc as u8);
         self.fixups.push((self.buf.len() as u32, l));
@@ -1075,8 +1099,16 @@ mod tests {
         assert_eq!(enc(|a| a.mul_wide(true, false, RCX)), [0x48, 0xf7, 0xe1]); // mul rcx
         assert_eq!(enc(|a| a.mul_wide(false, true, R10)), [0x41, 0xf7, 0xea]); // imul r10d
         assert_eq!(
-            enc(|a| a.test_imm(true, R10, 1)),
-            [0x49, 0xf7, 0xc2, 1, 0, 0, 0]
+            enc(|a| a.test_imm(true, R10.into(), 1)),
+            [0x41, 0xf6, 0xc2, 1]
+        );
+        assert_eq!(
+            enc(|a| a.test_imm(false, RSI.into(), 255)),
+            [0x40, 0xf6, 0xc6, 255]
+        );
+        assert_eq!(
+            enc(|a| a.test_imm(true, R10.into(), 256)),
+            [0x49, 0xf7, 0xc2, 0, 1, 0, 0]
         );
         assert_eq!(
             enc(|a| a.mov_imm_sized(Size::S8, mem(RCX, 8), 5)),
@@ -1204,13 +1236,33 @@ mod tests {
             let top = a.new_label();
             let end = a.new_label();
             a.bind(top);
-            a.jcc(Cond::E, end); // 6 bytes
-            a.jmp(top); // 5 bytes
+            a.jcc(Cond::E, end); // forward: 6 bytes
+            a.jmp(top); // backward: 2 bytes (eb f8)
             a.bind(end);
         });
-        assert_eq!(
-            code,
-            [0x0f, 0x84, 0x05, 0, 0, 0, 0xe9, 0xf5, 0xff, 0xff, 0xff]
-        );
+        assert_eq!(code, [0x0f, 0x84, 0x02, 0, 0, 0, 0xeb, 0xf8]);
+    }
+
+    #[test]
+    fn short_backward_branch_boundaries() {
+        // Backward -128 (short) vs -129 (long).
+        for (pad, want_short) in [(126usize, true), (127, false)] {
+            let code = enc(|a| {
+                let top = a.new_label();
+                a.bind(top);
+                for _ in 0..pad {
+                    a.byte(0x90);
+                }
+                a.jmp(top);
+            });
+            assert_eq!(
+                (pad, code[pad], code.len()),
+                (
+                    pad,
+                    if want_short { 0xeb } else { 0xe9 },
+                    pad + if want_short { 2 } else { 5 }
+                )
+            );
+        }
     }
 }

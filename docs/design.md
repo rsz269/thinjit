@@ -62,6 +62,8 @@ Atomics are sequentially consistent and act on integers at naturally aligned add
 
 ## Code generation
 
+See the [x86-64 optimization review](x86-64-optimization-review.md) (2026-12-15) for profiles and compilation measurements from 64 of the host’s 65 benchmarks, the excluded case and proposed experiments under a 2× compile-time limit.
+
 ### Tier 0 (now): a slot for every value (`crates/thinjit/src/x64/mod.rs`)
 
 One pass over the blocks in layout order. At first every SSA value had an 8-byte slot in the frame (shared with other values since step 4 below; integers have registers since "Register allocation" below). Each instruction loads its operands into fixed scratch registers (`rax`, `rcx`, `rdx`, `xmm0`), computes, and stores the result. Branch arguments are copied into the destination's parameter slots as a parallel move, through a scratch area only when an argument is one of those parameters. There was no liveness analysis, no register allocation, and there is only one fix-up pass, which patches jumps.
@@ -307,7 +309,7 @@ Before this, the host's benchmarks already ran 1.12 times as fast with thinjit's
 
 After them: Cranelift's code takes 1.130 times as long as thinjit's (geomean of cycles), 1.070 times as many instructions. Cycles barely moved with the instruction counts: fib ran 10% slower with 2% fewer instructions after the first change, its time going into the front end (delivery from the decoded-instruction cache). Padding the removed instructions with NOPs of the same size brought the time back. So where the hot code falls in 32- and 64-byte windows decides more than these instructions do. Compile time stayed within 1–2% (instructions per IR instruction 700 / 629 / 566 before the address fold, 700 / 626 / 572 after).
 
-Not done, and open: doubles live across a call get no register on x86-64 (System V keeps no `xmm` register), even when the call is on a cold path inside a loop. In newton_sqrt, the loop's doubles go through stack slots and `rax`. Saving them around the call instead would need a slot for each and liveness at each call. Not ported yet: forwarding stores to loads, jump threading with blocks left out of the layout, a `brif` straight to a block whose edge needs no moves, edge moves in order, `use_hi`, and values ending at a call kept in argument registers.
+Not done, and open: doubles live across a call get no register on x86-64 (System V keeps no `xmm` register), even when the call is on a cold path inside a loop. In newton_sqrt, the loop's doubles go through stack slots and `rax`. Saving them around the call instead would need a slot for each and liveness at each call. Not ported yet: forwarding stores to loads, jump threading with blocks left out of the layout, recognizing when a `brif` edge with arguments needs no moves, edge moves in order, `use_hi`, and values ending at a call kept in argument registers.
 
 The differential test did not reach several of these before: its only callee, a Rust function, preserved more registers than the conventions require, and no generated load or store had a computed address. The helper is now reached through an assembly stub that overwrites every register a callee may (and, for an internal-convention extern, the callee-saved ones too), and loads and stores go through `slot + constant` and `slot + index * 8` addresses. Planted bugs in variables' liveness and in the address folds now fail it, on both platforms.
 
@@ -350,6 +352,199 @@ The differential test compiles each random function twice, with and without near
 - The host currently gives each OS thread its own JIT, so it needs `Send` (made inside the thread is enough today) and, for a background compiler, `Send` compiled code. Sharing one module between threads works but the host does not need it yet.
 
 ## Measurements
+
+### Standalone host patterns (2026-12-15)
+
+[`thinjit-bench`](host-benchmarks.md) builds 26 functions directly with the IR builder. Use `cargo run --release -p thinjit-bench` to time compilation, compilation through publication and execution separately. Each function is checked against Rust. The suite needs neither the host nor Cranelift.
+
+Before the guard changes, on an i7-13620H, CPU 2, the release binary compared with itself in three alternating rounds under Linux `perf stat` gave geometric mean cycle ratios of 0.996 for execution and 1.003 for compilation. Both instruction ratios rounded to 1.000. Individual cycle ratios varied more. In the first column, `float-exit` took 31,064 user cycles per call and `float-middle` took 100,172 for the same 8,192 iterations with the cold call earlier in the IR. The counters include amortized process setup. Use these cases to diagnose changes, then check the [whole host workload](x86-64-optimization-review.md) and `compare` before drawing conclusions about performance.
+
+### x86-64 loop polls and guards (2026-12-15)
+
+The first experiment in the [x86-64 review](x86-64-optimization-review.md) uses [thinjit-bench](host-benchmarks.md) as the primary development benchmark. Four changes work together.
+
+- An unsigned byte load used only by the next emitted `brif` becomes `cmp byte ptr [base + offset], 0` at the load's source location. This covers simple and stack addresses. Scaled-index loads still use the ordinary path. No read moves across another instruction. If the branch also passes the value to a block parameter, it still needs the byte in a register or slot.
+- A register masked with 0 through 255 and tested only for zero can use a low-byte test such as `test r10b, 1`. Memory operands keep their original width.
+- An integer comparison can pass flags through one empty jump when its only use is the first instruction of the next emitted block, a `brif`. Count all incoming edges separately from the reachability check used for loop widening. A second predecessor, even a back edge, rules this out.
+- If the true edge has no arguments and the false edge needs arguments, branch straight to the true block and emit the false edge's copies inline. Previously the true path took an extra jump.
+
+Release builds before and after, i7-13620H, CPU 4. Five alternating rounds of `compare.py --phase both`, median hardware counts per case. Ratios are after ÷ before. The suite row is the geometric mean for cycles and instructions, and the sum for bytes.
+
+| Case | Execution cycles | Retired instructions | Bytes before → after |
+|---|---:|---:|---:|
+| poll | 0.999 | 0.909 | 82 → 79 |
+| collatz | 0.888 | 0.939 | 163 → 160 |
+| flags | 0.895 | 0.849 | 104 → 92 |
+| mixed | 0.935 | 0.989 | 652 → 604 |
+| resume | 0.997 | 0.975 | 179 → 175 |
+| large | 1.001 | 1.000 | 14,814 → 13,278 |
+| All 26 | 0.990 | 0.979 | 20,053 → 18,327 |
+
+The poll fold alone took 0.977× the cycles and 0.942× the instructions on the six cases it affected. Most of the cycle gain came from `collatz`. Shortening masks mainly saved space. The large case alone accounts for 1,536 of the 1,726 bytes saved. Passing flags alone removed instructions but took 1.056× the cycles in one run of `flags`. Removing the extra jump as well made this case faster.
+
+Compiling the 26 cases took 1.011× the cycles and 0.998× the instructions. In a separate five-round wall-clock check, summing the median per case, compilation took 363.1 → 365.1 µs and compilation through publication took 526.8 → 524.5 µs. The release `compare` check with `COMPARE_ONLY` took 45.62 → 45.39 ms small, 35.56 → 35.53 ms medium and 25.66 → 25.65 ms large. These are medians of five alternating runs on the same random IR, before extending the generator. Compare within each pair because CPU frequency varied between sessions.
+
+The generator now emits byte polls and conditional branches across empty jumps. Tests cover all byte values, multiple uses, source locations, mask width, low-byte register encodings and a second incoming edge. The 20,000-case release differential test passes.
+
+The largest standalone cycle increases were `indexed` (+1.9%), `constant` (+1.5%) and `tagged` (+1.2%). Their instruction counts barely moved.
+
+**Whole-program check.** Host `ac384b6`, CPU 2, fixed hash seed, warmup and three alternating rounds, taking each build's lowest user-cycle count per program. All 64 successful programs produced matching output. Both builds rejected `context_managers`. Cycles were flat at 1.0003× geometric mean and 11.250 → 11.260 billion summed, including compilation. Retired instructions fell to 0.985×. Cycle ratios were 0.943 for `gcd`, 0.980 for `lcg`, 0.992 for `nested_loops` and 0.986 for `fizzbuzz`. Unpinning the worker cases changed `threads_cpu` from 0.989 to 0.917 and `pool_map` from 0.950 to 1.026.
+
+A seven-round follow-up on selected regressions used median cycles on CPU 2. Slowdowns persisted in `string_index` (+12.4%), `set_membership` (+10.9%), `fib` (+6.6%), `collatz` (+4.2%) and `star_args` (+2.2%). Both `csv_parse` and `list_build` were within 1% on repeat. The host's `collatz` retired 17.3% fewer instructions. The standalone win does not predict its whole-program speed. The [follow-up](#regression-checks-2026-12-15) separates machine load from code placement.
+
+A separate timed build measured the host's backend work on CPU 2. Both versions compiled 273 definitions and 291,119 IR instructions. Summing per-program medians over three alternating rounds gave **60.01 → 59.93 ms** (0.999×), well within the 2× limit. Generated code totaled 1,351,887 → 1,334,573 bytes (−1.3%). Use the paired baseline here. Absolute times differed substantially from the earlier profiling session.
+
+### Regression checks (2026-12-15)
+
+Machine load does not explain the slowdowns in the original pair of host executables. The size of a slowdown in two separately linked programs can still mislead us about the cost of the generated code.
+
+I reran the original release executables on two different physical P-cores, CPUs 2 and 6, one at a time. For each program and core I discarded one warmup block, then ran ten four-process blocks. Each block used either ABBA or BAAB in random order, with A the old executable and B the new one. The order of programs also varied. The host revision, hash seed, input and cache directory stayed fixed. Outputs matched within each block.
+
+Each cell for CPU 2 or 6 is the median change in user cycles, comparing the two B runs with the two A runs in each block. The last three columns pool both cores. The repeat difference is the median absolute percentage difference between the two middle runs of the **same executable**. It measures typical variation, without giving a confidence interval.
+
+| Program | CPU 2 | CPU 6 | Slower blocks | Task CPU time | Repeat difference |
+|---|---:|---:|---:|---:|---:|
+| string_index | +12.4% | +11.1% | 20/20 | +11.7% | 0.9% |
+| set_membership | +10.6% | +9.8% | 20/20 | +9.6% | 0.3% |
+| fib | +6.3% | +4.3% | 16/20 | +6.1% | 3.3% |
+| collatz | +3.9% | +4.6% | 20/20 | +3.8% | 1.1% |
+| star_args | +2.1% | +2.0% | 19/20 | +1.9% | 0.3% |
+
+Linux `perf stat` recorded no CPU migrations across 400 measured processes. The median ratio of user cycles to reference cycles differed by less than 0.5% between builds for each case. The sibling hardware thread accumulated no busy ticks in `/proc/stat` during 396 runs. Excluding the four affected blocks moved `string_index` on CPU 6 from +11.1% to +12.3%. Other medians changed by less than 0.2 percentage points. Tick sampling can miss brief interference. The result for `fib` is the noisiest.
+
+Repeating on CPU 2 with a second pair of release builds containing backend timers changed `string_index` to −4.2% and `set_membership` to +0.1% over five blocks. Relinking and instrumentation both changed in this check. It motivated an experiment holding the entire host binary fixed.
+
+#### Holding the host executable fixed
+
+I built one temporary release executable with four independent switches in a scratch copy of the backend. The switches choose between the old and new instruction sequences for byte polls, short mask tests, flags across jumps and direct branches. I checked the seven function listings across these five programs. With switches off or on, they matched the corresponding original executables after normalizing relocated addresses. I compared whole-process cycles with the same native helpers and runtime in both arms. These switches and the diagnostic padding below are absent from production code.
+
+At normal placement I repeated the ten-block ABBA/BAAB test on CPU 6 with this single executable. The clock speed had changed since the original experiment. Within this comparison the ratio of cycles to reference cycles matched within 0.1% between arms for each program.
+
+| Program | Original pair, CPU 6 | Single executable, CPU 6 | Single executable repeat difference |
+|---|---:|---:|---:|
+| string_index | +11.1% | +3.3% | 1.2% |
+| set_membership | +9.8% | +0.4% | 0.7% |
+| fib | +4.3% | +3.6% | 2.1% |
+| collatz | +4.6% | +3.4% | 1.7% |
+| star_args | +2.0% | −0.2% | 0.2% |
+
+The large loss in `set_membership` and the smaller loss in `star_args` disappeared within repeat variation. The original host builds differed in more than the instructions executed in JIT code. Native code layout is one possible contributor. The tests do not isolate a particular helper. The other three cases still warrant attention.
+
+The clearest case is `collatz`. I shuffled the four individual changes, four leave-one-out variants, all off and all on in each of seven rounds on CPU 2. At the normal entry address, median counts relative to all off were as follows.
+
+| Changes | Cycles | Instructions | Branch misses |
+|---|---:|---:|---:|
+| Pass flags only | −8.8% | −13.8% | −1.4% |
+| Short mask tests only | +0.8% | 0.0% | −1.3% |
+| All except short mask tests | −9.3% | −17.3% | −1.6% |
+| All except passing flags | +2.3% | −3.5% | −1.0% |
+| All | +5.3% | −17.3% | +38.4% |
+
+In `chain_length`, two shorter tests move the parity branch from offset `0xcb` to `0xc5` when passing flags. The two versions with and without short tests do the same dynamic work to the precision of the instruction counts. The difference in misses is large enough to investigate code placement directly.
+
+I repeated the comparison at four entry offsets. A temporary change inserted unused bytes before the first function in each publication batch. The CPU never executes that padding. I verified the offsets in the host's perf maps. Both arms used the same offset, with all eight combinations shuffled in each of five rounds on CPU 2. Each cell compares median cycles with all changes enabled against all disabled.
+
+| Program | Page start | +16 bytes | +32 bytes | +48 bytes |
+|---|---:|---:|---:|---:|
+| string_index | +3.3% | −2.0% | −1.9% | +6.7% |
+| set_membership | +0.8% | +0.4% | +2.9% | +0.1% |
+| fib | +3.0% | +4.4% | −1.1% | +2.8% |
+| collatz | +6.5% | −21.0% | +6.1% | −15.1% |
+| star_args | −0.5% | −0.2% | −0.9% | +0.3% |
+
+For `collatz` at page start, branch misses rose from 995,000 to 1,378,000. At +16 they fell from 1,352,000 to 982,000. Both the baseline and the candidate are sensitive to placement. These are whole-process counters. They cannot identify the exact branch responsible or establish a specific predictor mechanism.
+
+A finer sweep on CPU 2 varied the entry offset from 0 through 31 bytes. I shuffled all 96 combinations of offset and code shape in each of three rounds. The candidate took fewer median cycles than the old code at 29 of 32 offsets. It lost at 0, 24 and 28. Only offsets 0 and 16 in this sweep preserve the usual 16-byte alignment, so the win count does not predict production performance.
+
+| Code shape | Parity branch in function | Entry offsets with over 1.2 million median branch misses |
+|---|---:|---|
+| Original | `0xd9` | 4, 8, 12, 16 |
+| All except short mask tests | `0xcb` | 18, 22, 26, 30 |
+| All | `0xc5` | 0, 4, 24, 28 |
+
+Adding each offset to the branch address gives the **same four residues modulo 32** in all three rows, 1, 5, 9 and 29. This makes the parity branch a useful landmark for reproducing the effect. Other nearby instructions move with it. Reverting short tests moves the high-miss offsets elsewhere.
+
+**Recommendation.** Keep the four folds for now. Check repeatable regressions with a single executable and vary placement before changing instruction selection. Keep the normal entry placement as the production result. The offset sweep is a diagnostic. Avoid padding for a particular benchmark or predicting speed from code size alone. For `fib` and `string_index`, the contribution of individual branches and native calls remains open.
+
+### x86-64 calls, divisions and explicit load folding (2026-12-15)
+
+The second experiment in the [x86-64 review](x86-64-optimization-review.md) (Phase B) builds on the loop-poll and guard folds above with four changes:
+
+- **Direct divisors and remainder zero-tests.** `divide` divides directly by a 32- or 64-bit register or stack-slot operand (`idiv r/m`) when it is not a constant, `rax`, `rdx` or `only_rax`, avoiding the copy to `rcx`. When a remainder has no quotient paired with it and is only tested for zero by the next `icmp` or `brif`, `def_quotient_remainder` emits `test rdx, rdx` (or `edx`) directly.
+- **Zero-compare flags.** `int_compare` emits `test reg, reg` for 32- and 64-bit comparisons with zero. `binary` records live zero-comparison flags from `and`/`or`/`xor` (all conditions, since `OF` and `CF` are cleared) and `add`/`sub` (`eq`/`ne` only, since signed overflow sets `OF`), letting a following zero comparison skip `cmp`/`test`.
+- **Call and return moves.** `after_call` skips reloading the pinned parameter (`rbx`) after an internal call when its widened interval has ended. `unread` accepts the second operand of a commutative integer op so a call result in `rax` need not be copied first, and `target` computes a single-use value directly in `rax` when the next instruction returns it (gated on a per-block `block_returns` flag so loop bodies pay one branch).
+- **Explicit load folding.** A single-use, exact-width 32- or 64-bit `Load` from a base-plus-offset or stack-slot address folds directly into an immediately following `icmp` (`cmp reg, [m]`, swapping the condition when the load is on the left), integer `add`/`sub`/`and`/`or`/`xor`/`imul`, or scalar `fadd`/`fsub`/`fmul`/`fdiv` (second operand only, preserving NaN payload order).
+
+**Negative result (`cmp [mem], imm`).** Folding a spilled or loaded operand with an immediate into `cmp [mem], imm` before a branch retired fewer instructions but regressed cycles by +7.0% on `recursive` and +9.1% on `fields` on the i7-13620H, because `cmp [mem], imm; jcc` does not macro-fuse while `cmp reg, imm; jcc` does. Both `int_compare` and `fold_load` leave immediate comparisons on registers.
+
+Release builds before (after experiment 1) and after, i7-13620H, CPU 2. Five alternating rounds of `compare.py --phase both`, median hardware counts per case. Ratios are after ÷ before.
+
+| Case | Execution cycles | Retired instructions | Bytes before → after |
+|---|---:|---:|---:|
+| indexed | 0.920 | 0.957 | 137 → 134 |
+| particles | 0.974 | 0.958 | 148 → 140 |
+| resume | 0.991 | 0.974 | 175 → 172 |
+| recursive | 0.997 | 0.922 | 140 → 127 |
+| gcd | 0.998 | 0.940 | 115 → 111 |
+| remainder | 1.001 | 0.917 | 131 → 123 |
+| divisible | 1.001 | 0.926 | 143 → 134 |
+| All 26 | 0.995 | 0.984 | 18,327 → 18,260 |
+
+Compiling the 26 cases took 1.011× the cycles and 1.029× the instructions. On random IR (`compare` on CPU 2, best of five), thinjit compiled at 93.4 ns/inst small (25.70 ms), 95.9 ns/inst medium (19.77 ms) and 94.4 ns/inst large (14.09 ms), well within the 115 ns/inst Phase B target. Focused tests cover direct divisors, remainder zero-tests, ALU zero-flags with signed overflow, folded loads and call-result/pinned-register handling. The 20,000-case release differential test passes. Whole-program host validation (with placement checks) remains to be run.
+
+### x86-64 parallel moves, selective call liveness and stack forwarding (2026-12-15)
+
+The third experiment in the [x86-64 review](x86-64-optimization-review.md) (Phase C) builds on Phase B with three changes:
+
+- **Parallel edge-copy resolution.** When a branch's arguments overlap its destination's parameters (up to 16 arguments), `moves` resolves copies by physical location in registers instead of staging every argument through frame scratch, breaking cycles with `rcx` (GPR/slot) or `xmm0` (XMM) and copying slot-to-slot via `xmm0`.
+- **Selective call liveness for `F64` values.** When a floating-point interval contains a normal `call`/`call_indirect`, `place_values` checks whether the value is actually live strictly after each call inside `[lo, hi]` using a bounded forward walk (128-instruction budget per value, stopping at the value's defining block). Values whose only covered calls lie in disjoint cold exits (such as `float-middle`) stay in `xmm8..xmm15`.
+- **Private stack-slot load forwarding.** For private whole-width, single-type stack slots with fewer than 4 uses (leaving hotter slots to `choose_var_regs`), `forward_loads` forwards `stack_store` values to `stack_load`s within a block and across single-predecessor `jump`/`brif` chains, lets `dying` reuse the stored register, and drops the stores and prologue zeroing once all reads of a slot are forwarded.
+
+**Negative result (`movsd` for spilled `F64` edge copies).** Switching `move_to` from `movq rax, xmm; mov [rbp+d], rax` to `movsd [rbp+d], xmm` sped up `float-middle` before selective call liveness, but regressed `float-rejoin` by +18.4% (and +38.2% with `movsd` slot-to-slot) due to back-to-back XMM store-forwarding latency on the i7-13620H. `move_to` was kept on the GPR path.
+
+**Compile-time bound.** Without an instruction cap on `live_across_calls`, large random functions in `compare` regressed from 14.09 ms (94.4 ns/inst) to 32.08 ms (214.8 ns/inst). Capping the walk at 128 instructions per value brought `large` back to 14.72 ms (98.6 ns/inst) with no change to `float-middle`.
+
+Release builds before (Phase B) and after, i7-13620H, CPU 2. Five alternating rounds of `compare.py --phase both`, median hardware counts per case. Ratios are after ÷ before.
+
+| Case | Execution cycles | Retired instructions | Bytes before → after |
+|---|---:|---:|---:|
+| float-middle | 0.186 | 0.917 | 136 → 131 |
+| rotate | 0.543 | 0.551 | 126 → 89 |
+| gcd | 1.001 | 0.745 | 111 → 95 |
+| float-slots | 0.999 | 0.858 | 109 → 89 |
+| float-rejoin | 0.998 | 0.867 | 159 → 146 |
+| All 26 | 0.916 | 0.952 | 18,260 → 18,169 |
+
+`float-middle` dropped from 90,506 to 16,807 cycles (matching `float-exit`'s 16,813 cycles, eliminating the 5.4× layout regression). Compiling the 26 cases took 1.031× the cycles and 1.007× the instructions. On random IR (`compare` on CPU 2, best of five), thinjit compiled at 97.5 ns/inst small (26.82 ms), 103.6 ns/inst medium (21.35 ms) and 98.6 ns/inst large (14.72 ms), well within the 140 ns/inst Phase C target. Focused tests cover mixed parallel copy cycles, cold-exit vs rejoining float calls, and stack-slot forwarding with join invalidation. The 20,000-case release differential test passes. Whole-program host validation remains to be run.
+
+### x86-64 spill weights and short backward branches (2026-12-15)
+
+The fourth experiment in the [x86-64 review](x86-64-optimization-review.md) (Phase D) builds on Phase C with two changes:
+
+- **Loop- and use-weighted spill eviction.** When `place_values` has no free register, it scores `v` and each held value with `uses.min(64) * (if in_loop { 8 } else { 1 })` (using `self.loops` via binary search) and evicts the lowest-weight held register, breaking ties by furthest end. Functions without spills pay nothing.
+- **Short backward branches.** `Asm::jmp` and `Asm::jcc` emit the 2-byte `rel8` forms (`eb` / `70+cc`) directly when jumping to an already-bound label within signed-byte range, avoiding `fixups` entries and `finish()` patching on short loop back-edges.
+
+**Negative result (forward branch compaction pass).** A single-pass in-place compaction pass over `fixups` to shorten forward `jmp rel32`/`jcc rel32` branches cost +4.2% compile cycles (+6.3% on `large`) and regressed execution cycles by +1.3% across the 8 tested cases (`collatz` +4.8%, `fields` +3.2%, `indexed` +1.4%, `rotate` +1.3%). Only zero-overhead short backward branches were kept.
+
+Release builds before (Phase C) and after, i7-13620H, CPU 2. Five alternating rounds of `compare.py --phase both`, median hardware counts per case. Ratios are after ÷ before.
+
+| Case | Execution cycles | Retired instructions | Bytes before → after |
+|---|---:|---:|---:|
+| pressure | 0.847 | 1.070 | 743 → 637 |
+| mixed | 0.950 | 0.910 | 604 → 558 |
+| rotate | 0.988 | 1.000 | 89 → 86 |
+| gcd | 1.003 | 1.000 | 95 → 89 |
+| collatz | 0.995 | 1.000 | 160 → 151 |
+| All 26 | 0.993 | 0.999 | 18,169 → 17,942 |
+
+Compiling the 26 cases took 1.009× the cycles and 1.011× the instructions (`large` compile dropped to 0.991×). On random IR (`compare` on CPU 2, best of five), thinjit compiled at 99.0 ns/inst small (27.24 ms), 104.4 ns/inst medium (21.53 ms) and 98.5 ns/inst large (14.70 ms), well within the 160 ns/inst Phase D target. Unit tests cover backward short-branch boundaries (`-128` vs `-129`). The 20,000-case release differential test passes.
+
+**Whole-program check (Phases A–D combined vs `f5a8936`).** Host `ac384b6` built in an isolated archive, CPU 2, fixed hash seed (`0`), warmup and three alternating rounds, taking each build's lowest user-cycle count per program. All 64 successful programs produced matching output; both builds rejected `context_managers`.
+
+- **All 64 programs:** geometric mean **0.9922× cycles** and **0.9750× retired instructions**; summed cycles fell from 11.478 to 11.417 billion (0.9947×), including startup and compilation.
+- **26 programs with ≥50% samples in generated code:** geometric mean **0.9819× cycles** and **0.9477× retired instructions**.
+- **Notable wins:** `pool_map` (0.887× cycles), `defaultdict_graph` (0.898×), `gcd` (0.911× cycles, 0.882× instructions), `nested_loops` (0.918×), `objects` (0.947×), `binary_tree` (0.952×), `typed_particles` (0.961× cycles, 0.928× instructions), `lcg` (0.963× cycles, 0.925× instructions) and `mandelbrot` (0.971×). `primes` and `collatz` retired 18.0% and 17.5% fewer instructions (0.994× and 1.009× cycles). The largest whole-process slowdowns in this separate-executable pair were `generator_pipeline` (+6.9%, 0.991× instructions) and `tak` (+6.8%, 0.953× instructions).
+- **Host backend compilation:** in a separate paired timed build over three alternating rounds on CPU 2 (273 definitions, 291,119 IR instructions), summing per-program medians gave **32.63 → 34.61 ms (1.061×)** (`datetime_math` 4.71 → 4.95 ms, `regex` 2.54 → 2.82 ms, `operator_methods` 2.43 → 2.55 ms), well within the 2× limit. Generated code totaled **1,351,887 → 1,320,016 bytes (−2.36%)**.
 
 ### Against current Cranelift (2026-12-13)
 

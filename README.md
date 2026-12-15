@@ -2,7 +2,7 @@
 
 A small compiler backend in Rust for JIT compilers, such as those of dynamic-language runtimes. It turns a low-level SSA IR into x86-64 or AArch64 machine code in executable memory, and is built to compile fast. Its API follows Cranelift's, so a front end written for Cranelift is easy to move to it.
 
-- **It compiles 9–18 times faster than Cranelift** at `opt_level=speed`, and 4–8 times faster than Cranelift's fastest settings, without IR verification.
+- **It compiles 9–15 times faster than Cranelift** at `opt_level=speed`, and 3.5–7 times faster than Cranelift's fastest settings, without IR verification.
 - **The code it generates is competitive with Cranelift's optimized code,** though thinjit does only cheap optimizations.
 - **In a real JIT runtime** that uses thinjit as its backend, benchmarks take 1.09–1.14 times as long with Cranelift's optimized code as with thinjit's, on a range of hardware configurations, x86-64 and ARM (geometric mean, compiling included).
 
@@ -52,22 +52,22 @@ There is no optimizing pass over the IR. One walk over the instructions records 
 ### Register allocation
 
 - **Linear scan over the whole function** (Poletto and Sarkar). A value keeps its register from its first use to its last, in layout order; one used in several blocks keeps it through any loop it may be live around. This makes some values seem to live longer than they do, but needs no dataflow analysis.
-- **When no register is free,** the value needed for longest lives in the stack frame instead, for its whole life. Values that are never needed at the same time share a slot.
+- **When no register is free,** eviction prefers keeping heavily used and loop-carried values in registers, breaking ties by evicting the interval ending furthest away. Evicted values live in the stack frame for their whole life, sharing slots when non-overlapping.
 - **Integers** have twelve registers: `rbx` and `r12`–`r15` for values that live across a call, `r10`, `r11`, `rsi`, `rdi`, `r8` and `r9` for the rest, and `rdx` where nothing clobbers it (calls, division, `select`). Values passed to calls are hinted toward their argument registers. `rax` and `rcx` are scratch.
-- **Floats** have `xmm8`–`xmm15`. One that lives across a call is in the frame, since calls keep no `xmm` register.
-- **Variables** (`declare_var`): the three integer and three float ones used most have registers for the whole function; the others are in the frame. Around a call that overwrites their registers, only those still needed after it are saved, and a value stored to one is computed in its register.
+- **Floats** have `xmm8`–`xmm15`. One that lives across a call is in the frame, since calls keep no `xmm` register; a bounded forward liveness check avoids spilling floats across calls in disjoint cold exits.
+- **Variables** (`declare_var`): the three integer and three float ones used most have registers for the whole function; the others are in the frame. Around a call that overwrites their registers, only those still needed after it are saved, and a value stored to one is computed in its register. Private whole-width stack slots with fewer than four uses forward stores to loads within a block and across single-predecessor edges, dropping dead stores and prologue zeroing.
 - **A pinned parameter** (`pin_param`) stays in `rbx` for the whole function. It is meant for one that is used everywhere, such as a pointer to the runtime's state.
-- **Around `try_call` and internal calls,** values that live across the call are in the frame, since a landing pad or an internal callee can overwrite all registers. The pinned parameter is read back afterwards.
+- **Around `try_call` and internal calls,** values that live across the call are in the frame, since a landing pad or an internal callee can overwrite all registers. The pinned parameter is read back afterwards only if it is still live.
 
 ### Instruction selection
 
-- **Fewer moves.** A result takes over the register of an operand no longer needed, so `t = x | y` is one `or`. Three-operand `lea` and `imul` avoid moves when both operands stay live.
+- **Fewer moves.** A result takes over the register of an operand no longer needed, so `t = x | y` is one `or`. Three-operand `lea` and `imul` avoid moves when both operands stay live. Call results stay in `rax` into commutative integer consumers, single-use return values compute directly in `rax`, and overlapping block-argument copies resolve in registers (breaking cycles with `rcx` or `xmm0`) instead of staging through frame scratch.
 - **Constants** that fit in 32 bits go into the instructions that use them. Operations on two constants are computed while compiling, and identities such as `x + 0`, `x * 1` and `x ^ x` are simplified.
-- **Address folding.** Stack-slot addresses, constant offsets, and scaled-index sums (`base + index * scale + offset`) fold directly into `load` and `store` memory operands. A `base + constant` used only as an address folds into every access that uses it.
+- **Address and load folding.** Stack-slot addresses, constant offsets, and scaled-index sums (`base + index * scale + offset`) fold directly into `load` and `store` memory operands. A `base + constant` used only as an address folds into every access that uses it. Adjacent single-use 32- and 64-bit loads fold directly into comparisons (`cmp reg, [m]`), integer ALU/`imul`, and scalar `f64` arithmetic memory operands; unsigned byte loads feeding a branch fold into `cmp byte ptr [m], 0`.
 - **Unused results** are not computed.
-- **Flags** are reused: a branch or `select` after a comparison or an overflow check needs no second test.
-- **Division by a constant** is a shift or a multiplication, and a quotient and a remainder of the same operands share one division.
-- **Short forms:** `test` for `x & c` compared with 0, `lea` for adding or multiplying by a small constant, direct 8- and 16-bit `cmp` for narrow comparisons, and `xmm` memory operands and sign-bit masks for `f64` loads, stores, `fneg` and `fabs`.
+- **Flags** are reused: a branch or `select` after a comparison or an overflow check needs no second test, comparisons carry flags across an empty fall-through jump, and zero comparisons reuse live flags from `and`/`or`/`xor` (and `add`/`sub` for `== 0`/`!= 0`).
+- **Division** divides directly by a 32- or 64-bit register or stack-slot divisor (`idiv r/m`), tests an unpaired remainder directly in `rdx` when only compared with zero, turns division by a constant into a shift or multiplication, and shares one division for paired quotient and remainder.
+- **Short forms:** narrow byte `test` for `x & c` with `0..=255` on registers, `test reg, reg` for zero comparisons, `lea` for adding or multiplying by a small constant, direct 8- and 16-bit `cmp` for narrow comparisons, 2-byte `rel8` backward jumps and branches, and `xmm` memory operands and sign-bit masks for `f64` loads, stores, `fneg` and `fabs`.
 
 ### Not done
 
@@ -80,6 +80,7 @@ There is no optimizing pass over the IR. One walk over the instructions records 
 | Path | Contents |
 |---|---|
 | `crates/thinjit` | The compiler: IR, builder, verifier, x86-64 and AArch64 code generation, module and executable memory. Depends only on `libc`. |
+| `crates/thinjit-bench` | [Standalone benchmarks](docs/host-benchmarks.md) for the code a bytecode VM generates. Depends only on thinjit. |
 | `crates/thinjit-ref` | Development only: thinjit IR translated to Cranelift, a random program generator, the differential test, and the `compare` benchmark. |
 | `docs/design.md` | Goals, the IR, code generation, measurements, what the first user needs, and the plan. |
 
@@ -88,6 +89,7 @@ There is no optimizing pass over the IR. One walk over the instructions records 
 ```sh
 cargo test                                              # all tests, including 400 random functions against Cranelift
 THINJIT_DIFF_CASES=20000 cargo test --release -p thinjit-ref   # a longer differential run
+cargo run --release -p thinjit-bench                    # compile and run 26 VM workloads
 cargo run --release -p thinjit-ref --bin compare        # compile time, code size and run time against Cranelift
 ```
 

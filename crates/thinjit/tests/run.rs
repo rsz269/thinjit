@@ -2798,6 +2798,92 @@ fn zeroed_slot_written_in_part_first() {
     }
 }
 
+/// A poll reads exactly one byte. When the edge also passes that byte, its
+/// full value must still be available, including bits other than the low bit.
+#[test]
+fn byte_poll_and_edge_argument() {
+    for pass in [false, true] {
+        let mut m = Module::new();
+        let (id, func) = build(&mut m, "poll", &[I64], &[I64], |b, p| {
+            let yes = b.create_block();
+            let no = b.create_block();
+            let arg = b.append_block_param(yes, I64);
+            let one = b.ins().iconst(I64, 1);
+            b.set_srcloc(thinjit::SourceLoc::new(1));
+            let x = b.ins().uload8(I64, p[0], 1);
+            b.set_srcloc(thinjit::SourceLoc::new(2));
+            b.ins().brif(x, yes, &[if pass { x } else { one }], no, &[]);
+            b.switch_to_block(no);
+            let zero = b.ins().iconst(I64, 0);
+            b.ins().return_(&[zero]);
+            b.switch_to_block(yes);
+            b.ins().return_(&[arg]);
+        });
+        let code = m.define_function(id, &func).unwrap();
+        if cfg!(target_arch = "x86_64") && !pass {
+            // cmp byte ptr [base + 1], 0 at the load's source location.
+            let span = code.srclocs().iter().find(|s| s.loc.bits() == 1).unwrap();
+            let bytes = &code.code()[span.start as usize..span.end as usize];
+            assert!(
+                bytes
+                    .windows(4)
+                    .any(|w| w[0] == 0x80 && w[1] & 0xf8 == 0x78 && w[2..] == [1, 0])
+            );
+        }
+        m.finalize().unwrap();
+        // SAFETY: the module owns the code throughout, the signature matches,
+        // and the pointer passed below addresses a live array with byte 1.
+        let poll: extern "C" fn(i64) -> i64 =
+            unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
+        for x in 0..=u8::MAX {
+            let mut data = [0xffu8; 16];
+            data[1] = x;
+            let want = if pass {
+                i64::from(x)
+            } else {
+                i64::from(x != 0)
+            };
+            assert_eq!((pass, x, poll(data.as_ptr() as i64)), (pass, x, want));
+        }
+    }
+}
+
+/// A branch after an empty jump may reuse a comparison. With a back edge
+/// the second visit sees flags from a different comparison.
+#[test]
+fn flags_through_an_empty_jump() {
+    for back in [false, true] {
+        let mut m = Module::new();
+        let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+            let test = b.create_block();
+            let negative = b.create_block();
+            let done = b.create_block();
+            let result = b.append_block_param(done, I64);
+            let count = b.declare_var(I64);
+            let neg = b.ins().icmp_imm(IntCC::Slt, p[0], 0);
+            b.ins().jump(test, &[]);
+            b.switch_to_block(test);
+            b.ins().brif(neg, negative, &[], done, &[p[0]]);
+            b.switch_to_block(negative);
+            let old = b.use_var(count);
+            let n = b.ins().iadd_imm(old, 1);
+            b.def_var(count, n);
+            if back {
+                let again = b.ins().icmp_imm(IntCC::Eq, n, 1);
+                b.ins().brif(again, test, &[], done, &[n]);
+            } else {
+                b.ins().jump(done, &[n]);
+            }
+            b.switch_to_block(done);
+            b.ins().return_(&[result]);
+        });
+        for x in [i64::MIN, -9, 0, 3, i64::MAX] {
+            let want = if x < 0 { 1 + i64::from(back) } else { x };
+            assert_eq!((back, x, f(x)), (back, x, want));
+        }
+    }
+}
+
 /// `x & c` compared with 0, which compiles to `test`, at 32 and 64 bits.
 #[test]
 fn bit_tests() {
@@ -2808,13 +2894,14 @@ fn bit_tests() {
         2,
         3,
         0x80,
+        0x100,
         1 << 31,
         1 << 32,
         (1 << 33) + 1,
         -1,
         i64::MIN,
     ];
-    for mask in [1i64, -2, 0x80, i32::MIN as i64, -1] {
+    for mask in [1i64, -2, 0x80, 0xff, 0x100, i32::MIN as i64, -1] {
         for cc in [IntCC::Eq, IntCC::Ne] {
             let f = jit!(&mut m, fn(i64) -> i8, &[I64], &[I8], |b, p| {
                 let t = b.ins().band_imm(p[0], mask);
@@ -3900,4 +3987,399 @@ fn near_code_past_the_first_reservation() {
     // SAFETY: `f`, finalized with this signature; `m` outlives the call.
     let g: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(last) };
     assert_eq!(g(7), 21);
+}
+
+#[test]
+fn division_remainder_zero_test_and_direct_divisor() {
+    let mut m = Module::new();
+    // 64-bit signed remainder tested directly for zero, divisor in a register.
+    let srem64_eq0 = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        let r = b.ins().srem(p[0], p[1]);
+        let z = b.ins().iconst(I64, 0);
+        let c = b.ins().icmp(IntCC::Eq, r, z);
+        let yes = b.create_block();
+        let no = b.create_block();
+        b.ins().brif(c, yes, &[], no, &[]);
+        b.switch_to_block(yes);
+        let one = b.ins().iconst(I64, 1);
+        b.ins().return_(&[one]);
+        b.switch_to_block(no);
+        let zero = b.ins().iconst(I64, 0);
+        b.ins().return_(&[zero]);
+    });
+    // 32-bit unsigned remainder tested for != 0, divisor produced in rax just before.
+    let urem32_ne0 = jit!(&mut m, fn(i32, i32) -> i64, &[I32, I32], &[I64], |b, p| {
+        let s = b.create_stack_slot(8);
+        b.ins().stack_store(p[1], s, 0);
+        let d = b.ins().stack_load(I32, s, 0);
+        let r = b.ins().urem(p[0], d);
+        let z = b.ins().iconst(I32, 0);
+        let c = b.ins().icmp(IntCC::Ne, r, z);
+        let res = b.ins().uextend(I64, c);
+        b.ins().return_(&[res]);
+    });
+    // Constant divisor remainder tested for zero.
+    let srem64_const = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+        let d = b.ins().iconst(I64, 7);
+        let r = b.ins().srem(p[0], d);
+        let z = b.ins().iconst(I64, 0);
+        let c = b.ins().icmp(IntCC::Eq, r, z);
+        let res = b.ins().uextend(I64, c);
+        b.ins().return_(&[res]);
+    });
+    for (x, y) in [(0, 7), (14, 7), (-14, 7), (15, 7), (-15, -7), (i64::MIN, 2)] {
+        assert_eq!((x, y, srem64_eq0(x, y)), (x, y, i64::from(x % y == 0)));
+    }
+    for (x, y) in [(0u32, 3u32), (9, 3), (10, 3), (u32::MAX, 5), (u32::MAX, 1)] {
+        assert_eq!(
+            (x, y, urem32_ne0(x as i32, y as i32)),
+            (x, y, i64::from(x % y != 0))
+        );
+    }
+    for x in [0, 7, -7, 8, -8, 49, -50, i64::MAX, i64::MIN] {
+        assert_eq!((x, srem64_const(x)), (x, i64::from(x % 7 == 0)));
+    }
+}
+
+#[test]
+fn zero_flags_from_alu_and_signed_overflow() {
+    let mut m = Module::new();
+    // `xor` sets SF/ZF and clears OF/CF, so `slt` with 0 reuses its flags.
+    let xor_slt = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        let x = b.ins().bxor(p[0], p[1]);
+        let z = b.ins().iconst(I64, 0);
+        let c = b.ins().icmp(IntCC::Slt, x, z);
+        let res = b.ins().uextend(I64, c);
+        b.ins().return_(&[res]);
+    });
+    // `iadd` sets ZF for `== 0`, but MUST NOT reuse OF for `slt` when overflowing!
+    let add_slt = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        let x = b.ins().iadd(p[0], p[1]);
+        let z = b.ins().iconst(I64, 0);
+        let c = b.ins().icmp(IntCC::Slt, x, z);
+        let res = b.ins().uextend(I64, c);
+        b.ins().return_(&[res]);
+    });
+    let add_eq0 = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        let x = b.ins().iadd(p[0], p[1]);
+        let z = b.ins().iconst(I64, 0);
+        let c = b.ins().icmp(IntCC::Eq, x, z);
+        let res = b.ins().uextend(I64, c);
+        b.ins().return_(&[res]);
+    });
+    for (a, b) in [
+        (0, 0),
+        (1, -1),
+        (-1, -1),
+        (i64::MAX, 1),
+        (i64::MIN, -1),
+        (i64::MIN, 0),
+        (i64::MAX, i64::MIN),
+    ] {
+        assert_eq!((a, b, xor_slt(a, b)), (a, b, i64::from((a ^ b) < 0)));
+        assert_eq!(
+            (a, b, add_slt(a, b)),
+            (a, b, i64::from(a.wrapping_add(b) < 0))
+        );
+        assert_eq!(
+            (a, b, add_eq0(a, b)),
+            (a, b, i64::from(a.wrapping_add(b) == 0))
+        );
+    }
+}
+
+#[test]
+fn folded_explicit_loads() {
+    let mut m = Module::new();
+    // Compare register vs loaded value, both operand orders, plus int and float ops.
+    let cmp_and_ops = jit!(
+        &mut m,
+        fn(*const i64, i64) -> i64,
+        &[I64, I64],
+        &[I64],
+        |b, p| {
+            let a = b.ins().load(I64, p[0], 0);
+            let lt1 = b.ins().icmp(IntCC::Slt, p[1], a);
+            let b_val = b.ins().load(I64, p[0], 8);
+            let lt2 = b.ins().icmp(IntCC::Slt, b_val, p[1]);
+            let c_val = b.ins().load(I64, p[0], 16);
+            let sum = b.ins().iadd(p[1], c_val);
+            let d_val = b.ins().load(I64, p[0], 24);
+            let diff = b.ins().isub(sum, d_val);
+            // Narrow load must not fold into 64-bit add without zero-extension.
+            let byte = b.ins().uload8(I64, p[0], 32);
+            let with_byte = b.ins().iadd(diff, byte);
+            let lt1 = b.ins().uextend(I64, lt1);
+            let lt2 = b.ins().uextend(I64, lt2);
+            let t = b.ins().iadd(with_byte, lt1);
+            let out = b.ins().iadd(t, lt2);
+            b.ins().return_(&[out]);
+        }
+    );
+    let fmul_load = jit!(
+        &mut m,
+        fn(*const f64, f64) -> f64,
+        &[I64, F64],
+        &[F64],
+        |b, p| {
+            let k = b.ins().load(F64, p[0], 0);
+            let prod = b.ins().fmul(p[1], k);
+            let addend = b.ins().load(F64, p[0], 8);
+            let out = b.ins().fadd(prod, addend);
+            b.ins().return_(&[out]);
+        }
+    );
+    let buf: [i64; 5] = [10, -5, 100, 30, -1];
+    for x in [-10i64, -5, 0, 10, 20] {
+        let want = x
+            .wrapping_add(buf[2])
+            .wrapping_sub(buf[3])
+            .wrapping_add((buf[4] as u8) as i64)
+            .wrapping_add(i64::from(x < buf[0]))
+            .wrapping_add(i64::from(buf[1] < x));
+        assert_eq!((x, cmp_and_ops(buf.as_ptr(), x)), (x, want));
+    }
+    let fbuf: [f64; 2] = [2.5, -1.25];
+    for x in [-3.0, 0.0, 4.0] {
+        assert_eq!(
+            (x, fmul_load(fbuf.as_ptr(), x).to_bits()),
+            (x, (x * fbuf[0] + fbuf[1]).to_bits())
+        );
+    }
+}
+
+#[test]
+fn call_result_in_rax_and_dead_pinned_after_call() {
+    use thinjit::CallConv;
+    let mut m = Module::new();
+    let isig = Signature::new(&[I64, I64], &[I64]).with_call_conv(CallConv::Internal);
+    let leaf = m.declare_function("leaf", isig.clone());
+    let mut f_leaf = Function::new("leaf", isig.clone());
+    {
+        let mut b = FunctionBuilder::new(&mut f_leaf);
+        let e = b.create_block();
+        b.append_block_params_for_function_params(e);
+        b.switch_to_block(e);
+        let p = b.block_params(e).to_vec();
+        let s = b.ins().iadd(p[0], p[1]);
+        b.ins().return_(&[s]);
+    }
+    m.define_function(leaf, &f_leaf).unwrap();
+
+    // Pinned param `p[0]` is used in two internal calls, dead after the second;
+    // the second call's result is the second operand of `iadd` and returned.
+    let caller = m.declare_function("caller", isig.clone());
+    let mut f_caller = Function::new("caller", isig.clone());
+    f_caller.pin_param(0);
+    {
+        let mut b = FunctionBuilder::new(&mut f_caller);
+        let e = b.create_block();
+        b.append_block_params_for_function_params(e);
+        b.switch_to_block(e);
+        let p = b.block_params(e).to_vec();
+        let callee = b.import_function(leaf, isig.clone());
+        let c1 = b.ins().call(callee, &[p[0], p[1]]);
+        let r1 = b.inst_results(c1)[0];
+        let x2 = b.ins().iadd_imm(p[1], 1);
+        let c2 = b.ins().call(callee, &[p[0], x2]);
+        let r2 = b.inst_results(c2)[0];
+        let sum = b.ins().iadd(r1, r2);
+        b.ins().return_(&[sum]);
+    }
+    m.define_function(caller, &f_caller).unwrap();
+
+    let wrap = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        let callee = b.import_function(caller, isig.clone());
+        let c = b.ins().call(callee, &[p[0], p[1]]);
+        let r = b.inst_results(c)[0];
+        b.ins().return_(&[r]);
+    });
+    for (a, x) in [(10, 3), (-5, 7), (100, -100)] {
+        let want = (a + x) + (a + (x + 1));
+        assert_eq!((a, x, wrap(a, x)), (a, x, want));
+    }
+}
+
+#[test]
+fn parallel_edge_copies_cycles_and_mixed_types() {
+    let mut m = Module::new();
+    // 3-way int rotation + 2-way f64 swap + dead param on the back edge.
+    let rot = jit!(
+        &mut m,
+        fn(i64, i64, i64, f64, f64) -> i64,
+        &[I64, I64, I64, F64, F64],
+        &[I64],
+        |b, p| {
+            let head = b.create_block();
+            let a = b.append_block_param(head, I64);
+            let b_val = b.append_block_param(head, I64);
+            let c = b.append_block_param(head, I64);
+            let x = b.append_block_param(head, F64);
+            let y = b.append_block_param(head, F64);
+            let n = b.append_block_param(head, I64);
+            let _dead = b.append_block_param(head, I64);
+            let body = b.create_block();
+            let done = b.create_block();
+            let iters = b.ins().iconst(I64, 5);
+            b.ins()
+                .jump(head, &[p[0], p[1], p[2], p[3], p[4], iters, p[0]]);
+
+            b.switch_to_block(head);
+            let z = b.ins().iconst(I64, 0);
+            let cond = b.ins().icmp(IntCC::Sgt, n, z);
+            b.ins().brif(cond, body, &[], done, &[]);
+
+            b.switch_to_block(body);
+            let next_n = b.ins().iadd_imm(n, -1);
+            let next_c = b.ins().iadd(a, c);
+            b.ins().jump(head, &[b_val, c, next_c, y, x, next_n, b_val]);
+
+            b.switch_to_block(done);
+            let xi = b.ins().fcvt_to_sint(I64, x);
+            let yi = b.ins().fcvt_to_sint(I64, y);
+            let t1 = b.ins().iadd(a, b_val);
+            let t2 = b.ins().iadd(t1, c);
+            let t3 = b.ins().iadd(t2, xi);
+            let out = b.ins().iadd(t3, yi);
+            b.ins().return_(&[out]);
+        }
+    );
+    let (mut a, mut b_v, mut c) = (1i64, 2i64, 3i64);
+    let (mut x, mut y) = (10.0f64, 25.0f64);
+    for _ in 0..5 {
+        let nc = a.wrapping_add(c);
+        (a, b_v, c) = (b_v, c, nc);
+        (x, y) = (y, x);
+    }
+    let want = a
+        .wrapping_add(b_v)
+        .wrapping_add(c)
+        .wrapping_add(x as i64)
+        .wrapping_add(y as i64);
+    assert_eq!(rot(1, 2, 3, 10.0, 25.0), want);
+}
+
+#[test]
+fn cold_exit_call_and_rejoin_float_liveness() {
+    extern "C" fn clobber_xmms(n: i64) -> f64 {
+        (n as f64) * 3.5 + 1.25
+    }
+    let mut m = Module::new();
+    let ext = m.declare_extern(
+        "clobber_xmms",
+        Signature::new(&[I64], &[F64]),
+        clobber_xmms as *const u8,
+    );
+    // Cold exit laid out inside the loop: `acc` is not used after `call`.
+    let cold_mid = jit!(&mut m, fn(i64, f64) -> f64, &[I64, F64], &[F64], |b, p| {
+        let head = b.create_block();
+        let i = b.append_block_param(head, I64);
+        let acc = b.append_block_param(head, F64);
+        let cold = b.create_block();
+        let body = b.create_block();
+        let done = b.create_block();
+        b.set_cold_block(cold);
+        let ext = b.import_function(ext, Signature::new(&[I64], &[F64]));
+        let z = b.ins().iconst(I64, 0);
+        b.ins().jump(head, &[z, p[1]]);
+
+        b.switch_to_block(head);
+        let neg = b.ins().icmp_imm(IntCC::Slt, p[0], 0);
+        b.ins().brif(neg, cold, &[], body, &[]);
+
+        b.switch_to_block(cold);
+        let c = b.ins().call(ext, &[p[0]]);
+        let r = b.inst_results(c)[0];
+        let out = b.ins().fadd(r, p[1]);
+        b.ins().return_(&[out]);
+
+        b.switch_to_block(body);
+        let next_acc = b.ins().fadd(acc, p[1]);
+        let next_i = b.ins().iadd_imm(i, 1);
+        let cont = b.ins().icmp(IntCC::Slt, next_i, p[0]);
+        b.ins().brif(cont, head, &[next_i, next_acc], done, &[]);
+
+        b.switch_to_block(done);
+        b.ins().return_(&[next_acc]);
+    });
+    // Rejoining call inside a loop: `acc` IS live after the call and must survive.
+    let rejoin = jit!(&mut m, fn(i64, f64) -> f64, &[I64, F64], &[F64], |b, p| {
+        let head = b.create_block();
+        let i = b.append_block_param(head, I64);
+        let acc = b.append_block_param(head, F64);
+        let call_b = b.create_block();
+        let merge = b.create_block();
+        let m_acc = b.append_block_param(merge, F64);
+        let done = b.create_block();
+        let ext = b.import_function(ext, Signature::new(&[I64], &[F64]));
+        let z = b.ins().iconst(I64, 0);
+        b.ins().jump(head, &[z, p[1]]);
+
+        b.switch_to_block(head);
+        let at_end = b.ins().icmp(IntCC::Sge, i, p[0]);
+        b.ins().brif(at_end, done, &[], call_b, &[]);
+
+        b.switch_to_block(call_b);
+        let c = b.ins().call(ext, &[i]);
+        let r = b.inst_results(c)[0];
+        let bumped = b.ins().fadd(acc, r);
+        b.ins().jump(merge, &[bumped]);
+
+        b.switch_to_block(merge);
+        let next_i = b.ins().iadd_imm(i, 1);
+        b.ins().jump(head, &[next_i, m_acc]);
+
+        b.switch_to_block(done);
+        b.ins().return_(&[acc]);
+    });
+    assert_eq!(cold_mid(10, 1.5).to_bits(), (11.0 * 1.5f64).to_bits());
+    assert_eq!(
+        cold_mid(-4, 1.5).to_bits(),
+        (clobber_xmms(-4) + 1.5).to_bits()
+    );
+    let mut want = 2.0f64;
+    for i in 0..6 {
+        want += clobber_xmms(i);
+    }
+    assert_eq!(rejoin(6, 2.0).to_bits(), want.to_bits());
+}
+
+#[test]
+fn forwarded_stack_slots_and_join_invalidation() {
+    let mut m = Module::new();
+    // Forward across a single-predecessor edge, and do NOT forward across a join.
+    let f = jit!(&mut m, fn(i64, f64) -> f64, &[I64, F64], &[F64], |b, p| {
+        let s_fwd = b.create_stack_slot(8);
+        let s_join = b.create_stack_slot(8);
+        let next = b.create_block();
+        let left = b.create_block();
+        let right = b.create_block();
+        let join = b.create_block();
+
+        let d = b.ins().fadd(p[1], p[1]);
+        b.ins().stack_store(d, s_fwd, 0);
+        b.ins().jump(next, &[]);
+
+        b.switch_to_block(next);
+        let loaded = b.ins().stack_load(F64, s_fwd, 0);
+        let cond = b.ins().icmp_imm(IntCC::Ne, p[0], 0);
+        b.ins().brif(cond, left, &[], right, &[]);
+
+        b.switch_to_block(left);
+        let one = b.ins().f64const(1.0);
+        b.ins().stack_store(one, s_join, 0);
+        b.ins().jump(join, &[]);
+
+        b.switch_to_block(right);
+        let ten = b.ins().f64const(10.0);
+        b.ins().stack_store(ten, s_join, 0);
+        b.ins().jump(join, &[]);
+
+        b.switch_to_block(join);
+        let j = b.ins().stack_load(F64, s_join, 0);
+        let out = b.ins().fadd(loaded, j);
+        b.ins().return_(&[out]);
+    });
+    assert_eq!(f(1, 3.5).to_bits(), (7.0 + 1.0f64).to_bits());
+    assert_eq!(f(0, 3.5).to_bits(), (7.0 + 10.0f64).to_bits());
 }

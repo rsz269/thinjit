@@ -1,8 +1,12 @@
 # Benchmarks
 
-How thinjit's speed is measured against Cranelift's, on which machines, and the results. Measured 2026-12-13 on the master branch.
+How thinjit's speed is measured against Cranelift's, on which machines, and the results. Laptop `compare` figures updated 2026-12-15 (other columns measured 2026-12-13).
 
 > **Which Cranelift.** thinjit is measured against the latest Cranelift release, now 0.138.1. Only the laptop's (Intel Core i7-13620H) `compare` figures are against it, with the current code. The other machines' `compare` figures, and every machine's figures for the bytecode VM, are against Cranelift 0.131.3, an older release, and will be measured again. Against 0.138.1 thinjit's lead in compile time is smaller on large functions (9.1× on the laptop, 12.6× against 0.131.3), and its code runs faster relative to Cranelift's on medium ones.
+
+## Primary development benchmark (2026-12-15)
+
+Run `cargo run --release -p thinjit-bench` for 26 workloads modeled on the host. The [suite guide](host-benchmarks.md) covers checking results, comparing two builds and inspecting generated code. These results are separate from the cross-machine comparisons below.
 
 ## What is measured
 
@@ -28,12 +32,12 @@ The first row says which Cranelift release each machine's `compare` figures are 
 | Instruction set | x86-64 | x86-64 | x86-64 | AArch64 | AArch64 | AArch64 | AArch64 |
 | Machine | laptop, one P-core | Google Cloud `c4d-highcpu-2` | Google Cloud `c4-highcpu-2` | Cubie single-board computer (Allwinner sun60iw2) | Google Cloud `c4a-highcpu-2` | Qualcomm reference design, Windows 11 | Qualcomm reference design (X2E88100), Windows 11, one Prime core |
 | Cranelift release `compare` ran against | 0.138.1 | 0.131.3 | 0.131.3 | 0.131.3 | 0.131.3 | 0.131.3 | 0.131.3 |
-| Compile time, ns per IR instruction (small / medium / large functions) | 83 / 88 / 88 | 68 / 71 / 71 | 78 / 83 / 85 | 237 / 229 / 282 | 92 / 95 / 98 | 100 / 105 / 103 | 71 / 75 / 74 |
-| … times faster than Cranelift `speed` | 17.7 / 14.3 / 9.1 | 18.4 / 17.0 / 13.4 | 18.3 / 16.1 / 12.9 | 17.4 / 16.4 / 13.8 | 18.4 / 17.5 / 14.5 | 13.2 / 12.4 / 11.1 | 13.3 / 12.6 / 11.3 |
-| … times faster than Cranelift `none` | 14.3 / 13.6 / 9.8 | 15.0 / 14.8 / 11.7 | 15.3 / 14.4 / 11.5 | 16.0 / 15.3 / 11.5 | 17.7 / 15.7 / 12.1 | 11.8 / 11.7 / 9.5 | 11.7 / 11.9 / 9.6 |
-| … times faster than Cranelift `none` with `single_pass`, its fastest setting | 7.6 / 5.7 / 4.0 | not measured | not measured | not measured | not measured | not measured | not measured |
-| Run time of random functions, × Cranelift `speed` | 0.99 / 0.84 / 0.79 | 0.85 / 0.67 / 0.67 | 0.98 / 1.00 / 0.77 | 2.13 / 1.39 / 1.29 | 1.56 / 1.26 / 1.20 | 0.84 / 0.64 / 0.58 (see below) | 1.32 / 1.34 / 1.13 |
-| Code, bytes per IR instruction (thinjit / Cranelift `speed`) | 5.7 / 4.8, 4.8 / 3.6, 4.8 / 2.4 | 5.7 / 5.0, 4.8 / 4.6, 4.8 / 4.0 | as on the EPYC | 5.7 / 3.8, 5.9 / 3.4, 5.8 / 3.1 | as on the Cortex-A76 | as on the Cortex-A76 | as on the Cortex-A76 |
+| Compile time, ns per IR instruction (small / medium / large functions) | 99 / 104 / 99 | 68 / 71 / 71 | 78 / 83 / 85 | 237 / 229 / 282 | 92 / 95 / 98 | 100 / 105 / 103 | 71 / 75 / 74 |
+| … times faster than Cranelift `speed` | 15.3 / 12.2 / 9.0 | 18.4 / 17.0 / 13.4 | 18.3 / 16.1 / 12.9 | 17.4 / 16.4 / 13.8 | 18.4 / 17.5 / 14.5 | 13.2 / 12.4 / 11.1 | 13.3 / 12.6 / 11.3 |
+| … times faster than Cranelift `none` | 12.2 / 11.6 / 8.6 | 15.0 / 14.8 / 11.7 | 15.3 / 14.4 / 11.5 | 16.0 / 15.3 / 11.5 | 17.7 / 15.7 / 12.1 | 11.8 / 11.7 / 9.5 | 11.7 / 11.9 / 9.6 |
+| … times faster than Cranelift `none` with `single_pass`, its fastest setting | 6.6 / 4.9 / 3.5 | not measured | not measured | not measured | not measured | not measured | not measured |
+| Run time of random functions, × Cranelift `speed` | 1.01 / 0.81 / 0.80 | 0.85 / 0.67 / 0.67 | 0.98 / 1.00 / 0.77 | 2.13 / 1.39 / 1.29 | 1.56 / 1.26 / 1.20 | 0.84 / 0.64 / 0.58 (see below) | 1.32 / 1.34 / 1.13 |
+| Code, bytes per IR instruction (thinjit / Cranelift `speed`) | 5.7 / 4.8, 4.7 / 3.6, 4.6 / 2.8 | 5.7 / 5.0, 4.8 / 4.6, 4.8 / 4.0 | as on the EPYC | 5.7 / 3.8, 5.9 / 3.4, 5.8 / 3.1 | as on the Cortex-A76 | as on the Cortex-A76 | as on the Cortex-A76 |
 | A bytecode VM's 65 benchmarks: Cranelift's time ÷ thinjit's (geometric mean) | **1.13** | **1.12** | **1.14** | **1.12** | **1.14** | **1.10** | **1.09** |
 | Time measured as | cycles (hardware counters) | cycles (hardware counters) | cycles (hardware counters) | cycles (hardware counters) | wall clock (counters were not enabled on that VM) | wall clock | wall clock |
 

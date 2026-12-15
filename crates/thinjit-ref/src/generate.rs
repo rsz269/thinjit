@@ -548,7 +548,23 @@ pub fn generate(
                 b.ins().jump(to, &next_args);
             } else {
                 let other_args = g.args(&mut b, other);
-                let cond = g.condition(&mut b);
+                // A byte poll or a comparison separated from its branch
+                // by a fall-through jump, as in the host's guard sequences.
+                let cond = match g.rng.below(12) {
+                    0 => {
+                        let (base, off) = g.address(&mut b, 1);
+                        b.ins().uload8(Type::I64, base, off)
+                    }
+                    1 => {
+                        let x = g.value(&mut b, Type::I64);
+                        let c = b.ins().icmp_imm(IntCC::Slt, x, 0);
+                        let test = b.create_block();
+                        b.ins().jump(test, &[]);
+                        b.switch_to_block(test);
+                        c
+                    }
+                    _ => g.condition(&mut b),
+                };
                 let to_next = g.hops(&mut b, next, &next_args, &mut pending);
                 let to_other = g.hops(&mut b, other, &other_args, &mut pending);
                 if g.rng.below(2) == 0 {

@@ -169,6 +169,19 @@ pub struct Codegen {
     /// `last` numbers them), in order: a value live across one needs a
     /// register a callee keeps.
     calls: Vec<u32>,
+    /// `(block, inst_index)` for each entry in `calls`.
+    call_sites: Vec<(Block, u32)>,
+    /// Reusable scratch for selective call-liveness checks.
+    visited: Vec<u32>,
+    visit_gen: u32,
+    worklist: Vec<Block>,
+    /// For each `StackLoad` forwarded from an earlier `StackStore`, the stored
+    /// `Value`'s index (`UNSEEN` if not forwarded). Empty when there are no
+    /// stack slots.
+    fwd_load: Vec<u32>,
+    slot_val: Vec<Option<Value>>,
+    slot_fwd: Vec<u32>,
+    fwd_stores: Vec<(Inst, u32)>,
     /// Where the argument registers (`rsi`, `rdi`, `r8`, `r9`) are written
     /// other than by values in them: calls and `try_call`s (their arguments),
     /// and atomic read-modify-writes (`rsi`, scratch).
@@ -189,17 +202,21 @@ pub struct Codegen {
     avail: Option<Value>,
     /// The comparison just emitted and the condition its flags still hold.
     flags: Option<(Value, Cond)>,
+    /// The integer result whose flags are still live from an ALU op (`add`/`sub`
+    /// set `ZF` for `== 0`/`!= 0`; `and`/`or`/`xor` also clear `OF`/`CF` for all
+    /// zero comparisons, indicated by `true`).
+    zero_flags: Option<(Value, bool)>,
     /// The number of the instruction being emitted, counted through the
     /// function as `last` counts, its block and its place there.
     ord: u32,
     block: Option<Block>,
+    block_returns: bool,
     pos: usize,
-    /// An instruction already emitted with the one before it (a division
-    /// paired with its remainder).
+    /// An instruction handled earlier (a paired division or an empty
+    /// jump that passes flags to the next block).
     skip: Option<Inst>,
-    /// By block: entered from a block laid out before it (1), at or after
-    /// it (2).
-    entered: Vec<u8>,
+    /// By block, including edges from unreachable blocks.
+    entered: Vec<Incoming>,
     /// Whether every block comes after its dominators in the layout.
     dom_order: bool,
     /// The loops as `loops`, before merging: one per back edge, by start.
@@ -316,6 +333,21 @@ fn int_cond(cc: IntCC) -> Cond {
         IntCC::Uge => Cond::AE,
         IntCC::Ugt => Cond::A,
         IntCC::Ule => Cond::BE,
+    }
+}
+
+fn swap_cc(cc: IntCC) -> IntCC {
+    match cc {
+        IntCC::Eq => IntCC::Eq,
+        IntCC::Ne => IntCC::Ne,
+        IntCC::Slt => IntCC::Sgt,
+        IntCC::Sle => IntCC::Sge,
+        IntCC::Sgt => IntCC::Slt,
+        IntCC::Sge => IntCC::Sle,
+        IntCC::Ult => IntCC::Ugt,
+        IntCC::Ule => IntCC::Uge,
+        IntCC::Ugt => IntCC::Ult,
+        IntCC::Uge => IntCC::Ule,
     }
 }
 
@@ -443,6 +475,7 @@ impl Codegen {
         }
         self.skip = None;
         self.only_rax = None;
+        self.zero_flags = None;
         self.asm.clear();
         self.labels.clear();
         self.pads.clear();
@@ -468,6 +501,7 @@ impl Codegen {
             self.asm.bind(self.labels[block.index()]);
             // Reached from elsewhere: nothing known about `rax`.
             self.rax = None;
+            self.zero_flags = None;
             // An entry of its own: its prologue.
             if i > 0
                 && let Some((_, sig)) = func.entries().iter().find(|e| e.0 == block)
@@ -481,6 +515,9 @@ impl Codegen {
             }
             let insts = func.block_insts(block);
             self.block = Some(block);
+            self.block_returns = insts
+                .last()
+                .is_some_and(|&i| matches!(func.inst(i), InstData::Return { .. }));
             self.ord = self.block_start[block.index()] + 1; // the block's start
             for (k, &inst) in insts.iter().enumerate() {
                 self.pos = k;
@@ -494,15 +531,16 @@ impl Codegen {
                     self.skip = None;
                 } else {
                     let flags = self.flags;
+                    let zero_flags = self.zero_flags;
                     self.inst(func, inst, next, out)?;
                     // Moves leave the flags alone.
-                    if let InstData::Load { .. }
-                    | InstData::Store { .. }
+                    if let InstData::Store { .. }
                     | InstData::StackLoad { .. }
                     | InstData::StackStore { .. }
                     | InstData::Iconst { .. } = func.inst(inst)
                     {
                         self.flags = flags;
+                        self.zero_flags = zero_flags;
                     }
                 }
                 self.ord += 1;
@@ -582,6 +620,7 @@ impl Codegen {
         self.uses.resize(n, 0);
         let uses = &mut self.uses[..];
         self.calls.clear();
+        self.call_sites.clear();
         self.try_calls.clear();
         self.has_internal_calls = false;
         let mut has_internal_calls = false;
@@ -608,14 +647,15 @@ impl Codegen {
         let (konst, span) = (&mut self.konst, &mut self.span[..]);
         let no_code = &mut self.no_code[..];
         self.entered.clear();
-        self.entered.resize(f.num_blocks(), 0);
+        self.entered.resize(f.num_blocks(), Incoming::default());
         let entered = &mut self.entered[..];
         self.order.clear();
         let order = &mut self.order;
         let clobbers = &mut self.clobbers;
         let rdx_clobbers = &mut self.rdx_clobbers;
-        let (calls, try_calls, loops, block_start, slot_only) = (
+        let (calls, call_sites, try_calls, loops, block_start, slot_only) = (
             &mut self.calls,
+            &mut self.call_sites,
             &mut self.try_calls,
             &mut self.loops,
             &mut self.block_start[..],
@@ -688,7 +728,7 @@ impl Codegen {
                 at(p, ord, SHARED, false);
             }
             ord += 1;
-            for &inst in f.block_insts(b) {
+            for (inst_pos, &inst) in f.block_insts(b).iter().enumerate() {
                 match *f.inst(inst) {
                     InstData::Iconst { ty, imm } => {
                         if let Ok(c) = i32::try_from(stored_const(ty, imm)) {
@@ -744,6 +784,7 @@ impl Codegen {
                     }
                     InstData::Call { func, args } => {
                         calls.push(ord);
+                        call_sites.push((b, inst_pos as u32));
                         call_insts.push((ord, inst));
                         clobbers.push(ord);
                         if f.func_ref(func).sig.call_conv == CallConv::Internal {
@@ -754,6 +795,7 @@ impl Codegen {
                     }
                     InstData::CallIndirect { sig, callee, args } => {
                         calls.push(ord);
+                        call_sites.push((b, inst_pos as u32));
                         call_insts.push((ord, inst));
                         clobbers.push(ord);
                         if f.sig_ref(sig).call_conv == CallConv::Internal {
@@ -855,7 +897,7 @@ impl Codegen {
                 };
                 // A block reached only from blocks it dominates, or not at
                 // all, marks nothing (`dom_order`).
-                let reached = f.is_entry(b) || entered[b.index()] & 1 != 0;
+                let reached = f.is_entry(b) || entered[b.index()].reach & 1 != 0;
                 for_each_target(f, inst, |c| {
                     for (n, &p) in f.block_params(c.block).iter().enumerate() {
                         at(p, ord, SHARED, false);
@@ -863,16 +905,18 @@ impl Codegen {
                             hint[p.index()] = f.list(c.args)[n].index() as u32;
                         }
                     }
+                    let edges = &mut entered[c.block.index()];
+                    edges.count = edges.count.saturating_add(1);
                     let start = block_start[c.block.index()];
                     // Bit 1: reached from a block laid out before it; bit 2:
                     // from one at or after it.
                     if start != UNSEEN {
                         loops.push((start, ord));
                         if reached {
-                            entered[c.block.index()] |= 2;
+                            edges.reach |= 2;
                         }
                     } else if reached {
-                        entered[c.block.index()] |= 1;
+                        edges.reach |= 1;
                     }
                 });
             }
@@ -889,7 +933,7 @@ impl Codegen {
             .layout()
             .iter()
             .skip(1)
-            .all(|b| self.entered[b.index()] != 2);
+            .all(|b| self.entered[b.index()].reach != 2);
         // Overlapping loops merged, in order.
         loops.sort_unstable();
         self.back_edges.clear();
@@ -910,6 +954,101 @@ impl Codegen {
         // loads and stores that make code.
         self.drop_unused(f);
         self.fold_addrs(f);
+        self.forward_loads(f);
+    }
+
+    /// Forwards private whole-width stack stores to loads in the same block or
+    /// along single-predecessor fall-through chains, for slots with fewer than 4
+    /// uses (leaving hotter slots to `choose_var_regs`).
+    fn forward_loads(&mut self, f: &Function) {
+        let n_slots = f.num_stack_slots();
+        if n_slots == 0
+            || !(0..n_slots).any(|k| {
+                let u = self.slot_uses[k];
+                u != u32::MAX && u < 4 && self.slot_reads[k] > 0
+            })
+        {
+            self.fwd_load.clear();
+            return;
+        }
+        self.fwd_load.clear();
+        self.fwd_load.resize(f.num_insts(), UNSEEN);
+        self.slot_val.clear();
+        self.slot_val.resize(n_slots, None);
+        self.slot_fwd.clear();
+        self.slot_fwd.resize(n_slots, 0);
+        self.fwd_stores.clear();
+        let mut prev_targets: [Option<Block>; 2] = [None, None];
+        for &b in f.layout() {
+            let carry = !f.is_entry(b)
+                && self.entered[b.index()].count == 1
+                && (prev_targets[0] == Some(b) || prev_targets[1] == Some(b));
+            if !carry {
+                self.slot_val.fill(None);
+            }
+            let insts = f.block_insts(b);
+            let bs = self.block_start[b.index()];
+            for (pos, &inst) in insts.iter().enumerate() {
+                if self.no_code[inst.index()] {
+                    continue;
+                }
+                match *f.inst(inst) {
+                    InstData::StackStore {
+                        slot,
+                        value,
+                        offset: 0,
+                    } => {
+                        let k = slot.index();
+                        let u = self.slot_uses[k];
+                        if u != u32::MAX && u < 4 && self.slot_reads[k] > 0 {
+                            self.slot_val[k] = Some(value);
+                            self.fwd_stores.push((inst, k as u32));
+                        }
+                    }
+                    InstData::StackLoad {
+                        slot, offset: 0, ..
+                    } => {
+                        let k = slot.index();
+                        let u = self.slot_uses[k];
+                        if u != u32::MAX
+                            && u < 4
+                            && self.slot_reads[k] > 0
+                            && let Some(v) = self.slot_val[k]
+                        {
+                            let ord = bs + 1 + pos as u32;
+                            self.fwd_load[inst.index()] = v.index() as u32;
+                            self.slot_fwd[k] += 1;
+                            self.uses[v.index()] += 1;
+                            self.span[v.index()].last = self.span[v.index()].last.max(ord);
+                            if self.span[v.index()].home != b.index() as u32 {
+                                self.span[v.index()].home = SHARED;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            prev_targets = match insts.last().map(|&i| f.inst(i)) {
+                Some(InstData::Jump { dest }) => [Some(dest.block), None],
+                Some(InstData::Brif {
+                    then_dest,
+                    else_dest,
+                    ..
+                }) => [Some(then_dest.block), Some(else_dest.block)],
+                _ => [None, None],
+            };
+        }
+        for &(st, k) in &self.fwd_stores {
+            let k = k as usize;
+            if self.slot_fwd[k] > 0 && self.slot_fwd[k] == self.slot_reads[k] {
+                self.no_code[st.index()] = true;
+            }
+        }
+        for k in 0..n_slots {
+            if self.slot_fwd[k] > 0 && self.slot_fwd[k] == self.slot_reads[k] {
+                self.slot_reads[k] = 0;
+            }
+        }
     }
 
     /// Folds single-use `iadd` (and optional `ishl`/`imul` by 2, 4, or 8)
@@ -1218,6 +1357,12 @@ impl Codegen {
             ValueDef::Result(..) => return None,
         };
         match *f.inst(inst) {
+            InstData::StackLoad { .. } => {
+                let fwd = self.fwd_load.get(inst.index()).copied().unwrap_or(UNSEEN);
+                (fwd != UNSEEN)
+                    .then(|| reg(Value::new(fwd as usize)))
+                    .flatten()
+            }
             InstData::Binary { op, args: [x, y] } => {
                 if op.is_float() {
                     // `y` is read after `x` is in the result's register.
@@ -1441,7 +1586,10 @@ impl Codegen {
             while self.calls.get(next_call).is_some_and(|&c| c <= lo) {
                 next_call += 1;
             }
-            let crosses = self.calls.get(next_call).is_some_and(|&c| c < hi);
+            let mut crosses = self.calls.get(next_call).is_some_and(|&c| c < hi);
+            if crosses && f.value_type(v) == Type::F64 {
+                crosses = self.live_across_calls(f, v, next_call, hi);
+            }
             if self.slot_only[v.index()]
                 || (!self.try_calls.is_empty() && inside(&self.try_calls, lo, hi))
                 || f.value_type(v) == Type::F64 && crosses
@@ -1473,15 +1621,20 @@ impl Codegen {
                     k
                 } else {
                     let mut h = x_held;
-                    let (mut k, mut last) = (0, 0);
+                    let v_w = self.spill_weight(v);
+                    let (mut k, mut best_w, mut last) = (0, u32::MAX, 0);
                     while h != 0 {
                         let j = h.trailing_zeros() as usize;
                         h &= h - 1;
-                        if x_end[j] >= last && x_taken[j] != lo {
-                            (k, last) = (j, x_end[j]);
+                        if x_taken[j] == lo {
+                            continue;
+                        }
+                        let w = self.spill_weight(x_owner[j]);
+                        if w < best_w || (w == best_w && x_end[j] >= last) {
+                            (k, best_w, last) = (j, w, x_end[j]);
                         }
                     }
-                    if last <= hi {
+                    if best_w > v_w || (best_w == v_w && last <= hi) {
                         unplaced.push(v.index() as u32);
                         continue;
                     }
@@ -1550,23 +1703,29 @@ impl Codegen {
                 free &= !(1 << r);
                 r
             } else {
-                // The interval that ends last gives up its register, if it
-                // ends after this one (the highest register on a tie).
+                // Evict the lowest-weight held value (breaking ties by furthest
+                // end), if it is colder than `v` or equal-weight and ends later.
                 let mut h = held & allowed;
                 if h == 0 {
                     unplaced.push(v.index() as u32);
                     continue;
                 }
+                let v_w = self.spill_weight(v);
                 let mut r = 0;
+                let mut best_w = u32::MAX;
                 let mut last = 0;
                 while h != 0 {
                     let k = h.trailing_zeros() as usize;
                     h &= h - 1;
-                    if end[k] >= last && taken[k] != lo {
-                        (r, last) = (k, end[k]);
+                    if taken[k] == lo {
+                        continue;
+                    }
+                    let w = self.spill_weight(owner[k]);
+                    if w < best_w || (w == best_w && end[k] >= last) {
+                        (r, best_w, last) = (k, w, end[k]);
                     }
                 }
-                if last <= hi {
+                if best_w > v_w || (best_w == v_w && last <= hi) {
                     unplaced.push(v.index() as u32);
                     continue;
                 }
@@ -1638,6 +1797,127 @@ impl Codegen {
     }
 
     /// The register `v` lives in, if it has one.
+    /// Whether `v` is actually live strictly after any call in `self.calls[first_call..]`
+    /// with ordinal `< hi`. Avoids spilling values across calls in disjoint cold exits,
+    /// with a fixed instruction budget so large functions stay linear-time.
+    fn live_across_calls(&mut self, f: &Function, v: Value, first_call: usize, hi: u32) -> bool {
+        let mut budget = 128u32;
+        let mut idx = first_call;
+        while let Some(&c) = self.calls.get(idx)
+            && c < hi
+        {
+            let (call_block, call_pos) = self.call_sites[idx];
+            if self.live_after_call(f, v, call_block, call_pos as usize, &mut budget) {
+                return true;
+            }
+            idx += 1;
+        }
+        false
+    }
+
+    fn live_after_call(
+        &mut self,
+        f: &Function,
+        v: Value,
+        call_block: Block,
+        call_pos: usize,
+        budget: &mut u32,
+    ) -> bool {
+        let def = f.value_def(v);
+        let insts = f.block_insts(call_block);
+        let tail = &insts[call_pos + 1..];
+        if tail.len() as u32 > *budget {
+            return true;
+        }
+        *budget -= tail.len() as u32;
+        let mut used = false;
+        for &inst in tail {
+            if self.fwd_load.get(inst.index()).copied() == Some(v.index() as u32) {
+                return true;
+            }
+            for_each_operand(f, inst, |op| {
+                if op == v {
+                    used = true;
+                }
+            });
+            if used {
+                return true;
+            }
+        }
+        let Some(&term) = insts.last() else {
+            return false;
+        };
+        self.worklist.clear();
+        for_each_target(f, term, |c| {
+            self.worklist.push(c.block);
+        });
+        if self.worklist.is_empty() {
+            return false;
+        }
+        self.visit_gen = self.visit_gen.wrapping_add(1);
+        if self.visit_gen == 0 {
+            self.visited.fill(0);
+            self.visit_gen = 1;
+        }
+        if self.visited.len() < f.num_blocks() {
+            self.visited.resize(f.num_blocks(), 0);
+        }
+        let stamp = self.visit_gen;
+        while let Some(b) = self.worklist.pop() {
+            if self.visited[b.index()] == stamp {
+                continue;
+            }
+            self.visited[b.index()] = stamp;
+            let b_insts = f.block_insts(b);
+            match def {
+                ValueDef::Param(def_b, _) if b == def_b => continue,
+                ValueDef::Result(def_i, _) if b_insts.contains(&def_i) => continue,
+                _ => {}
+            }
+            if b_insts.len() as u32 > *budget {
+                return true;
+            }
+            *budget -= b_insts.len() as u32;
+            for &inst in b_insts {
+                if self.fwd_load.get(inst.index()).copied() == Some(v.index() as u32) {
+                    return true;
+                }
+                for_each_operand(f, inst, |op| {
+                    if op == v {
+                        used = true;
+                    }
+                });
+                if used {
+                    return true;
+                }
+            }
+            if let Some(&t) = b_insts.last() {
+                for_each_target(f, t, |c| {
+                    if self.visited[c.block.index()] != stamp {
+                        self.worklist.push(c.block);
+                    }
+                });
+            }
+        }
+        false
+    }
+
+    /// Spill priority weight for eviction when no register is free: higher
+    /// means more valuable to keep in a register.
+    fn spill_weight(&self, v: Value) -> u32 {
+        let uses = self.uses[v.index()].min(64);
+        if self.loops.is_empty() {
+            return uses;
+        }
+        let s = self.span[v.index()];
+        let j = self.loops.partition_point(|&(_, le)| le < s.lo);
+        if self.loops.get(j).is_some_and(|&(ls, _)| ls <= s.hi) {
+            uses * 8
+        } else {
+            uses
+        }
+    }
+
     fn reg_of(&self, v: Value) -> Option<Gpr> {
         let g = self.reg[v.index()];
         (g != NO_REG).then_some(Gpr(g))
@@ -1719,7 +1999,18 @@ impl Codegen {
     /// is written (`dying`).
     fn target(&self, f: &Function, r: Value) -> (Gpr, bool) {
         match self.reg_of(r) {
-            Some(g) => (g, false),
+            Some(g) => {
+                if self.block_returns
+                    && self.uses[r.index()] == 1
+                    && self.span[r.index()].home < SHARED
+                    && let Some((next, _)) = self.next_code(f)
+                    && matches!(f.inst(next), InstData::Return { args } if f.list(*args) == [r])
+                {
+                    (RAX, true)
+                } else {
+                    (g, false)
+                }
+            }
             None => (RAX, self.xreg_of(r).is_none() && self.unread(f, r, false)),
         }
     }
@@ -1731,6 +2022,8 @@ impl Codegen {
         if d == RAX {
             if !unread {
                 self.def(r, RAX);
+            } else if self.reg_of(r).is_some() {
+                self.only_rax = Some(r);
             }
             self.rax = Some(r);
         } else {
@@ -1783,7 +2076,9 @@ impl Codegen {
             } if in_flags => x == r && zero(y),
             _ if in_flags => false,
             InstData::Icmp { args: [x, _], .. } | InstData::Overflow { args: [x, _], .. } => x == r,
-            InstData::Binary { op, args: [x, _] } => x == r && !op.is_float(),
+            InstData::Binary { op, args: [x, y] } => {
+                (x == r || (y == r && commutes(op))) && !op.is_float()
+            }
             InstData::Unary { op, .. } => matches!(op, UnaryOp::Ineg | UnaryOp::Bnot),
             InstData::Convert { op, .. } => op != ConvertOp::FcvtToSint,
             // The address goes to `rcx` first, the value to `rax` after.
@@ -1982,7 +2277,11 @@ impl Codegen {
     /// variables `live` it clobbers come back.
     fn after_call(&mut self, conv: CallConv, live: u8) {
         if conv == CallConv::Internal {
-            if self.pinned_saved {
+            if self.pinned_saved
+                && self
+                    .pinned
+                    .is_some_and(|p| self.ord < self.span[p.index()].hi)
+            {
                 self.asm.load64(RBX, mem(RBP, self.pinned_disp));
             }
             self.sync_vars(false, live);
@@ -2229,10 +2528,12 @@ impl Codegen {
         self.avail = self.rax.take();
         // Flags from a comparison before, if nothing has changed them since.
         let flags = self.flags.take();
+        let zero_flags = self.zero_flags.take();
         if self.no_code[inst.index()] {
             // A constant that needs no code (`konst`), or nothing uses it.
             self.rax = self.avail;
             self.flags = flags;
+            self.zero_flags = zero_flags;
             return Ok(());
         }
         let a = &mut self.asm;
@@ -2390,20 +2691,45 @@ impl Codegen {
             }
             InstData::Icmp { cc, args: [x, y] } => {
                 // A bool just made from the flags, compared with 0: the flags
-                // say it already.
+                // say it already. Likewise an integer ALU result whose flags
+                // are still live, compared with 0.
                 let c = match flags {
                     Some((v, c)) if v == x && self.konst[y.index()] == Some(0) => match cc {
                         IntCC::Eq => Some(c.invert()),
                         IntCC::Ne => Some(c),
                         _ => None,
                     },
-                    _ => None,
+                    _ => match zero_flags {
+                        Some((v, full))
+                            if v == x
+                                && self.konst[y.index()] == Some(0)
+                                && (full || matches!(cc, IntCC::Eq | IntCC::Ne)) =>
+                        {
+                            Some(int_cond(cc))
+                        }
+                        _ => None,
+                    },
                 };
                 let c = c.unwrap_or_else(|| {
                     self.int_compare(f, cc, x, y);
                     int_cond(cc)
                 });
                 self.flags = Some((result(), c));
+                // Carry the flags through a fall-through jump to a branch.
+                // No other edge may reach it with different flags.
+                if self.span[result().index()].home == SHARED
+                    && self.uses[result().index()] == 1
+                    && let Some((jump, _)) = self.next_code(f)
+                    && let InstData::Jump { dest } = f.inst(jump)
+                    && dest.args.is_empty()
+                    && Some(dest.block) == next
+                    && self.entered[dest.block.index()].count == 1
+                    && let Some(&first) = f.block_insts(dest.block).first()
+                    && matches!(f.inst(first), InstData::Brif { cond, .. } if *cond == result())
+                {
+                    self.skip = Some(jump);
+                    return Ok(());
+                }
                 if self.unread(f, result(), true) {
                     self.avail = None;
                     return Ok(());
@@ -2476,55 +2802,62 @@ impl Codegen {
                 offset,
                 ..
             } => {
-                if let Some((slot, off)) = stack_addr_fold(f, addr, offset) {
-                    let m = mem(RBP, self.slot_disp[slot.index()] + off);
-                    if let Some(x) = self.xreg_of(result()) {
-                        self.asm.movsd_load(x, m);
-                        self.rax = self.avail;
-                        return Ok(());
+                // Ordinary loads preserve flags. A byte used only as the
+                // next branch condition can set them directly at the load.
+                self.flags = flags;
+                self.zero_flags = zero_flags;
+                let m = if let Some((slot, off)) = stack_addr_fold(f, addr, offset) {
+                    mem(RBP, self.slot_disp[slot.index()] + off)
+                } else {
+                    match self.folded_addr(f, addr, offset) {
+                        FoldedAddr::Base(base, disp) => mem(self.reg_for(base, RCX), disp),
+                        FoldedAddr::Sib(base, idx, scale, disp) => {
+                            let b = self.reg_for(base, RCX);
+                            let i = self.reg_for(idx, RDX);
+                            if let Some(x) = self.xreg_of(result()) {
+                                self.asm.movsd_load_sib(x, b, i, scale, disp);
+                                self.rax = self.avail;
+                                return Ok(());
+                            }
+                            let (d, unread) = self.target(f, result());
+                            if access == ty || !signed {
+                                self.asm.movzx_sib(size_of(access), d, b, i, scale, disp);
+                            } else {
+                                self.asm.movsx_sib(size_of(access), d, b, i, scale, disp);
+                            }
+                            self.done(result(), d, unread);
+                            return Ok(());
+                        }
                     }
-                    let (d, unread) = self.target(f, result());
-                    if access == ty || !signed {
-                        self.asm.movzx(size_of(access), d, m);
-                    } else {
-                        self.asm.movsx(size_of(access), d, m);
-                    }
-                    self.done(result(), d, unread);
+                };
+                let r = result();
+                if access == Type::I8
+                    && !signed
+                    && self.uses[r.index()] == 1
+                    && let Some((next, _)) = self.next_code(f)
+                    && matches!(f.inst(next), InstData::Brif { cond, .. } if *cond == r)
+                {
+                    self.asm.alu_imm_sized(Size::S8, Alu::Cmp, m, 0);
+                    self.flags = Some((r, Cond::NE));
+                    self.zero_flags = None;
+                    self.rax = self.avail;
                     return Ok(());
                 }
-                match self.folded_addr(f, addr, offset) {
-                    FoldedAddr::Base(base, disp) => {
-                        let m = mem(self.reg_for(base, RCX), disp);
-                        if let Some(x) = self.xreg_of(result()) {
-                            self.asm.movsd_load(x, m);
-                            self.rax = self.avail;
-                            return Ok(());
-                        }
-                        let (d, unread) = self.target(f, result());
-                        if access == ty || !signed {
-                            self.asm.movzx(size_of(access), d, m);
-                        } else {
-                            self.asm.movsx(size_of(access), d, m);
-                        }
-                        self.done(result(), d, unread);
-                    }
-                    FoldedAddr::Sib(base, idx, scale, disp) => {
-                        let b = self.reg_for(base, RCX);
-                        let i = self.reg_for(idx, RDX);
-                        if let Some(x) = self.xreg_of(result()) {
-                            self.asm.movsd_load_sib(x, b, i, scale, disp);
-                            self.rax = self.avail;
-                            return Ok(());
-                        }
-                        let (d, unread) = self.target(f, result());
-                        if access == ty || !signed {
-                            self.asm.movzx_sib(size_of(access), d, b, i, scale, disp);
-                        } else {
-                            self.asm.movsx_sib(size_of(access), d, b, i, scale, disp);
-                        }
-                        self.done(result(), d, unread);
-                    }
+                if access == ty && self.uses[r.index()] == 1 && self.fold_load(f, ty, r, m) {
+                    return Ok(());
                 }
+                if let Some(x) = self.xreg_of(r) {
+                    self.asm.movsd_load(x, m);
+                    self.rax = self.avail;
+                    return Ok(());
+                }
+                let (d, unread) = self.target(f, r);
+                if access == ty || !signed {
+                    self.asm.movzx(size_of(access), d, m);
+                } else {
+                    self.asm.movsx(size_of(access), d, m);
+                }
+                self.done(r, d, unread);
             }
             InstData::Store {
                 access,
@@ -2623,6 +2956,25 @@ impl Codegen {
                 slot: ss,
                 offset,
             } => {
+                let fwd = self.fwd_load.get(inst.index()).copied().unwrap_or(UNSEEN);
+                if fwd != UNSEEN {
+                    let v = Value::new(fwd as usize);
+                    if ty == Type::F64 {
+                        if let Some(x) = self.xreg_of(result()) {
+                            self.fload(x, v);
+                            self.rax = self.avail;
+                        } else {
+                            self.fload(XMM0, v);
+                            self.fdef(result(), XMM0);
+                            self.rax = self.avail;
+                        }
+                    } else {
+                        let (d, unread) = self.target(f, result());
+                        self.ld(d, v);
+                        self.done(result(), d, unread);
+                    }
+                    return Ok(());
+                }
                 if self.var_xreg[ss.index()] != NO_REG {
                     self.fdef(result(), Xmm(self.var_xreg[ss.index()]));
                     self.rax = self.avail;
@@ -2800,12 +3152,16 @@ impl Codegen {
                         Cond::NE
                     }
                 };
-                // Falling through to the else block: one jump, to the then block.
-                if Some(else_dest.block) == next
-                    && else_dest.args.is_empty()
-                    && then_dest.args.is_empty()
+                // Branch directly to a then block needing no moves. Otherwise
+                // an else edge with arguments would force a jump to a jump.
+                if then_dest.args.is_empty()
+                    && (Some(else_dest.block) == next || !else_dest.args.is_empty())
                 {
                     self.asm.jcc(c, self.labels[then_dest.block.index()]);
+                    self.block_args(f, else_dest);
+                    if Some(else_dest.block) != next {
+                        self.asm.jmp(self.labels[else_dest.block.index()]);
+                    }
                     return Ok(());
                 }
                 let to_else = if else_dest.args.is_empty() {
@@ -2909,7 +3265,9 @@ impl Codegen {
                 let (d, unread) = self.target(f, r);
                 let (x, y) = if commutes(op) {
                     let (x, y) = self.ordered(d, x, y);
-                    if self.konst[x.index()].is_some() && self.konst[y.index()].is_none() {
+                    if (d == RAX && self.avail == Some(y) && self.avail != Some(x))
+                        || (self.konst[x.index()].is_some() && self.konst[y.index()].is_none())
+                    {
                         (y, x)
                     } else {
                         (x, y)
@@ -2948,6 +3306,11 @@ impl Codegen {
                     _ => {
                         self.ld(d, x);
                         self.alu_v(w, alu, d, y);
+                        if !narrow {
+                            let full =
+                                matches!(op, BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor);
+                            self.zero_flags = Some((r, full));
+                        }
                     }
                 }
                 self.done(r, d, unread);
@@ -2956,7 +3319,9 @@ impl Codegen {
                 let (d, unread) = self.target(f, r);
                 let (x, y) = self.ordered(d, x, y);
                 // Put any constant in `y` so the immediate fast paths below see it.
-                let (x, y) = if self.konst[x.index()].is_some() && self.konst[y.index()].is_none() {
+                let (x, y) = if (d == RAX && self.avail == Some(y) && self.avail != Some(x))
+                    || (self.konst[x.index()].is_some() && self.konst[y.index()].is_none())
+                {
                     (y, x)
                 } else {
                     (x, y)
@@ -3070,28 +3435,70 @@ impl Codegen {
         let bits = ty.bits();
         let by = self.konst[y.index()].filter(|_| matches!(ty, Type::I32 | Type::I64));
         if let Some(c) = by
-            && self.divide_by_const(signed, w, bits, x, c, q, rem)
+            && self.divide_by_const(f, ty, signed, w, bits, x, c, q, rem)
         {
             return;
         }
         let size = size_of(ty);
+        let divisor: Rm = if ty.bits() >= 32
+            && self.konst[y.index()].is_none()
+            && self.only_rax != Some(y)
+            && self.xreg_of(y).is_none()
+            && match self.reg_of(y) {
+                Some(g) => g != RAX && g != RDX,
+                None => true,
+            } {
+            self.place(y)
+        } else {
+            self.ld_ext(size, signed, RCX, y);
+            RCX.into()
+        };
         self.ld_ext(size, signed, RAX, x);
-        self.ld_ext(size, signed, RCX, y);
         let a = &mut self.asm;
         if signed {
             a.sign_extend_rax(w);
         } else {
             a.alu(false, Alu::Xor, RDX, RDX);
         }
-        a.div(w, signed, RCX);
-        self.def_quotient_remainder(q, rem, self.q_first);
+        a.div(w, signed, divisor);
+        self.def_quotient_remainder(f, ty, q, rem, self.q_first);
     }
 
     /// After a division: `q` from `rax`, `rem` from `rdx`, in the order of
     /// their instructions. The second may take the first's register if the
     /// first is never read, so it is written last.
-    fn def_quotient_remainder(&mut self, q: Option<Value>, rem: Option<Value>, q_first: bool) {
+    fn def_quotient_remainder(
+        &mut self,
+        f: &Function,
+        ty: Type,
+        q: Option<Value>,
+        rem: Option<Value>,
+        q_first: bool,
+    ) {
         self.avail = None;
+        if q.is_none()
+            && let Some(rem) = rem
+            && self.unread(f, rem, false)
+            && let Some((next, _)) = self.next_code(f)
+            && match *f.inst(next) {
+                InstData::Icmp {
+                    cc: IntCC::Eq | IntCC::Ne,
+                    args: [t, z],
+                } => t == rem && self.konst[z.index()] == Some(0),
+                InstData::Brif { cond, .. } => cond == rem,
+                _ => false,
+            }
+        {
+            let size = if ty == Type::I64 {
+                Size::S64
+            } else {
+                Size::S32
+            };
+            self.asm.test(size, RDX, RDX);
+            self.flags = Some((rem, Cond::NE));
+            self.rax = None;
+            return;
+        }
         let q_first = q_first && q.is_some();
         if q_first {
             self.def(q.expect("q"), RAX);
@@ -3113,6 +3520,8 @@ impl Codegen {
     #[allow(clippy::too_many_arguments)]
     fn divide_by_const(
         &mut self,
+        f: &Function,
+        ty: Type,
         signed: bool,
         w: bool,
         bits: u32,
@@ -3250,23 +3659,173 @@ impl Codegen {
                 }
             }
         }
-        self.def_quotient_remainder(q, rem, self.q_first);
+        self.def_quotient_remainder(f, ty, q, rem, self.q_first);
         true
+    }
+
+    /// Folds a single-use, exact-width load `r` from `m` directly into the
+    /// immediately following instruction's memory operand when legal.
+    fn fold_load(&mut self, f: &Function, ty: Type, r: Value, m: Mem) -> bool {
+        if ty.bits() < 32 {
+            return false;
+        }
+        let Some((next_inst, k_next)) = self.next_code(f) else {
+            return false;
+        };
+        let w = ty == Type::I64;
+        match *f.inst(next_inst) {
+            InstData::Icmp { cc, args: [x, y] } if x != y && (x == r || y == r) => {
+                let nr = f.inst_results(next_inst)[0];
+                if y == r && self.konst[x.index()].is_none() {
+                    let m = if m.base == RAX {
+                        self.asm.mov_load(Size::S64, RCX, RAX);
+                        mem(RCX, m.disp)
+                    } else {
+                        m
+                    };
+                    let xr = self.reg_for(x, RAX);
+                    self.asm.alu(w, Alu::Cmp, xr, m);
+                    self.finish_folded_icmp(f, next_inst, k_next, nr, int_cond(cc));
+                    return true;
+                }
+                if x == r && self.konst[y.index()].is_none() {
+                    let m = if m.base == RAX {
+                        self.asm.mov_load(Size::S64, RCX, RAX);
+                        mem(RCX, m.disp)
+                    } else {
+                        m
+                    };
+                    let yr = self.reg_for(y, RAX);
+                    self.asm.alu(w, Alu::Cmp, yr, m);
+                    self.finish_folded_icmp(f, next_inst, k_next, nr, int_cond(swap_cc(cc)));
+                    return true;
+                }
+                false
+            }
+            InstData::Binary { op, args: [x, y] } if x != y => {
+                let nr = f.inst_results(next_inst)[0];
+                if op.is_float() {
+                    if y != r {
+                        return false;
+                    }
+                    let opcode = match op {
+                        BinaryOp::Fadd => 0x58,
+                        BinaryOp::Fmul => 0x59,
+                        BinaryOp::Fsub => 0x5c,
+                        BinaryOp::Fdiv => 0x5e,
+                        _ => return false,
+                    };
+                    let d = self.xreg_of(nr).unwrap_or(XMM0);
+                    self.fload(d, x);
+                    self.asm.sse(opcode, d, m);
+                    self.fdef(nr, d);
+                    self.flags = None;
+                    self.zero_flags = None;
+                    self.rax = self.avail;
+                    self.skip = Some(next_inst);
+                    return true;
+                }
+                let alu = match op {
+                    BinaryOp::Iadd => Some(Alu::Add),
+                    BinaryOp::Isub => Some(Alu::Sub),
+                    BinaryOp::Band => Some(Alu::And),
+                    BinaryOp::Bor => Some(Alu::Or),
+                    BinaryOp::Bxor => Some(Alu::Xor),
+                    BinaryOp::Imul => None,
+                    _ => return false,
+                };
+                let other = if y == r {
+                    x
+                } else if x == r && commutes(op) {
+                    y
+                } else {
+                    return false;
+                };
+                if self.konst[other.index()].is_some() {
+                    return false;
+                }
+                let (saved_pos, saved_ord) = (self.pos, self.ord);
+                self.pos = k_next;
+                self.ord += (k_next - saved_pos) as u32;
+                let (d, unread) = self.target(f, nr);
+                let other_in_d = (d == RAX && self.avail == Some(other))
+                    || (d != RAX && self.reg_of(other) == Some(d) && self.only_rax != Some(other));
+                if d == m.base && !other_in_d {
+                    self.pos = saved_pos;
+                    self.ord = saved_ord;
+                    return false;
+                }
+                self.ld(d, other);
+                self.flags = None;
+                if let Some(alu) = alu {
+                    self.asm.alu(w, alu, d, m);
+                    let full = matches!(op, BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor);
+                    self.zero_flags = Some((nr, full));
+                } else {
+                    self.asm.imul(w, d, m);
+                    self.zero_flags = None;
+                }
+                self.done(nr, d, unread);
+                self.pos = saved_pos;
+                self.ord = saved_ord;
+                self.skip = Some(next_inst);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn finish_folded_icmp(
+        &mut self,
+        f: &Function,
+        next_inst: Inst,
+        k_next: usize,
+        nr: Value,
+        c: Cond,
+    ) {
+        let (saved_pos, saved_ord) = (self.pos, self.ord);
+        self.pos = k_next;
+        self.ord += (k_next - saved_pos) as u32;
+        self.flags = Some((nr, c));
+        self.zero_flags = None;
+        if self.unread(f, nr, true) {
+            self.avail = None;
+            self.rax = None;
+        } else {
+            let (d, unread) = self.target(f, nr);
+            self.asm.setcc(c, d);
+            self.done(nr, d, unread);
+        }
+        self.pos = saved_pos;
+        self.ord = saved_ord;
+        self.skip = Some(next_inst);
     }
 
     /// Sets the flags for `x cc y`.
     fn int_compare(&mut self, f: &Function, _cc: IntCC, x: Value, y: Value) {
         let ty = f.value_type(x);
-        let xr = self.reg_for(x, RAX);
         if ty.bits() < 32 {
             let size = size_of(ty);
+            let xr = self.reg_for(x, RAX);
             match self.konst[y.index()] {
                 Some(c) => self.asm.alu_imm_sized(size, Alu::Cmp, xr, c),
                 None => self.asm.alu_sized(size, Alu::Cmp, xr, self.held(y)),
             }
-        } else {
-            self.alu_v(ty == Type::I64, Alu::Cmp, xr, y);
+            return;
         }
+        let w = ty == Type::I64;
+        if self.konst[y.index()] == Some(0) && self.konst[x.index()].is_none() {
+            if let Some(xr) = self.reg_of(x).filter(|_| self.only_rax != Some(x)) {
+                self.asm.test(size_of(ty), xr, xr);
+                return;
+            }
+            if self.avail == Some(x) {
+                self.asm.test(size_of(ty), RAX, RAX);
+                return;
+            }
+        }
+        let xr = self.reg_for(x, RAX);
+        self.alu_v(w, Alu::Cmp, xr, y);
     }
 
     /// Sets the flags for `x cc y`, with the operands swapped for less-than:
@@ -3323,7 +3882,29 @@ impl Codegen {
             .iter()
             .zip(params)
             .any(|(&x, &p)| x != p && params.contains(&x));
-        if overlap {
+        if !overlap {
+            for (&x, &p) in args.iter().zip(params) {
+                if x != p {
+                    match (self.reg_of(p), self.xreg_of(p)) {
+                        (Some(g), _) => self.ld(g, x),
+                        (_, Some(r)) => self.fload(r, x),
+                        _ if self.uses[p.index()] == 0 => {}
+                        _ => self.move_to(slot!(self, p), x),
+                    }
+                }
+            }
+            return;
+        }
+        // Resolve parallel moves by physical location when they fit on the
+        // stack, breaking cycles with `rcx` (GPR/slot) or `xmm0` (XMM).
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Loc {
+            Gpr(Gpr),
+            Xmm(Xmm),
+            Slot(i32),
+            Imm(i32),
+        }
+        if args.len() > 16 {
             for (n, (&x, &p)) in args.iter().zip(params).enumerate() {
                 if self.uses[p.index()] != 0 {
                     self.move_to(mem(RBP, self.scratch_disp + 8 * n as i32), x);
@@ -3337,18 +3918,86 @@ impl Codegen {
                     self.def(p, RAX);
                 }
             }
-        } else {
-            for (&x, &p) in args.iter().zip(params) {
-                if x != p {
-                    match (self.reg_of(p), self.xreg_of(p)) {
-                        (Some(g), _) => self.ld(g, x),
-                        (_, Some(r)) => self.fload(r, x),
-                        _ if self.uses[p.index()] == 0 => {}
-                        _ => self.move_to(slot!(self, p), x),
+            return;
+        }
+        let mut pending = [(Loc::Imm(0), Loc::Imm(0)); 16];
+        let mut len = 0usize;
+        for (&x, &p) in args.iter().zip(params) {
+            if x == p || self.uses[p.index()] == 0 {
+                continue;
+            }
+            let dst = match (self.reg_of(p), self.xreg_of(p)) {
+                (Some(g), _) => Loc::Gpr(g),
+                (_, Some(r)) => Loc::Xmm(r),
+                _ => Loc::Slot(self.disp[p.index()]),
+            };
+            let src = match self.konst[x.index()] {
+                Some(c) => Loc::Imm(c),
+                None if self.only_rax == Some(x) => Loc::Gpr(RAX),
+                None => match (self.reg_of(x), self.xreg_of(x)) {
+                    (Some(g), _) => Loc::Gpr(g),
+                    (_, Some(r)) => Loc::Xmm(r),
+                    _ if self.avail == Some(x) => Loc::Gpr(RAX),
+                    _ => Loc::Slot(self.disp[x.index()]),
+                },
+            };
+            if src != dst {
+                pending[len] = (src, dst);
+                len += 1;
+            }
+        }
+        let emit = |a: &mut Asm, src: Loc, dst: Loc| match (src, dst) {
+            (Loc::Imm(c), Loc::Gpr(d)) => a.mov_imm32(true, d, c),
+            (Loc::Imm(c), Loc::Slot(d)) => a.mov_imm32(true, mem(RBP, d), c),
+            (Loc::Imm(c), Loc::Xmm(d)) => {
+                if c == 0 {
+                    a.xorps(d, d);
+                } else {
+                    a.mov_imm32(true, RCX, c);
+                    a.movq_to_xmm(d, RCX);
+                }
+            }
+            (Loc::Gpr(s), Loc::Gpr(d)) => a.mov_load(Size::S64, d, s),
+            (Loc::Gpr(s), Loc::Slot(d)) => a.store64(mem(RBP, d), s),
+            (Loc::Gpr(s), Loc::Xmm(d)) => a.movq_to_xmm(d, s),
+            (Loc::Xmm(s), Loc::Xmm(d)) => a.movaps(d, s),
+            (Loc::Xmm(s), Loc::Slot(d)) => a.movsd_store(mem(RBP, d), s),
+            (Loc::Xmm(s), Loc::Gpr(d)) => a.movq_from_xmm(d, s),
+            (Loc::Slot(s), Loc::Gpr(d)) => a.load64(d, mem(RBP, s)),
+            (Loc::Slot(s), Loc::Xmm(d)) => a.movsd_load(d, mem(RBP, s)),
+            (Loc::Slot(s), Loc::Slot(d)) => {
+                // `xmm0` is never a GPR or slot cycle-breaker.
+                a.movsd_load(XMM0, mem(RBP, s));
+                a.movsd_store(mem(RBP, d), XMM0);
+            }
+            (_, Loc::Imm(_)) => unreachable!("destination is never an immediate"),
+        };
+        while len > 0 {
+            if let Some(i) = (0..len).find(|&i| {
+                let dst = pending[i].1;
+                (0..len).all(|j| j == i || pending[j].0 != dst)
+            }) {
+                let (src, dst) = pending[i];
+                emit(&mut self.asm, src, dst);
+                len -= 1;
+                pending[i] = pending[len];
+            } else {
+                // Every remaining destination is also a source: break a cycle.
+                let (_, dst0) = pending[0];
+                let scratch = if matches!(dst0, Loc::Xmm(_)) {
+                    Loc::Xmm(XMM0)
+                } else {
+                    Loc::Gpr(RCX)
+                };
+                emit(&mut self.asm, dst0, scratch);
+                for m in &mut pending[..len] {
+                    if m.0 == dst0 {
+                        m.0 = scratch;
                     }
                 }
             }
         }
+        self.avail = None;
     }
 
     /// Copies all 64 bits of `v` to `m`.
@@ -3670,6 +4319,13 @@ fn scale_of(f: &Function, konst: &[Option<i32>], inst: Inst) -> Option<(Value, u
         _ => None,
     }
 }
+#[derive(Clone, Copy, Default)]
+struct Incoming {
+    // Reached in layout order from before (1) or at or after the block (2).
+    reach: u8,
+    count: u8,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Span {
     /// Where it is first met in layout order.
