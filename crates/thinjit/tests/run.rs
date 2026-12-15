@@ -4633,3 +4633,52 @@ fn a_prologue_does_only_what_the_hot_code_needs() {
         (vec![([1, 1], 1), ([2, 0], 1)], vec![(1046, 1020); 2])
     );
 }
+
+/// `internal_calls` has each call of an internal function, with a landing pad
+/// or without, by where it returns to and its source location, and no other.
+#[test]
+fn internal_calls_are_listed() {
+    let mut m = Module::new();
+    let internal = Signature::new(&[I64], &[I64]).with_call_conv(thinjit::CallConv::Internal);
+    let callee = m.declare_function("callee", internal.clone());
+    let plain = m.declare_function("plain", Signature::new(&[I64], &[I64]));
+    let mut f = Function::new("f", internal.clone());
+    let mut b = FunctionBuilder::new(&mut f);
+    let (entry, normal, pad) = (b.create_block(), b.create_block(), b.create_block());
+    b.append_block_params_for_function_params(entry);
+    let got = b.append_block_param(normal, I64);
+    let int = b.import_function(callee, internal.clone());
+    let other = b.import_function(plain, Signature::new(&[I64], &[I64]));
+    let sig = b.import_signature(internal);
+    b.switch_to_block(entry);
+    let x = b.block_params(entry)[0];
+    b.set_srcloc(thinjit::SourceLoc::new(1));
+    let call = b.ins().call(int, &[x]);
+    let x = b.inst_results(call)[0];
+    b.set_srcloc(thinjit::SourceLoc::new(2));
+    let call = b.ins().call(other, &[x]);
+    let x = b.inst_results(call)[0];
+    b.set_srcloc(thinjit::SourceLoc::new(3));
+    let call = b.ins().call_indirect(sig, x, &[x]);
+    let x = b.inst_results(call)[0];
+    b.set_srcloc(thinjit::SourceLoc::new(4));
+    b.ins()
+        .try_call_indirect(sig, x, &[x], normal, &[], pad, &[]);
+    b.switch_to_block(normal);
+    b.ins().return_(&[got]);
+    b.switch_to_block(pad);
+    let zero = b.ins().iconst(I64, 0);
+    b.ins().return_(&[zero]);
+    b.finalize();
+    let compiled = thinjit::Compiler::new().compile(&f).unwrap();
+    let calls = compiled.internal_calls();
+    let (last, _) = calls[2];
+    assert_eq!(
+        (
+            calls.iter().map(|c| c.1.bits()).collect::<Vec<_>>(),
+            calls.is_sorted_by_key(|c| c.0),
+            compiled.landing_pads()[0].0
+        ),
+        (vec![1, 3, 4], true, last)
+    );
+}

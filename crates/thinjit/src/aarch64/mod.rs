@@ -307,6 +307,8 @@ pub(crate) struct Codegen {
     frame: i32,
     relocs: Vec<Reloc>,
     landing_pads: Vec<(u32, u32)>,
+    /// The internal calls: where each returns to, and its source location.
+    internal_calls: Vec<(u32, SourceLoc)>,
     starts: Vec<(u32, SourceLoc)>,
     data_ranges: Vec<(u32, u32)>,
     // Reusable scratch for linear scan
@@ -401,6 +403,7 @@ impl Codegen {
         self.labels.clear();
         self.relocs.clear();
         self.landing_pads.clear();
+        self.internal_calls.clear();
         self.starts.clear();
         self.data_ranges.clear();
         self.starts.push((0, SourceLoc::default()));
@@ -567,6 +570,7 @@ impl Codegen {
 
         out.relocs.extend_from_slice(&self.relocs);
         out.landing_pads.extend_from_slice(&self.landing_pads);
+        out.internal_calls.extend_from_slice(&self.internal_calls);
         out.data.extend_from_slice(&self.data_ranges);
         for i in 0..func.num_func_refs() {
             let fref = func.func_ref(FuncRef::new(i));
@@ -2856,6 +2860,7 @@ impl Codegen {
                 self.emit_call_args(func.list(args), &f.sig);
                 self.emit_call_direct(f.id);
                 if is_internal {
+                    self.note_internal_call();
                     self.after_internal_call(live);
                 }
                 self.store_call_result(func, res);
@@ -2871,6 +2876,7 @@ impl Codegen {
                 self.emit_call_args(func.list(args), s);
                 self.asm.blr(target);
                 if is_internal {
+                    self.note_internal_call();
                     self.after_internal_call(live);
                 }
                 self.store_call_result(func, res);
@@ -2889,6 +2895,9 @@ impl Codegen {
                 self.emit_call_args(func.list(args), &f.sig);
                 self.emit_call_direct(f.id);
                 let ret_addr = self.asm.pos();
+                if is_internal {
+                    self.note_internal_call();
+                }
                 self.emit_after_try_call(
                     func,
                     dests,
@@ -2915,6 +2924,9 @@ impl Codegen {
                 self.emit_call_args(func.list(args), s);
                 self.asm.blr(target);
                 let ret_addr = self.asm.pos();
+                if is_internal {
+                    self.note_internal_call();
+                }
                 self.emit_after_try_call(
                     func,
                     dests,
@@ -3976,6 +3988,12 @@ impl Codegen {
         if rest > 0 {
             self.asm.sub_imm(true, SP, SP, rest, false);
         }
+    }
+
+    /// Notes the internal call just made, which returns here.
+    fn note_internal_call(&mut self) {
+        let &(_, loc) = self.starts.last().expect("the call's own");
+        self.internal_calls.push((self.asm.pos(), loc));
     }
 
     /// After a call that clobbers the callee-saved registers: the pinned

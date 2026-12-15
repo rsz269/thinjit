@@ -4158,6 +4158,10 @@ impl Codegen {
                 out.relocs.push(Reloc { offset, func, near });
             }
         }
+        if sig.call_conv == CallConv::Internal {
+            let &(_, loc) = self.starts.last().expect("the call's own");
+            out.internal_calls.push((self.asm.pos() as u32, loc));
+        }
         Ok(())
     }
 

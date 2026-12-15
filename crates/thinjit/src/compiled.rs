@@ -47,6 +47,7 @@ pub struct CompiledFunction {
     pub(crate) srclocs: Vec<SrcSpan>,
     pub(crate) data: Vec<(u32, u32)>,
     pub(crate) landing_pads: Vec<(u32, u32)>,
+    pub(crate) internal_calls: Vec<(u32, SourceLoc)>,
     pub(crate) frame_size: u32,
     pub(crate) entries: Vec<u32>,
     pub(crate) cold_start: Option<u32>,
@@ -61,6 +62,7 @@ impl CompiledFunction {
         self.srclocs.clear();
         self.data.clear();
         self.landing_pads.clear();
+        self.internal_calls.clear();
         self.frame_size = 0;
         self.entries.clear();
         self.cold_start = None;
@@ -125,6 +127,14 @@ impl CompiledFunction {
     /// its landing pad.
     pub fn landing_pads(&self) -> &[(u32, u32)] {
         &self.landing_pads
+    }
+
+    /// For each call of a `CallConv::Internal` function: the offset it returns
+    /// to, and the source location of the call. A front end that walks the
+    /// native stack along the frame pointers finds by a frame's return address
+    /// which call its caller is at.
+    pub fn internal_calls(&self) -> &[(u32, SourceLoc)] {
+        &self.internal_calls
     }
 }
 
