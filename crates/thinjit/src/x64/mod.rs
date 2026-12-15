@@ -1624,6 +1624,13 @@ impl Codegen {
         let mut x_taken = [UNSEEN; 8];
         for &v in &order {
             let v = Value::new(v as usize);
+            // The frame pointer is in its own register throughout.
+            if let ValueDef::Result(i, _) = f.value_def(v)
+                && matches!(f.inst(i), InstData::GetFramePointer)
+            {
+                self.reg[v.index()] = RBP.0;
+                continue;
+            }
             // Never used, a constant, or already in a register: the pinned
             // parameter, and what `alias_variables` placed.
             if self.uses[v.index()] == 0
