@@ -42,6 +42,19 @@
 //! `finalize` fills in once it knows where the code goes. If no such space can
 //! be reserved, the module works as one made with `new`.
 //!
+//! # Links
+//!
+//! A link (`declare_link`) is a function that stands for another, or for none
+//! (`set_link`), as a runtime's function does whose code is compiled when it
+//! proves worth it, and anew when that code proves wrong. Code tests it
+//! (`is_linked`) and calls it as any function. In a module made with
+//! `with_code_near` the call is one `call rel32` of the function it stands for,
+//! and the test, right before a branch on it, a 5-byte `nop`, or a jump while
+//! the link is not set: `set_link` rewrites every such place. So **a module
+//! with links may be changed only while no other thread runs its code** (the
+//! thread that changes it may have frames in it). Elsewhere both read the
+//! link's cell.
+//!
 //! Dropping the module unmaps all its code. No thread may be running it or
 //! about to call it then; that is the owner's to ensure, as with any JIT.
 
@@ -58,12 +71,45 @@ struct Decl {
     kind: Kind,
     /// Where calls find the function's code. Boxed, so its address is stable.
     cell: Box<AtomicUsize>,
+    /// For a link, the finalized code that tests it or calls it directly: the
+    /// address of what is rewritten there.
+    sites: Vec<(usize, Site)>,
 }
+
+/// What `Module::set_link` rewrites in code.
+#[derive(Clone, Copy)]
+enum Site {
+    /// The displacement of a `call rel32`.
+    Call,
+    /// A test: the displacement its `jmp rel32` has while the link is not set.
+    Test([u8; 4]),
+}
+
+impl Site {
+    /// The bytes to write at `at` while the link is `target`'s (0: not set).
+    fn bytes(self, at: usize, target: usize) -> ([u8; 5], usize) {
+        match self {
+            Site::Call => {
+                // Not called while it is not set: it may stay as it was.
+                let rel = (target as i64 - (at as i64 + 4)) as i32;
+                let [a, b, c, d] = rel.to_le_bytes();
+                ([a, b, c, d, 0], 4)
+            }
+            Site::Test([a, b, c, d]) if target == 0 => ([0xe9, a, b, c, d], 5),
+            Site::Test(_) => (NOP5, 5),
+        }
+    }
+}
+
+/// A `nop` of 5 bytes.
+const NOP5: [u8; 5] = [0x0f, 0x1f, 0x44, 0x00, 0x00];
 
 #[derive(PartialEq, Eq)]
 enum Kind {
     Local,
     Extern,
+    /// `declare_link`.
+    Link,
 }
 
 pub struct Module {
@@ -89,6 +135,8 @@ pub struct Module {
     /// The near calls in `pending`: where each displacement is, and the
     /// address it is to reach.
     pending_near: Vec<(usize, usize)>,
+    /// Where `pending` tests links or calls them directly.
+    pending_links: Vec<(FuncId, usize, Site)>,
 }
 
 impl Default for Module {
@@ -111,6 +159,7 @@ impl Module {
             near: None,
             near_ids: Vec::new(),
             pending_near: Vec::new(),
+            pending_links: Vec::new(),
         }
     }
 
@@ -151,14 +200,52 @@ impl Module {
         self.declare(name, sig, Kind::Extern, addr as usize)
     }
 
+    /// Declares a link, which stands for no function until `set_link`: code may
+    /// test whether it is set (`is_linked`), and must call it only if it is.
+    pub fn declare_link(&mut self, name: &str, sig: Signature) -> FuncId {
+        self.declare(name, sig, Kind::Link, 0)
+    }
+
+    /// Has link `link` stand for `target`, a finalized function of this module
+    /// with the same signature, or for none. Code that is running goes on, and
+    /// its next call of the link finds the new function. No other thread may
+    /// be running the module's code (see "Links" above).
+    pub fn set_link(&mut self, link: FuncId, target: Option<FuncId>) -> Result<(), Error> {
+        let to = match target {
+            Some(id) => {
+                let (d, l) = (&self.decls[id.index()], &self.decls[link.index()]);
+                let same = l.kind == Kind::Link && d.kind == Kind::Local && d.sig == l.sig;
+                let at = self.get_function(id).filter(|_| same);
+                let Some(at) = at else {
+                    return Err(Error::Define(format!(
+                        "{} cannot link to {}: that is not a finalized function with its signature",
+                        l.name, d.name
+                    )));
+                };
+                at as usize
+            }
+            None => 0,
+        };
+        let decl = &mut self.decls[link.index()];
+        if decl.cell.swap(to, Ordering::Release) != to {
+            rewrite(&mut decl.sites, to).map_err(Error::Memory)?;
+        }
+        Ok(())
+    }
+
     fn declare(&mut self, name: &str, sig: Signature, kind: Kind, addr: usize) -> FuncId {
-        let near = kind == Kind::Extern && self.near.as_ref().is_some_and(|n| n.reaches(addr));
+        let near = self.near.as_ref().is_some_and(|n| match kind {
+            Kind::Extern => n.reaches(addr),
+            Kind::Link => true,
+            Kind::Local => false,
+        });
         self.near_ids.push(near);
         self.decls.push(Decl {
             name: name.to_string(),
             sig,
             kind,
             cell: Box::new(AtomicUsize::new(addr)),
+            sites: Vec::new(),
         });
         FuncId::new(self.decls.len() - 1)
     }
@@ -203,7 +290,7 @@ impl Module {
             .ok_or_else(|| Error::Define(format!("{id} was not declared in this module")))?;
         if decl.kind != Kind::Local {
             return Err(Error::Define(format!(
-                "{} is external: it cannot be defined",
+                "{} is external, or a link: it cannot be defined",
                 decl.name
             )));
         }
@@ -235,6 +322,14 @@ impl Module {
                 )));
             }
         }
+        if let Some((_, f)) = (compiled.link_tests.iter())
+            .find(|(_, f)| !self.near_ids.get(f.index()).copied().unwrap_or(false))
+        {
+            return Err(Error::Define(format!(
+                "%{} tests {f} directly, which is not a link of this module near its code",
+                compiled.name
+            )));
+        }
         for (callee, sig) in &compiled.callees {
             let Some(cdecl) = self.decls.get(callee.index()) else {
                 return Err(Error::Define(format!(
@@ -258,11 +353,26 @@ impl Module {
         self.pending.extend_from_slice(&compiled.code);
         let mut pending = std::mem::take(&mut self.pending);
         let mut near = std::mem::take(&mut self.pending_near);
-        self.relocate(compiled, &mut pending[start..], |offset, target| {
-            near.push((start + offset, target));
+        self.relocate(compiled, &mut pending[start..], |offset, callee| {
+            // (A link's call is `pending_links`'.)
+            if callee.kind != Kind::Link {
+                near.push((start + offset, callee.cell.load(Ordering::Relaxed)));
+            }
         });
         self.pending = pending;
         self.pending_near = near;
+        for r in compiled.relocs.iter().filter(|r| r.near) {
+            if self.decls[r.func.index()].kind == Kind::Link {
+                let at = start + r.offset as usize;
+                self.pending_links.push((r.func, at, Site::Call));
+            }
+        }
+        for &(offset, id) in &compiled.link_tests {
+            let at = start + offset as usize;
+            let jump = &self.pending[at + 1..at + 5];
+            let jump = jump.try_into().expect("four bytes");
+            self.pending_links.push((id, at, Site::Test(jump)));
+        }
         for &(ret, pad) in &compiled.landing_pads {
             self.pending_pads
                 .push((start + ret as usize, start + pad as usize));
@@ -280,6 +390,11 @@ impl Module {
         let base = match self.near.as_mut().and_then(|n| n.take(len)) {
             Some(ptr) => {
                 let base = ptr as usize;
+                for &(id, offset, site) in &self.pending_links {
+                    let target = self.decls[id.index()].cell.load(Ordering::Relaxed);
+                    let (bytes, n) = site.bytes(base + offset, target);
+                    self.pending[offset..offset + n].copy_from_slice(&bytes[..n]);
+                }
                 for &(offset, target) in &self.pending_near {
                     patch_near_call(&mut self.pending, offset, base, target)
                         .expect("code near the anchor reaches what is near it");
@@ -287,7 +402,7 @@ impl Module {
                 commit(ptr, len, &self.pending).map_err(Error::Memory)?;
                 base
             }
-            None if self.pending_near.is_empty() => {
+            None if self.pending_near.is_empty() && self.pending_links.is_empty() => {
                 let region = Region::new(&self.pending).map_err(Error::Memory)?;
                 let base = region.ptr as usize;
                 self.regions.push(region);
@@ -302,6 +417,9 @@ impl Module {
         };
         for &(ret, pad) in &self.pending_pads {
             self.pads.insert(base + ret, base + pad);
+        }
+        for (id, offset, site) in self.pending_links.drain(..) {
+            self.decls[id.index()].sites.push((base + offset, site));
         }
         // Published last, with release stores: a thread that sees the new
         // address sees the code behind it.
@@ -321,13 +439,18 @@ impl Module {
     /// (`get_function`): each call of a function of the module through its
     /// cell (`call [rax]`), each of an external function with its address
     /// (`call rax`) or, if near, by its displacement (`call rel32`). For
-    /// listings. Panics if a callee is not declared in this module.
+    /// listings; its tests of links as they are while the links are set. Panics
+    /// if a callee is not declared in this module.
     pub fn relocated(&self, compiled: &CompiledFunction, base: usize) -> Vec<u8> {
         let mut code = compiled.code.clone();
         let mut near = Vec::new();
-        self.relocate(compiled, &mut code, |offset, target| {
-            near.push((offset, target))
+        self.relocate(compiled, &mut code, |offset, callee| {
+            near.push((offset, callee.cell.load(Ordering::Relaxed)))
         });
+        for &(offset, _) in &compiled.link_tests {
+            let at = offset as usize;
+            code[at..at + 5].copy_from_slice(&NOP5);
+        }
         for (offset, target) in near {
             // Out of reach only if `base` is not where the code was installed.
             let _ = patch_near_call(&mut code, offset, base, target);
@@ -336,33 +459,33 @@ impl Module {
     }
 
     /// Writes the callees' addresses into `code`, a copy of `compiled`'s, and
-    /// gives each near call's offset and target to `near`, to be filled in
+    /// gives each near call's offset and callee to `near`, to be filled in
     /// once the code's address is known.
     fn relocate(
         &self,
         compiled: &CompiledFunction,
         code: &mut [u8],
-        mut near: impl FnMut(usize, usize),
+        mut near: impl FnMut(usize, &Decl),
     ) {
         for r in &compiled.relocs {
             let callee = &self.decls[r.func.index()];
             if r.near {
-                near(r.offset as usize, callee.cell.load(Ordering::Relaxed));
+                near(r.offset as usize, callee);
                 continue;
             }
             let (target, is_extern) = match callee.kind {
                 Kind::Extern => (callee.cell.load(Ordering::Relaxed), true),
-                Kind::Local => (&*callee.cell as *const AtomicUsize as usize, false),
+                Kind::Local | Kind::Link => (&*callee.cell as *const AtomicUsize as usize, false),
             };
             patch_call(code, r.offset as usize, target, is_extern);
         }
     }
 
-    /// The address of a finalized function, or of an external one; `None` if
-    /// it has not been finalized.
+    /// The address of a finalized function, of an external one, or of what a link
+    /// stands for; `None` if it has not been finalized, or the link is not set.
     pub fn get_function(&self, id: FuncId) -> Option<*const u8> {
         let addr = self.decls[id.index()].cell.load(Ordering::Acquire);
-        (addr != unresolved as *const () as usize).then_some(addr as *const u8)
+        (addr != 0 && addr != unresolved as *const () as usize).then_some(addr as *const u8)
     }
 }
 
@@ -675,6 +798,71 @@ unsafe fn release(ptr: *mut u8, len: usize) {
         // SAFETY: the caller's.
         unsafe { win::VirtualFree(ptr, 0, win::MEM_RELEASE) };
     }
+}
+
+/// Writes what each of `sites`, a link's, holds while it is `target`'s (0: not
+/// set), making the pages they are on writable meanwhile.
+fn rewrite(sites: &mut [(usize, Site)], target: usize) -> std::io::Result<()> {
+    sites.sort_unstable_by_key(|s| s.0);
+    let page = page_size();
+    let mut rest = &*sites;
+    while let Some(&(first, _)) = rest.first() {
+        // As many as are on pages next to each other.
+        let start = first & !(page - 1);
+        let (mut end, mut n) = (start, 0);
+        while let Some(&(at, _)) = rest.get(n)
+            && at & !(page - 1) <= end
+        {
+            end = (at + 5).next_multiple_of(page);
+            n += 1;
+        }
+        let run;
+        (run, rest) = rest.split_at(n);
+        let ptr = start as *mut u8;
+        protect(ptr, end - start, true)?;
+        for &(at, site) in run {
+            let (bytes, len) = site.bytes(at, target);
+            // SAFETY: the sites are in code this module finalized, on pages
+            // just made writable, which nothing runs now (`set_link`).
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, len) };
+        }
+        protect(ptr, end - start, false)?;
+    }
+    Ok(())
+}
+
+/// Makes code at `[ptr, ptr + len)`, whole pages of a module's, writable and not
+/// executable, or the reverse.
+#[cfg(unix)]
+fn protect(ptr: *mut u8, len: usize, write: bool) -> std::io::Result<()> {
+    let other = if write {
+        libc::PROT_WRITE
+    } else {
+        libc::PROT_EXEC
+    };
+    // SAFETY: the pages are a module's own, and only code is on them.
+    match unsafe { libc::mprotect(ptr.cast(), len, libc::PROT_READ | other) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+#[cfg(windows)]
+fn protect(ptr: *mut u8, len: usize, write: bool) -> std::io::Result<()> {
+    let to = if write {
+        win::PAGE_READWRITE
+    } else {
+        win::PAGE_EXECUTE_READ
+    };
+    let mut old = 0;
+    // SAFETY: the pages are a module's own, and only code is on them.
+    unsafe {
+        if win::VirtualProtect(ptr, len, to, &mut old) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        win::FlushInstructionCache(win::GetCurrentProcess(), ptr, len);
+    }
+    Ok(())
 }
 
 /// Makes `len` reserved bytes at `ptr` hold `code` and nothing else, then

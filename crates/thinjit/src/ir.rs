@@ -599,6 +599,12 @@ pub enum InstData {
     GetFramePointer,
     /// The current stack pointer.
     GetStackPointer,
+    /// Non-zero if link `func` (`Module::declare_link`) is set, so that it may
+    /// be called. A `brif` right after it on nothing else costs a `nop` where
+    /// calls of links are direct (`Module::with_code_near`).
+    IsLinked {
+        func: FuncRef,
+    },
     /// Atomic accesses are sequentially consistent, on integers, at an address
     /// aligned to their size (unaligned ones are not atomic). They have no
     /// offset, as in Cranelift.
@@ -1397,6 +1403,7 @@ impl Function {
             InstData::Trap => write!(f, "trap"),
             InstData::GetFramePointer => write!(f, "get_frame_pointer"),
             InstData::GetStackPointer => write!(f, "get_stack_pointer"),
+            InstData::IsLinked { func } => write!(f, "is_linked {func}"),
             InstData::AtomicLoad { ty, addr } => write!(f, "atomic_load.{ty} {addr}"),
             InstData::AtomicStore { value, addr } => write!(f, "atomic_store {value}, {addr}"),
             InstData::AtomicRmw { op, addr, value } => {

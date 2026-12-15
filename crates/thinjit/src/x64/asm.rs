@@ -881,6 +881,11 @@ impl Asm {
                 return;
             }
         }
+        self.jmp_near(l);
+    }
+
+    /// `jmp rel32` (5 bytes), however near the label is.
+    pub fn jmp_near(&mut self, l: Label) {
         self.byte(0xe9);
         self.fixups.push((self.buf.len() as u32, l));
         self.i32(0);

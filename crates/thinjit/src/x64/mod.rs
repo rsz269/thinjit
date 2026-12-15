@@ -79,11 +79,14 @@ const MODRM_CALL_RAX: u8 = 0xd0;
 
 pub(crate) fn patch_call(code: &mut [u8], offset: usize, addr: usize, is_extern: bool) {
     code[offset..offset + 8].copy_from_slice(&(addr as u64).to_le_bytes());
-    code[offset + CALL_MODRM_AFTER_IMM] = if is_extern {
-        MODRM_CALL_RAX
-    } else {
-        MODRM_CALL_THROUGH_RAX
-    };
+    // (Not for the test of a link, which only reads its cell.)
+    if code[offset + 8] == 0xff {
+        code[offset + CALL_MODRM_AFTER_IMM] = if is_extern {
+            MODRM_CALL_RAX
+        } else {
+            MODRM_CALL_THROUGH_RAX
+        };
+    }
 }
 
 /// `Codegen::home` of a value not met yet, and of one met in several blocks;
@@ -1319,6 +1322,7 @@ impl Codegen {
                 | InstData::StackAddr { .. }
                 | InstData::StackLoad { .. }
                 | InstData::GetFramePointer
+                | InstData::IsLinked { .. }
                 | InstData::GetStackPointer => true,
                 // A division may trap.
                 InstData::Binary { op, .. } => !matches!(
@@ -3276,6 +3280,41 @@ impl Codegen {
                 self.after_try_call(f, inst, s, normal, next);
             }
             InstData::BrTable { index, table } => self.br_table(f, (index, table), next, out)?,
+            InstData::IsLinked { func } => {
+                let r = result();
+                let id = f.func_ref(func).id;
+                let near = self.near.get(id.index()).copied().unwrap_or(false);
+                if near
+                    && self.uses[r.index()] == 1
+                    && let Some((brif, _)) = self.next_code(f)
+                    && let InstData::Brif {
+                        cond,
+                        then_dest,
+                        else_dest,
+                    } = *f.inst(brif)
+                    && cond == r
+                    && then_dest.args.is_empty()
+                    && else_dest.args.is_empty()
+                {
+                    out.link_tests.push((self.asm.pos() as u32, id));
+                    self.asm.jmp_near(self.labels[else_dest.block.index()]);
+                    if Some(self.goto[then_dest.block.index()]) != next {
+                        self.asm.jmp(self.labels[then_dest.block.index()]);
+                    }
+                    self.skip = Some(brif);
+                    return Ok(());
+                }
+                // What its cell holds.
+                let a = &mut self.asm;
+                a.movabs(RAX, 0);
+                out.relocs.push(Reloc {
+                    offset: a.pos() as u32 - 8,
+                    func: id,
+                    near: false,
+                });
+                a.load64(RAX, mem(RAX, 0));
+                self.put(f, r);
+            }
             InstData::GetFramePointer => self.def(result(), RBP),
             InstData::GetStackPointer => self.def(result(), RSP),
             InstData::AtomicLoad { ty, addr } => {

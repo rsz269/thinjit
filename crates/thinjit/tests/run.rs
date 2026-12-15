@@ -4847,3 +4847,131 @@ fn the_pinned_convention_takes_two_integers_first() {
         assert!(error.contains(want), "{error}\n{want}");
     }
 }
+
+/// A link is tested and called as what it stands for at that moment, changed
+/// also from under code that is running, whether its calls are direct or go
+/// through its cell.
+#[test]
+fn links_stand_for_what_they_were_last_set_to() {
+    use std::cell::Cell;
+    thread_local! {
+        static NEXT: Cell<(*mut Module, Option<FuncId>, Option<FuncId>)> =
+            const { Cell::new((std::ptr::null_mut(), None, None)) };
+    }
+    /// Sets the link of `NEXT`.
+    extern "C" fn relink(x: i64) -> i64 {
+        let (m, link, to) = NEXT.with(Cell::get);
+        if let Some(link) = link {
+            // SAFETY: the test's module, which nothing borrows as code runs.
+            unsafe { (*m).set_link(link, to).unwrap() };
+        }
+        x
+    }
+    let sig = Signature::new(&[I64], &[I64]);
+    let anchor = thinjit::Module::new as fn() -> Module as usize as *const u8;
+    for (near, mut m) in [
+        (false, Module::new()),
+        (true, Module::with_code_near(anchor)),
+    ] {
+        let near = near && cfg!(target_arch = "x86_64");
+        let link = m.declare_link("link", sig.clone());
+        let relink = m.declare_extern("relink", sig.clone(), relink as *const u8);
+        // plus(k)(x) = x + k
+        let plus: Vec<FuncId> = [10, 20]
+            .map(|k| {
+                let (id, f) = build(&mut m, "plus", &[I64], &[I64], |b, p| {
+                    let r = b.ins().iadd_imm(p[0], k);
+                    b.ins().return_(&[r]);
+                });
+                m.define_function(id, &f).unwrap();
+                id
+            })
+            .to_vec();
+        // once(x) = link(x) if the link is set, else -1; after relink, twice
+        // over: 100 * the first + the second.
+        let (f, func) = build(&mut m, "f", &[I64], &[I64], |b, p| {
+            let link = b.import_function(link, sig.clone());
+            let relink = b.import_function(relink, sig.clone());
+            let mut sum = b.ins().iconst(I64, 0);
+            for _ in 0..2 {
+                let [yes, no, on] = [(); 3].map(|()| b.create_block());
+                let got = b.append_block_param(on, I64);
+                let set = b.ins().is_linked(link);
+                b.ins().brif(set, yes, &[], no, &[]);
+                b.switch_to_block(yes);
+                let c = b.ins().call(link, &[p[0]]);
+                let r = b.inst_results(c)[0];
+                b.ins().jump(on, &[r]);
+                b.switch_to_block(no);
+                let r = b.ins().iconst(I64, -1);
+                b.ins().jump(on, &[r]);
+                b.switch_to_block(on);
+                b.ins().call(relink, &[p[0]]);
+                let s = b.ins().imul_imm(sum, 100);
+                sum = b.ins().iadd(s, got);
+            }
+            b.ins().return_(&[sum]);
+        });
+        let compiled = m.define_function(f, &func).unwrap().clone();
+        assert_eq!(compiled.link_tests().len(), 2 * usize::from(near));
+        // set(x) = whether the link is set.
+        let (set, func) = build(&mut m, "set", &[I64], &[I64], |b, _| {
+            let link = b.import_function(link, sig.clone());
+            let set = b.ins().is_linked(link);
+            let set = b.ins().icmp_imm(IntCC::Ne, set, 0);
+            let set = b.ins().uextend(I64, set);
+            b.ins().return_(&[set]);
+        });
+        m.define_function(set, &func).unwrap();
+        assert!(func.to_string().contains("is_linked fn0"));
+        // Not to a function that is not finalized.
+        assert!(m.set_link(link, Some(plus[0])).is_err());
+        assert!(m.define_function(link, &func).is_err());
+        m.finalize().unwrap();
+        // SAFETY: both take and give an `i64`.
+        let call = |m: &Module, id: FuncId, x: i64| unsafe {
+            let code = m.get_function(id).unwrap();
+            std::mem::transmute::<*const u8, extern "C" fn(i64) -> i64>(code)(x)
+        };
+        let mut got = Vec::new();
+        for to in [None, Some(plus[0]), Some(plus[1]), Some(plus[1]), None] {
+            m.set_link(link, to).unwrap();
+            assert_eq!(m.get_function(link).is_some(), to.is_some());
+            NEXT.with(|n| n.set((std::ptr::null_mut(), None, None)));
+            got.push((call(&m, f, 1), call(&m, set, 0)));
+        }
+        // Changed between the two calls, then back by the second.
+        for (now, next) in [
+            (None, Some(plus[0])),
+            (Some(plus[0]), Some(plus[1])),
+            (Some(plus[1]), None),
+        ] {
+            m.set_link(link, now).unwrap();
+            NEXT.with(|n| n.set((&raw mut m, Some(link), next)));
+            got.push((call(&m, f, 1), 0));
+        }
+        let want = [
+            (-101, 0),
+            (1111, 1),
+            (2121, 1),
+            (2121, 1),
+            (-101, 0),
+            (-89, 0),
+            (1121, 0),
+            (2099, 0),
+        ];
+        assert_eq!((near, got), (near, want.to_vec()));
+        // A listing has the tests as `nop`s.
+        let code = m.relocated(&compiled, m.get_function(f).unwrap() as usize);
+        for &(at, id) in compiled.link_tests() {
+            assert_eq!((code[at as usize], id), (0x0f, link));
+        }
+        // Code that tests a link directly goes only where that works.
+        let mut other = Module::new();
+        for name in ["link", "relink"] {
+            other.declare_function(name, sig.clone());
+        }
+        let g = other.declare_function("f", sig.clone());
+        assert_eq!(other.install(g, &compiled).is_err(), near);
+    }
+}

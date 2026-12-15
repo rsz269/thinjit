@@ -44,6 +44,7 @@ pub struct CompiledFunction {
     pub(crate) code: Vec<u8>,
     pub(crate) relocs: Vec<Reloc>,
     pub(crate) callees: Vec<(FuncId, Signature)>,
+    pub(crate) link_tests: Vec<(u32, FuncId)>,
     pub(crate) srclocs: Vec<SrcSpan>,
     pub(crate) data: Vec<(u32, u32)>,
     pub(crate) landing_pads: Vec<(u32, u32)>,
@@ -59,6 +60,7 @@ impl CompiledFunction {
         self.code.clear();
         self.relocs.clear();
         self.callees.clear();
+        self.link_tests.clear();
         self.srclocs.clear();
         self.data.clear();
         self.landing_pads.clear();
@@ -109,6 +111,13 @@ impl CompiledFunction {
     /// Where the code calls module functions.
     pub fn relocs(&self) -> &[Reloc] {
         &self.relocs
+    }
+
+    /// Where the code tests a link that is called directly (`is_linked`): the
+    /// offset of a 5-byte jump to where it goes when the link is not set,
+    /// which is a `nop` while it is.
+    pub fn link_tests(&self) -> &[(u32, FuncId)] {
+        &self.link_tests
     }
 
     /// Which bytes come from which source location, in order, covering the

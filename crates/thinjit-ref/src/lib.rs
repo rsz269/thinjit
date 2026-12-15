@@ -434,6 +434,8 @@ impl Reference {
                         b.ins().trap(TrapCode::user(1).unwrap());
                         vec![]
                     }
+                    // (The generator makes no links.)
+                    InstData::IsLinked { .. } => unimplemented!("links"),
                     InstData::GetFramePointer => vec![b.ins().get_frame_pointer(types::I64)],
                     InstData::GetStackPointer => vec![b.ins().get_stack_pointer(types::I64)],
                     InstData::AtomicLoad { ty, addr } => {

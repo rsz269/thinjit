@@ -565,6 +565,11 @@ impl InstBuilder<'_, '_> {
         self.b.append1(InstData::GetFramePointer, Type::I64)
     }
 
+    /// Whether link `func` is set (`Module::declare_link`).
+    pub fn is_linked(self, func: FuncRef) -> Value {
+        self.b.append1(InstData::IsLinked { func }, Type::I64)
+    }
+
     pub fn get_stack_pointer(self) -> Value {
         self.b.append1(InstData::GetStackPointer, Type::I64)
     }
