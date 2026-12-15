@@ -1829,7 +1829,8 @@ impl Codegen {
         ends.clear();
         let mut free = std::mem::take(&mut self.free);
         free.clear();
-        let mut slots = 0;
+        // (The frame slot comes first.)
+        let mut slots = f.frame_slot_size() / 8;
         for &v in &unplaced {
             let v = v as usize;
             let Span { lo, hi, .. } = self.span[v];
@@ -2537,7 +2538,12 @@ impl Codegen {
         };
         self.slot_disp.clear();
         for n in 0..func.num_stack_slots() {
-            let bytes = (i64::from(func.stack_slot_size(StackSlot::new(n))) + 7) & !7;
+            let slot = StackSlot::new(n);
+            if func.frame_slot == Some(slot) {
+                self.slot_disp.push(-func.frame_slot_size());
+                continue;
+            }
+            let bytes = (i64::from(func.stack_slot_size(slot)) + 7) & !7;
             size += bytes;
             check(size)?;
             self.slot_disp.push(-size as i32);

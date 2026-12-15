@@ -4682,3 +4682,55 @@ fn internal_calls_are_listed() {
         (vec![1, 3, 4], true, last)
     );
 }
+
+/// What is written to the frame slot lies right under the frame pointer,
+/// however much else the frame holds, and stays though the function never
+/// reads it: a callee given the frame pointer reads it there.
+#[test]
+fn a_frame_slot_lies_under_the_frame_pointer() {
+    extern "C" fn peek(fp: *const i64) -> i64 {
+        // SAFETY: `fp` is the frame pointer of `f` below, which wrote the two
+        // words under it.
+        unsafe { *fp.sub(1) * 1000 + *fp.sub(2) }
+    }
+    let mut m = Module::new();
+    let word = Signature::new(&[I64], &[I64]);
+    let peek = m.declare_extern("peek", word.clone(), peek as *const u8);
+    let mut f = Function::new("f", word.clone());
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let x = b.block_params(entry)[0];
+    let other = b.create_stack_slot(24);
+    let slot = b.create_frame_slot(16);
+    let many: Vec<_> = (0..20).map(|k| b.ins().iadd_imm(x, k)).collect();
+    b.ins().stack_store(x, other, 16);
+    for (at, v) in [(8, 7), (0, 35)] {
+        let v = b.ins().iconst(I64, v);
+        let here = b.ins().stack_addr(slot, at);
+        b.ins().store(v, here, 0);
+    }
+    let fp = b.ins().get_frame_pointer();
+    let peek = b.import_function(peek, word.clone());
+    let call = b.ins().call(peek, &[fp]);
+    let mut sum = b.inst_results(call)[0];
+    for v in many {
+        sum = b.ins().iadd(sum, v);
+    }
+    let back = b.ins().stack_load(I64, other, 16);
+    let sum = b.ins().iadd(sum, back);
+    b.ins().return_(&[sum]);
+    b.finalize();
+    assert!(
+        f.to_string()
+            .contains("ss1 = stack_slot 16, under the frame pointer")
+    );
+    let id = m.declare_function("f", word);
+    m.define_function(id, &f).unwrap();
+    m.finalize().unwrap();
+    let code = m.get_function(id).unwrap();
+    // SAFETY: `f` was built with this signature.
+    let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(code) };
+    assert_eq!(f(1), 7035 + 20 + 190 + 1);
+}

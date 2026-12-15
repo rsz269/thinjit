@@ -139,6 +139,11 @@ impl<'f> FunctionBuilder<'f> {
         self.func.create_stack_slot(size)
     }
 
+    /// See `Function::create_frame_slot`.
+    pub fn create_frame_slot(&mut self, size: u32) -> StackSlot {
+        self.func.create_frame_slot(size)
+    }
+
     /// See `Function::pin_param`.
     pub fn pin_param(&mut self, n: usize) {
         self.func.pin_param(n);

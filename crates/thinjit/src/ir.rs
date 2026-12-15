@@ -725,6 +725,8 @@ pub struct Function {
     pub(crate) stack_slots: Vec<u32>,
     /// The stack slots that are zeroed on entry.
     pub(crate) zeroed_slots: Vec<StackSlot>,
+    /// The slot right under the frame pointer (`create_frame_slot`).
+    pub(crate) frame_slot: Option<StackSlot>,
     pub(crate) func_refs: Vec<ExtFunc>,
     pub(crate) sigs: Vec<Signature>,
     pub(crate) jump_tables: Vec<JumpTableData>,
@@ -781,6 +783,7 @@ impl Function {
         self.pool.clear();
         self.stack_slots.clear();
         self.zeroed_slots.clear();
+        self.frame_slot = None;
         self.func_refs.clear();
         self.sigs.clear();
         self.jump_tables.clear();
@@ -857,6 +860,23 @@ impl Function {
         let slot = self.create_stack_slot(size);
         self.zeroed_slots.push(slot);
         slot
+    }
+
+    /// A stack slot that ends right under the frame pointer, at `[rbp - size]`
+    /// with the size rounded up to 8 bytes, for what a front end that walks the
+    /// native stack keeps in each frame. A function has one at most. What is
+    /// written there is kept, whether or not the function reads it, where it is
+    /// written through `stack_addr`.
+    pub fn create_frame_slot(&mut self, size: u32) -> StackSlot {
+        assert!(self.frame_slot.is_none(), "a function has one frame slot");
+        let slot = self.create_stack_slot(size);
+        self.frame_slot = Some(slot);
+        slot
+    }
+
+    /// The bytes the frame slot takes, if there is one.
+    pub(crate) fn frame_slot_size(&self) -> i32 {
+        (self.frame_slot).map_or(0, |s| ((self.stack_slot_size(s) + 7) & !7) as i32)
     }
 
     /// The stack slots zeroed on entry.
@@ -1165,10 +1185,11 @@ impl fmt::Display for Function {
         }
         writeln!(f, " {{")?;
         for (n, &size) in self.stack_slots.iter().enumerate() {
-            let zeroed = if self.zeroed_slots.contains(&StackSlot::new(n)) {
-                ", zeroed"
-            } else {
-                ""
+            let slot = StackSlot::new(n);
+            let zeroed = match self.zeroed_slots.contains(&slot) {
+                true => ", zeroed",
+                false if self.frame_slot == Some(slot) => ", under the frame pointer",
+                false => "",
             };
             writeln!(f, "    ss{n} = stack_slot {size}{zeroed}")?;
         }

@@ -2135,7 +2135,8 @@ impl Codegen {
     }
 
     fn layout_frame(&mut self, func: &Function) -> Result<(), Error> {
-        let mut size: i64 = 0;
+        // The frame slot comes first.
+        let mut size = i64::from(func.frame_slot_size());
         let check = |s: i64| -> Result<(), Error> {
             // Keep frame < 16 MiB so `add_offset` on SP always works without scratch.
             if s > 0x00ff_f000 {
@@ -2150,7 +2151,12 @@ impl Codegen {
         // 1. User stack slots.
         self.slot_disp.clear();
         for n in 0..func.num_stack_slots() {
-            let bytes = (i64::from(func.stack_slot_size(StackSlot::new(n))) + 7) & !7;
+            let slot = StackSlot::new(n);
+            if func.frame_slot == Some(slot) {
+                self.slot_disp.push(-func.frame_slot_size());
+                continue;
+            }
+            let bytes = (i64::from(func.stack_slot_size(slot)) + 7) & !7;
             size += bytes;
             check(size)?;
             self.slot_disp.push(-size as i32);
