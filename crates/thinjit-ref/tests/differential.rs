@@ -3,10 +3,11 @@
 //! is compiled twice by thinjit: calling its helpers through their addresses,
 //! and directly from code placed near them (`Module::with_code_near`).
 
-use thinjit::{Function, Module};
+use thinjit::{CallConv, Function, Module};
 use thinjit_ref::Reference;
 use thinjit_ref::generate::{
-    Rng, Shape, declare_helpers, declare_reference_helpers, generate, reference_externs, signature,
+    Rng, Shape, declare_helpers, declare_reference_helpers, enter_pinned, generate_in,
+    reference_externs, signature,
 };
 
 type F = extern "C" fn(i64, i64) -> i64;
@@ -32,9 +33,21 @@ fn same_results_as_cranelift() {
         };
         let mut func = Function::default();
         let name = format!("f{seed}");
-        generate(&mut Rng::new(seed), &name, shape, Some(h), &mut func);
-        let id = ours.declare_function(&name, signature());
-        near.declare_function(&name, signature());
+        // A third have the pinned convention.
+        let conv = match seed % 3 {
+            0 => CallConv::Pinned,
+            _ => CallConv::SystemV,
+        };
+        let sig = signature().with_call_conv(conv);
+        generate_in(
+            &mut Rng::new(seed),
+            (&name, conv),
+            shape,
+            Some(h),
+            &mut func,
+        );
+        let id = ours.declare_function(&name, sig.clone());
+        near.declare_function(&name, sig);
         let theirs_id = theirs.declare_function(&name, &signature());
         let entries = (ours.define_function(id, &func))
             .unwrap_or_else(|e| panic!("{e}\n{func}"))
@@ -74,13 +87,20 @@ fn same_results_as_cranelift() {
         );
         let first = (0, 0, *theirs_id);
         for (e, &(at, near_at, theirs_id)) in std::iter::once(&first).chain(others).enumerate() {
-            // SAFETY: each entry has the signature `F`, and `at` is where it
-            // starts in the function's code.
-            let a: F = unsafe { std::mem::transmute(a.add(at as usize)) };
-            let n: F = unsafe { std::mem::transmute(n.add(near_at as usize)) };
+            let pinned = func.signature.call_conv == CallConv::Pinned;
+            // SAFETY: each entry has the signature `F`, in the function's
+            // convention, and the offset is where it starts in its code.
+            let call = |code: *const u8, at: u32, x, y| unsafe {
+                let code = code.add(at as usize);
+                match pinned {
+                    true => enter_pinned(code, x, y),
+                    false => std::mem::transmute::<*const u8, F>(code)(x, y),
+                }
+            };
+            // SAFETY: Cranelift's has the signature `F`.
             let b: F = unsafe { std::mem::transmute(theirs.get(theirs_id)) };
             for &(x, y) in &inputs {
-                let (got, got_near, want) = (a(x, y), n(x, y), b(x, y));
+                let (got, got_near, want) = (call(a, at, x, y), call(n, near_at, x, y), b(x, y));
                 assert_eq!(
                     (got, got_near),
                     (want, want),

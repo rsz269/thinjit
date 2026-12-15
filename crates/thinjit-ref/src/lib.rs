@@ -226,11 +226,12 @@ impl Reference {
             let params = b.block_params(jump_in).to_vec();
             let mut args = Vec::new();
             for (n, &p) in params.iter().enumerate() {
-                match func.pinned_value() {
-                    Some(pinned) if func.pinned_param() == Some(n) => {
+                match func.pinned_params().iter().position(|&k| k == n) {
+                    Some(k) => {
+                        let pinned = func.pinned_values()[k].expect("a pinned parameter");
                         vals[pinned.index()] = Some(p)
                     }
-                    _ => args.push(BlockArg::Value(p)),
+                    None => args.push(BlockArg::Value(p)),
                 }
             }
             (jump_in, args)
@@ -391,11 +392,17 @@ impl Reference {
                         b.inst_results(c).to_vec()
                     }
                     InstData::CallIndirect { sig, callee, args } => {
-                        let c = b.ins().call_indirect(
-                            srefs[sig.index()],
-                            v(&vals, callee),
-                            &list(&vals, args),
-                        );
+                        let callee = v(&vals, callee);
+                        // The helper's address for Cranelift's convention.
+                        let callee = match func.sig_ref(sig).call_conv {
+                            thinjit::CallConv::Pinned => {
+                                b.ins().iadd_imm_s(callee, generate::from_pinned_helper())
+                            }
+                            _ => callee,
+                        };
+                        let c =
+                            b.ins()
+                                .call_indirect(srefs[sig.index()], callee, &list(&vals, args));
                         b.inst_results(c).to_vec()
                     }
                     InstData::Jump { dest } => {
@@ -510,11 +517,17 @@ impl Reference {
                         dests,
                     } => {
                         let normal = func.try_dests(dests).normal;
-                        let c = b.ins().call_indirect(
-                            srefs[sig.index()],
-                            v(&vals, callee),
-                            &list(&vals, args),
-                        );
+                        let callee = v(&vals, callee);
+                        // The helper's address for Cranelift's convention.
+                        let callee = match func.sig_ref(sig).call_conv {
+                            thinjit::CallConv::Pinned => {
+                                b.ins().iadd_imm_s(callee, generate::from_pinned_helper())
+                            }
+                            _ => callee,
+                        };
+                        let c =
+                            b.ins()
+                                .call_indirect(srefs[sig.index()], callee, &list(&vals, args));
                         let mut a: Vec<BlockArg> = b
                             .inst_results(c)
                             .iter()

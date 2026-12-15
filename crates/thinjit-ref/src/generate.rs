@@ -77,8 +77,20 @@ pub fn helper_signature() -> Signature {
 
 /// The helper: something a compiler cannot see through.
 /// The address calls reach it at (`clobbering_helper`), for indirect calls.
-fn helper_address() -> i64 {
-    thinjit_ref_clobbering_helper as *const u8 as i64
+///
+/// (With the pinned convention it is another function's.)
+fn helper_address(conv: CallConv) -> i64 {
+    let at = match conv {
+        CallConv::Pinned => thinjit_ref_pinned_helper as *const u8,
+        _ => thinjit_ref_clobbering_helper as *const u8,
+    };
+    at as i64
+}
+
+/// What to add to the helper's address for the pinned convention to have the
+/// one for the platform's.
+pub(crate) fn from_pinned_helper() -> i64 {
+    helper_address(CallConv::SystemV) - helper_address(CallConv::Pinned)
 }
 
 pub extern "C" fn helper(a: i64, b: i64) -> i64 {
@@ -87,9 +99,12 @@ pub extern "C" fn helper(a: i64, b: i64) -> i64 {
 
 /// The helper with the internal convention, which keeps no register.
 pub fn helper_internal_signature() -> Signature {
-    let mut sig = helper_signature();
-    sig.call_conv = CallConv::Internal;
-    sig
+    helper_signature().with_call_conv(CallConv::Internal)
+}
+
+/// The helper with the pinned convention, which keeps its arguments'.
+pub fn helper_pinned_signature() -> Signature {
+    helper_signature().with_call_conv(CallConv::Pinned)
 }
 
 // Generated functions call `helper` through `clobbering_helper`, which calls
@@ -97,8 +112,12 @@ pub fn helper_internal_signature() -> Signature {
 // callee overwrite, so that values a compiler wrongly kept in them are lost.
 // `helper_internal` is `internal_helper` for thinjit: that also overwrites
 // the registers the convention keeps, as a callee with the internal
-// convention may. Cranelift, which knows no such convention, calls
-// `clobbering_helper` for both. The two are named through `sym` operands,
+// convention may. `helper_pinned` is `pinned_helper`, which takes its
+// arguments where `CallConv::Pinned` has them, gives those registers back, and
+// overwrites the rest. Cranelift, which knows no such conventions, calls
+// `clobbering_helper` for all. `enter_pinned` calls a function with the pinned
+// convention from Rust, and stops the program if it does not give the two
+// registers back. They are named through `sym` operands,
 // which give them the leading underscore Mach-O names have on macOS.
 #[cfg(target_arch = "aarch64")]
 std::arch::global_asm!(
@@ -175,9 +194,57 @@ std::arch::global_asm!(
     "fmov d15, x26",
     "ldp x29, x30, [sp], #16",
     "ret",
+    ".globl {p}",
+    "{p}:",
+    "stp x29, x30, [sp, #-32]!",
+    "mov x29, sp",
+    "stp x19, x20, [sp, #16]",
+    "mov x0, x19",
+    "mov x1, x20",
+    "bl {i}",
+    "ldp x19, x20, [sp, #16]",
+    "ldp x29, x30, [sp], #32",
+    "ret",
+    ".globl {e}",
+    "{e}:",
+    "stp x29, x30, [sp, #-176]!",
+    "mov x29, sp",
+    "stp x19, x20, [sp, #16]",
+    "stp x21, x22, [sp, #32]",
+    "stp x23, x24, [sp, #48]",
+    "stp x25, x26, [sp, #64]",
+    "stp x27, x28, [sp, #80]",
+    "stp d8, d9, [sp, #96]",
+    "stp d10, d11, [sp, #112]",
+    "stp d12, d13, [sp, #128]",
+    "stp d14, d15, [sp, #144]",
+    "stp x1, x2, [sp, #160]",
+    "mov x19, x1",
+    "mov x20, x2",
+    "blr x0",
+    "ldp x1, x2, [sp, #160]",
+    "cmp x19, x1",
+    "b.ne 2f",
+    "cmp x20, x2",
+    "b.ne 2f",
+    "ldp x19, x20, [sp, #16]",
+    "ldp x21, x22, [sp, #32]",
+    "ldp x23, x24, [sp, #48]",
+    "ldp x25, x26, [sp, #64]",
+    "ldp x27, x28, [sp, #80]",
+    "ldp d8, d9, [sp, #96]",
+    "ldp d10, d11, [sp, #112]",
+    "ldp d12, d13, [sp, #128]",
+    "ldp d14, d15, [sp, #144]",
+    "ldp x29, x30, [sp], #176",
+    "ret",
+    "2:",
+    "brk #1",
     h = sym helper,
     c = sym thinjit_ref_clobbering_helper,
     i = sym thinjit_ref_internal_helper,
+    p = sym thinjit_ref_pinned_helper,
+    e = sym thinjit_ref_enter_pinned,
 );
 #[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
@@ -226,19 +293,77 @@ std::arch::global_asm!(
     // As a callee with the internal convention may return with its own.
     "mov rbp, 0x0b0b",
     "ret",
+    ".globl {p}",
+    "{p}:",
+    "push rbp",
+    "push rbx",
+    "push r15",
+    "mov rdi, rbx",
+    "mov rsi, r15",
+    "call {i}",
+    "pop r15",
+    "pop rbx",
+    "add rsp, 8",
+    "ret",
+    ".globl {e}",
+    "{e}:",
+    "push rbp",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "push rsi",
+    "push rdx",
+    "sub rsp, 8",
+    "mov rbx, rsi",
+    "mov r15, rdx",
+    "call rdi",
+    "add rsp, 8",
+    "pop rdx",
+    "pop rsi",
+    "cmp rbx, rsi",
+    "jne 2f",
+    "cmp r15, rdx",
+    "jne 2f",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "ret",
+    "2:",
+    "ud2",
     h = sym helper,
     c = sym thinjit_ref_clobbering_helper,
     i = sym thinjit_ref_internal_helper,
+    p = sym thinjit_ref_pinned_helper,
+    e = sym thinjit_ref_enter_pinned,
 );
 
 unsafe extern "C" {
     fn thinjit_ref_clobbering_helper(a: i64, b: i64) -> i64;
     fn thinjit_ref_internal_helper(a: i64, b: i64) -> i64;
+    fn thinjit_ref_pinned_helper(a: i64, b: i64) -> i64;
+    fn thinjit_ref_enter_pinned(code: *const u8, a: i64, b: i64) -> i64;
+}
+
+/// Calls `code` with `a` and `b`. Stops the program if `code` does not give
+/// back the registers they are in.
+///
+/// # Safety
+///
+/// `code` is an entry of a finalized function with `signature()` in
+/// `CallConv::Pinned`, and its module is still there.
+pub unsafe fn enter_pinned(code: *const u8, a: i64, b: i64) -> i64 {
+    // SAFETY: the caller's.
+    unsafe { thinjit_ref_enter_pinned(code, a, b) }
 }
 
 /// Declares the externs generated functions call in a thinjit module, first
 /// in it: `helper` (whose id is returned, for `generate`) and right after it
-/// `helper_internal`.
+/// `helper_internal` and `helper_pinned`.
 pub fn declare_helpers(m: &mut Module) -> FuncId {
     let h = m.declare_extern(
         "helper",
@@ -250,26 +375,32 @@ pub fn declare_helpers(m: &mut Module) -> FuncId {
         helper_internal_signature(),
         thinjit_ref_internal_helper as *const u8,
     );
+    m.declare_extern(
+        "helper_pinned",
+        helper_pinned_signature(),
+        thinjit_ref_pinned_helper as *const u8,
+    );
     h
 }
 
-/// The externs for `Reference::new`: both are `clobbering_helper` there.
-pub fn reference_externs() -> [(&'static str, *const u8); 2] {
+/// The externs for `Reference::new`: all are `clobbering_helper` there.
+pub fn reference_externs() -> [(&'static str, *const u8); 3] {
     let h = thinjit_ref_clobbering_helper as *const u8;
-    [("helper", h), ("helper_internal", h)]
+    [("helper", h), ("helper_internal", h), ("helper_pinned", h)]
 }
 
 /// Declares the externs in a reference module, as `declare_helpers` does.
 pub fn declare_reference_helpers(r: &mut Reference) {
     r.declare_extern("helper", &helper_signature());
     r.declare_extern("helper_internal", &helper_signature());
+    r.declare_extern("helper_pinned", &helper_signature());
 }
 
 const INTS: [Type; 4] = [Type::I8, Type::I16, Type::I32, Type::I64];
 const BLOCK_PARAM_TYPES: [Type; 4] = [Type::I8, Type::I32, Type::I64, Type::F64];
 
 /// Builds a random function of roughly `shape` into `func`. `helper` is the
-/// helper's id in the module, if calls to it are wanted; `helper_internal`
+/// helper's id in the module, if calls to it are wanted; the others
 /// must come right after it (`declare_helpers`).
 pub fn generate(
     rng: &mut Rng,
@@ -278,6 +409,18 @@ pub fn generate(
     helper: Option<FuncId>,
     func: &mut Function,
 ) {
+    generate_in(rng, (name, CallConv::SystemV), shape, helper, func);
+}
+
+/// `generate`, with the calling convention `conv`.
+pub fn generate_in(
+    rng: &mut Rng,
+    (name, conv): (&str, CallConv),
+    shape: Shape,
+    helper: Option<FuncId>,
+    func: &mut Function,
+) {
+    let signature = || signature().with_call_conv(conv);
     func.clear(name, signature());
     let mut b = FunctionBuilder::new(func);
     let n = shape.blocks.max(1);
@@ -296,7 +439,8 @@ pub fn generate(
         None => b.append_block_params_for_function_params(blocks[0]),
     }
     // Half keep a parameter in a register throughout (`pin_param`).
-    if rng.below(2) == 0 {
+    // (`CallConv::Pinned` keeps both.)
+    if conv != CallConv::Pinned && rng.below(2) == 0 {
         b.pin_param(rng.below(2));
     }
     let second = first.map(|first| {
@@ -315,11 +459,12 @@ pub fn generate(
             b.append_block_param(blk, rng.pick(&BLOCK_PARAM_TYPES));
         }
     }
-    let helper_internal = helper.map(|id| {
-        b.import_function(
-            FuncId::from_index(id.index() + 1),
-            helper_internal_signature(),
-        )
+    let others = helper.map(|id| {
+        [
+            (1, helper_internal_signature()),
+            (2, helper_pinned_signature()),
+        ]
+        .map(|(n, sig)| b.import_function(FuncId::from_index(id.index() + n), sig))
     });
     let helper = helper.map(|id| b.import_function(id, helper_signature()));
     let slot = b.create_stack_slot(64);
@@ -328,7 +473,7 @@ pub fn generate(
         rng: &mut *rng,
         slot,
         helper,
-        helper_internal,
+        others,
         vars,
         pool: Vec::new(),
     };
@@ -516,7 +661,7 @@ pub fn generate(
                 let indirect = g.rng.below(2) == 0;
                 let callee = indirect.then(|| {
                     let sig = g.helper_sig(&mut b);
-                    (sig, g.callee(&mut b))
+                    (sig, g.callee(&mut b, sig))
                 });
                 // Sometimes an argument for `next` made right before the call,
                 // which must not take it from `rax`.
@@ -525,10 +670,7 @@ pub fn generate(
                 {
                     *last = g.fresh(&mut b, *last);
                 }
-                let h = match g.helper_internal {
-                    Some(hi) if g.rng.below(2) == 0 => hi,
-                    _ => h,
-                };
+                let h = g.one_of(h);
                 match callee {
                     None => b.ins().try_call(h, &[x, y], next, &rest, other, &pad_args),
                     Some((sig, callee)) => b.ins().try_call_indirect(
@@ -605,12 +747,11 @@ fn second_entry(
 ) {
     b.switch_to_block(second);
     let mut own = b.block_params(second).to_vec().into_iter();
-    let pinned = b.func.pinned_value();
     let mut args = Vec::new();
     for n in 0..signature().params.len() {
-        let v = match b.func.pinned_param() {
-            Some(k) if k == n => pinned.expect("a pinned parameter"),
-            _ => own.next().expect("a parameter for each but the pinned one"),
+        let v = match b.func.pinned_params().iter().position(|&k| k == n) {
+            Some(k) => b.func.pinned_values()[k].expect("a pinned parameter"),
+            None => own.next().expect("a parameter for each but the pinned one"),
         };
         let v = match rng.below(3) {
             0 => b.ins().iadd_imm(v, rng.int() >> 8),
@@ -636,7 +777,8 @@ struct Gen<'r> {
     slot: StackSlot,
     helper: Option<thinjit::FuncRef>,
     /// The helper with the internal convention, which keeps no register.
-    helper_internal: Option<thinjit::FuncRef>,
+    /// The helper with the internal convention, and with the pinned one.
+    others: Option<[thinjit::FuncRef; 2]>,
     /// Variables, set and read in any block: they start at zero, so every read
     /// is defined.
     vars: [(Variable, Type); 4],
@@ -795,7 +937,24 @@ impl Gen<'_> {
     /// Two `i64` arguments for the helper. Sometimes they are made right
     /// before the call, which is their last use, in either order, so they
     /// may be in argument registers, the other one's among them.
+    /// Or they are what `CallConv::Pinned` is for: the function's own pinned
+    /// parameters, the second plus a constant, or crossed.
     fn call_args(&mut self, b: &mut FunctionBuilder) -> (Value, Value) {
+        let pins = b.func.pinned_values();
+        if let Some(first) = pins[0]
+            && self.rng.below(2) == 0
+        {
+            let second = pins[1].unwrap_or(first);
+            let x = self.rng.pick(&[first, first, second]);
+            let k = self.rng.pick(&[0, 8, -16, 1 << 20]);
+            return match self.rng.below(5) {
+                0 => (x, first),
+                1 => (x, self.value(b, Type::I64)),
+                2 => (self.value(b, Type::I64), second),
+                3 => (x, second),
+                _ => (x, b.ins().iadd_imm(second, k)),
+            };
+        }
         let (x, y) = (self.value(b, Type::I64), self.value(b, Type::I64));
         match self.rng.below(3) {
             0 => (x, y),
@@ -816,19 +975,30 @@ impl Gen<'_> {
     /// before and loaded after if they are live.
     fn helper_sig(&mut self, b: &mut FunctionBuilder) -> thinjit::SigRef {
         let mut sig = helper_signature();
-        if self.rng.below(2) == 0 {
-            sig.call_conv = thinjit::CallConv::Internal;
-        }
+        sig.call_conv = match self.rng.below(4) {
+            0 | 1 => CallConv::Internal,
+            2 => CallConv::Pinned,
+            _ => CallConv::SystemV,
+        };
         b.import_signature(sig)
+    }
+
+    /// Helper `h`, or with another convention.
+    fn one_of(&mut self, h: thinjit::FuncRef) -> thinjit::FuncRef {
+        match self.others {
+            Some(others) if self.rng.below(3) > 0 => self.rng.pick(&others),
+            _ => h,
+        }
     }
 
     /// The helper's address to call it through: a constant, or computed,
     /// so it is in a register.
-    fn callee(&mut self, b: &mut FunctionBuilder) -> Value {
+    fn callee(&mut self, b: &mut FunctionBuilder, sig: thinjit::SigRef) -> Value {
+        let address = helper_address(b.func.sig_ref(sig).call_conv);
         if self.rng.below(2) == 0 {
-            b.ins().iconst(Type::I64, helper_address())
+            b.ins().iconst(Type::I64, address)
         } else {
-            let a = b.ins().iconst(Type::I64, !helper_address());
+            let a = b.ins().iconst(Type::I64, !address);
             b.ins().bnot(a)
         }
     }
@@ -1328,14 +1498,11 @@ impl Gen<'_> {
                 if let Some(h) = self.helper {
                     let (x, y) = self.call_args(b);
                     let c = if self.rng.below(2) == 0 {
-                        let h = match self.helper_internal {
-                            Some(hi) if self.rng.below(2) == 0 => hi,
-                            _ => h,
-                        };
+                        let h = self.one_of(h);
                         b.ins().call(h, &[x, y])
                     } else {
                         let sig = self.helper_sig(b);
-                        let callee = self.callee(b);
+                        let callee = self.callee(b, sig);
                         b.ins().call_indirect(sig, callee, &[x, y])
                     };
                     let r = b.inst_results(c)[0];

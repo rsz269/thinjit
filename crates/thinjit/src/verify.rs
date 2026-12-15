@@ -67,7 +67,7 @@ impl Verifier<'_> {
                 ),
             );
         }
-        if let Some(n) = f.pinned {
+        for &n in f.pinned_params() {
             match f.signature.params.get(n) {
                 None => self.error(
                     None,
@@ -171,6 +171,25 @@ impl Verifier<'_> {
         }
     }
 
+    /// The arguments of a call of `what`, a function with the signature `sig`.
+    fn expect_call(
+        &mut self,
+        inst: Inst,
+        what: impl std::fmt::Display,
+        args: &[Value],
+        sig: &Signature,
+    ) {
+        let pins = sig.params.iter().take_while(|t| t.is_int()).count();
+        if sig.call_conv == CallConv::Pinned && pins < 2 {
+            let types = &sig.params;
+            self.error(
+                Some(inst),
+                format_args!("{what} takes {types:?}: `CallConv::Pinned` starts with two integers"),
+            );
+        }
+        self.expect_args(inst, what, args, &sig.params);
+    }
+
     /// A `try_call`'s destinations, if they exist.
     fn dests(&mut self, inst: Inst, d: TryDests) -> Option<TryDestsData> {
         if d.index() >= self.func.num_try_dests() {
@@ -194,9 +213,8 @@ impl Verifier<'_> {
                 Some("is an entry already".to_string())
             } else if sig.returns != f.signature.returns || sig.call_conv != f.signature.call_conv {
                 Some("must return what the function does, in its calling convention".to_string())
-            } else if f
-                .pinned
-                .is_some_and(|k| sig.params.get(k).is_none_or(|t| !t.is_int()))
+            } else if (f.pinned_params().iter())
+                .any(|&k| sig.params.get(k).is_none_or(|t| !t.is_int()))
             {
                 Some(
                     "must take the pinned parameter, an integer, where the function does"
@@ -204,7 +222,7 @@ impl Verifier<'_> {
                 )
             } else {
                 let mut want = sig.params.clone();
-                if let Some(k) = f.pinned {
+                for &k in f.pinned_params().iter().rev() {
                     want.remove(k);
                 }
                 let have: Vec<Type> = f
@@ -441,8 +459,8 @@ impl Verifier<'_> {
                 if func.index() >= f.func_refs.len() {
                     self.error(Some(inst), format_args!("{func} was not imported"));
                 } else {
-                    let params = &f.func_ref(func).sig.params;
-                    self.expect_args(inst, func, f.list(args), params);
+                    let sig = &f.func_ref(func).sig;
+                    self.expect_call(inst, func, f.list(args), sig);
                 }
             }
             InstData::CallIndirect { sig, callee, args } => {
@@ -450,7 +468,7 @@ impl Verifier<'_> {
                 if sig.index() >= f.sigs.len() {
                     self.error(Some(inst), format_args!("{sig} was not imported"));
                 } else {
-                    self.expect_args(inst, sig, f.list(args), &f.sig_ref(sig).params);
+                    self.expect_call(inst, sig, f.list(args), f.sig_ref(sig));
                 }
             }
             InstData::Jump { dest } => self.check_block_call(inst, dest),
@@ -474,7 +492,7 @@ impl Verifier<'_> {
                     self.error(Some(inst), format_args!("{func} was not imported"));
                 } else {
                     let sig = &f.func_ref(func).sig;
-                    self.expect_args(inst, func, f.list(args), &sig.params);
+                    self.expect_call(inst, func, f.list(args), sig);
                     self.check_block_call_after(inst, normal, &sig.returns);
                 }
                 self.check_block_call(inst, pad);
@@ -493,7 +511,7 @@ impl Verifier<'_> {
                     self.error(Some(inst), format_args!("{sig} was not imported"));
                 } else {
                     let s = f.sig_ref(sig);
-                    self.expect_args(inst, sig, f.list(args), &s.params);
+                    self.expect_call(inst, sig, f.list(args), s);
                     self.check_block_call_after(inst, normal, &s.returns);
                 }
                 self.check_block_call(inst, pad);
@@ -648,7 +666,7 @@ impl Verifier<'_> {
             }
             b = idom[b];
         };
-        let pinned = f.pinned_value();
+        let pinned = f.pinned_values();
         for (bi, &block) in f.layout().iter().enumerate() {
             if !visited[bi] {
                 continue; // unreachable code is not checked
@@ -656,7 +674,7 @@ impl Verifier<'_> {
             for (n, &inst) in f.block_insts(block).iter().enumerate() {
                 for_each_operand(f, inst, |v| {
                     let ok = match f.value_def(v) {
-                        _ if Some(v) == pinned => true,
+                        _ if pinned.contains(&Some(v)) => true,
                         ValueDef::Param(b, _) => {
                             let db = layout_index[b.index()];
                             db != usize::MAX && visited[db] && dominates(db, bi)

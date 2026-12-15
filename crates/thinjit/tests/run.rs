@@ -1,7 +1,9 @@
 //! Compiles small functions and runs them.
 
 use Type::*;
-use thinjit::{FloatCC, FuncId, Function, FunctionBuilder, IntCC, Module, Signature, Type, Value};
+use thinjit::{
+    CallConv, FloatCC, FuncId, Function, FunctionBuilder, IntCC, Module, Signature, Type, Value,
+};
 
 /// Builds a function with `body`, which gets the builder and the entry block's
 /// parameters, compiles it in `m` and gives its address.
@@ -986,7 +988,7 @@ fn entries_besides_the_first() {
     b.ins().jump(body, &[sum, z]);
     // body: ctx[0] + v + trunc(w) + var, and var set to 100.
     b.switch_to_block(body);
-    let ctx = b.func.pinned_value().unwrap();
+    let ctx = b.func.pinned_values()[0].unwrap();
     let k = b.ins().load(I64, ctx, 0);
     let t = b.ins().fcvt_to_sint(I64, w);
     let r = b.ins().iadd(k, v);
@@ -1588,6 +1590,82 @@ mod unwinding {
 
     thread_local! {
         static MIDDLE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// With `CallConv::Pinned`, a context and a pointer into an array used as a
+    /// stack, which each call moves on by a constant: both are the function's
+    /// own after the call, and at its landing pad.
+    #[test]
+    fn pinned_parameters_survive_calls_and_unwinding() {
+        let mut m = Module::new();
+        let raise_id = m.declare_extern(
+            "raise",
+            Signature::new(&[I64, I64], &[I64]),
+            raise as *const u8,
+        );
+        // down(ctx, at): counts itself in ctx[0]; at[0] is its argument, 0 to
+        // end and raise if ctx[1], else it calls itself with one less, from
+        // at[2], and gives what that gives, or 1000 if it raised at 1, plus
+        // at[0].
+        let sig = Signature::new(&[I64, I64], &[I64]).with_call_conv(CallConv::Pinned);
+        let down = m.declare_function("down", sig.clone());
+        let mut f = Function::new("down", sig.clone());
+        let mut b = FunctionBuilder::new(&mut f);
+        let [entry, end, bad, good, more, ok, pad] = [(); 7].map(|()| b.create_block());
+        b.append_block_params_for_function_params(entry);
+        let got = b.append_block_param(ok, I64);
+        b.switch_to_block(entry);
+        let p = b.block_params(entry).to_vec();
+        let n = b.ins().load(I64, p[0], 0);
+        let n = b.ins().iadd_imm(n, 1);
+        b.ins().store(n, p[0], 0);
+        let x = b.ins().load(I64, p[1], 0);
+        b.ins().brif(x, more, &[], end, &[]);
+        b.switch_to_block(end);
+        let raises = b.ins().load(I64, p[0], 8);
+        b.ins().brif(raises, bad, &[], good, &[]);
+        b.switch_to_block(bad);
+        let r = b.import_function(raise_id, Signature::new(&[I64, I64], &[I64]));
+        let fp = b.ins().get_frame_pointer();
+        b.ins().call(r, &[fp, raises]);
+        b.ins().trap();
+        b.switch_to_block(good);
+        b.ins().return_(&[x]);
+        b.switch_to_block(more);
+        let less = b.ins().iadd_imm(x, -1);
+        b.ins().store(less, p[1], 16);
+        let next = b.ins().iadd_imm(p[1], 16);
+        let callee = b.import_function(down, sig.clone());
+        b.ins().try_call(callee, &[p[0], next], ok, &[], pad, &[]);
+        b.switch_to_block(ok);
+        let x = b.ins().load(I64, p[1], 0);
+        let sum = b.ins().iadd(got, x);
+        b.ins().return_(&[sum]);
+        b.switch_to_block(pad);
+        let x = b.ins().load(I64, p[1], 0);
+        let sum = b.ins().iadd_imm(x, 1000);
+        b.ins().return_(&[sum]);
+        b.finalize();
+        m.define_function(down, &f).unwrap();
+        let (enter, f) = build(&mut m, "enter", &[I64, I64], &[I64], |b, p| {
+            let down = b.import_function(down, sig);
+            let c = b.ins().call(down, p);
+            let r = b.inst_results(c)[0];
+            b.ins().return_(&[r]);
+        });
+        m.define_function(enter, &f).unwrap();
+        m.finalize().unwrap();
+        MODULE.with(|c| c.set(&m));
+        // SAFETY: `enter` was built with this signature.
+        let f: extern "C" fn(*mut i64, *mut i64) -> i64 =
+            unsafe { std::mem::transmute(m.get_function(enter).unwrap()) };
+        for (raises, want) in [(0, 55), (3, 1055)] {
+            let (mut ctx, mut at) = ([0, raises], [0; 32]);
+            at[0] = 10;
+            let got = f(ctx.as_mut_ptr(), at.as_mut_ptr());
+            assert_eq!((got, ctx, at[18], at[20]), (want, [11, raises], 1, 0));
+        }
+        MODULE.with(|c| c.set(std::ptr::null()));
     }
 
     /// A variable used often enough to live in a register, changed before a
@@ -3330,7 +3408,6 @@ fn scaled_index_and_offset_address_folding() {
 
 #[test]
 fn internal_calling_convention() {
-    use thinjit::CallConv;
     let mut m = Module::new();
     let internal_sig = Signature::new(&[I64, I64], &[I64]).with_call_conv(CallConv::Internal);
     let fib_id = m.declare_function("fib_internal", internal_sig.clone());
@@ -3511,7 +3588,6 @@ fn a_cycle_of_empty_blocks() {
 /// `SystemV` function gives its caller back its frame pointer.
 #[test]
 fn the_frame_pointer_after_an_internal_call() {
-    use thinjit::CallConv;
     for (outer, inner) in [(0, 0), (8, 0), (0, 64), (112, 120), (136, 8), (4096, 5000)] {
         let mut m = Module::new();
         let isig = Signature::new(&[I64], &[I64]).with_call_conv(CallConv::Internal);
@@ -3576,7 +3652,6 @@ fn the_frame_pointer_after_an_internal_call() {
 /// callee may clobber (here, with a variable of its own).
 #[test]
 fn a_variable_loaded_before_an_internal_call_and_used_after() {
-    use thinjit::CallConv;
     let mut m = Module::new();
     let isig = Signature::new(&[I64, I64], &[I64]).with_call_conv(CallConv::Internal);
     let g_id = m.declare_function("g", isig.clone());
@@ -3632,7 +3707,6 @@ fn a_variable_loaded_before_an_internal_call_and_used_after() {
 /// computed there.
 #[test]
 fn a_value_stored_to_a_variable_after_an_internal_call() {
-    use thinjit::CallConv;
     let mut m = Module::new();
     let isig = Signature::new(&[I64, I64], &[I64]).with_call_conv(CallConv::Internal);
     let g_id = m.declare_function("g", isig.clone());
@@ -4311,7 +4385,6 @@ fn folded_explicit_loads() {
 
 #[test]
 fn call_result_in_rax_and_dead_pinned_after_call() {
-    use thinjit::CallConv;
     let mut m = Module::new();
     let isig = Signature::new(&[I64, I64], &[I64]).with_call_conv(CallConv::Internal);
     let leaf = m.declare_function("leaf", isig.clone());
@@ -4552,7 +4625,7 @@ fn forwarded_stack_slots_and_join_invalidation() {
 #[cfg(target_arch = "x86_64")]
 fn a_prologue_does_only_what_the_hot_code_needs() {
     let mut m = Module::new();
-    let internal = Signature::new(&[I64], &[I64]).with_call_conv(thinjit::CallConv::Internal);
+    let internal = Signature::new(&[I64], &[I64]).with_call_conv(CallConv::Internal);
     // Pins its own parameter, so it clobbers the caller's `rbx`.
     let clobber = m.declare_function("clobber", internal.clone());
     let mut g = Function::new("clobber", internal.clone());
@@ -4639,7 +4712,7 @@ fn a_prologue_does_only_what_the_hot_code_needs() {
 #[test]
 fn internal_calls_are_listed() {
     let mut m = Module::new();
-    let internal = Signature::new(&[I64], &[I64]).with_call_conv(thinjit::CallConv::Internal);
+    let internal = Signature::new(&[I64], &[I64]).with_call_conv(CallConv::Internal);
     let callee = m.declare_function("callee", internal.clone());
     let plain = m.declare_function("plain", Signature::new(&[I64], &[I64]));
     let mut f = Function::new("f", internal.clone());
@@ -4733,4 +4806,44 @@ fn a_frame_slot_lies_under_the_frame_pointer() {
     // SAFETY: `f` was built with this signature.
     let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(code) };
     assert_eq!(f(1), 7035 + 20 + 190 + 1);
+}
+
+/// `CallConv::Pinned` keeps the first two parameters in general registers.
+#[test]
+fn the_pinned_convention_takes_two_integers_first() {
+    let mut errors = Vec::new();
+    for params in [&[I64][..], &[I64, F64]] {
+        let sig = Signature::new(params, &[]).with_call_conv(CallConv::Pinned);
+        // As a function's own signature, then as a call's.
+        let mut own = Function::new("own", sig.clone());
+        let mut b = FunctionBuilder::new(&mut own);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.ins().return_(&[]);
+        b.finalize();
+        let mut calls = Function::new("calls", Signature::new(params, &[]));
+        let mut b = FunctionBuilder::new(&mut calls);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let p = b.block_params(entry).to_vec();
+        let sig = b.import_signature(sig);
+        b.ins().call_indirect(sig, p[0], &p);
+        b.ins().return_(&[]);
+        b.finalize();
+        for f in [own, calls] {
+            let error = thinjit::Compiler::new().compile(&f).err();
+            errors.push(error.expect("it is refused").to_string());
+        }
+    }
+    let wants = [
+        "pinned parameter 1 is out of range (1 parameters)",
+        "sig0 takes [I64]: `CallConv::Pinned` starts with two integers",
+        "pinned parameter 1 is f64, expected an integer",
+        "sig0 takes [I64, F64]: `CallConv::Pinned` starts with two integers",
+    ];
+    for (error, want) in errors.iter().zip(wants) {
+        assert!(error.contains(want), "{error}\n{want}");
+    }
 }

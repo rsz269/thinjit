@@ -199,6 +199,23 @@ pub enum CallConv {
     /// clobbering every register. On x86-64 that includes `rbp`: the callee
     /// saves it, for stack walkers, but returns with its own.
     Internal,
+    /// As `Internal`, but for the first two parameters, integers, which every
+    /// function of this convention has in registers throughout (as
+    /// `Function::pin_param` would keep one): `rbx` and `r15` (`x19` and `x20`
+    /// on AArch64). They are passed there, and a callee gives them back as it
+    /// got them. For what nearly every function passes on: a context as it is,
+    /// and a pointer into an array used as a stack, moved by a constant (the
+    /// caller's plus a constant makes one addition before the call, and one
+    /// subtraction after it).
+    Pinned,
+}
+
+impl CallConv {
+    /// Whether a callee keeps no register (but for what `Pinned` passes in
+    /// them), and is called only from thinjit code.
+    pub(crate) fn is_internal(self) -> bool {
+        self != CallConv::SystemV
+    }
 }
 
 /// The types of a function's parameters and results, and its calling convention.
@@ -825,16 +842,66 @@ impl Function {
         self.layout.first() == Some(&block) || self.entries.iter().any(|e| e.0 == block)
     }
 
-    /// The number of the pinned parameter (`pin_param`), if there is one.
-    pub fn pinned_param(&self) -> Option<usize> {
-        self.pinned
+    /// The numbers of the parameters kept in registers throughout: the one
+    /// `pin_param` was given, or the first two with `CallConv::Pinned`.
+    pub fn pinned_params(&self) -> &[usize] {
+        match self.signature.call_conv {
+            CallConv::Pinned => &[0, 1],
+            _ => self.pinned.as_slice(),
+        }
     }
 
-    /// The pinned parameter's value (`pin_param`), if the function has one.
-    pub fn pinned_value(&self) -> Option<Value> {
-        let entry = *self.layout.first()?;
-        self.pinned
-            .and_then(|n| self.block_params(entry).get(n).copied())
+    /// The values of the parameters kept in registers throughout
+    /// (`pinned_params`), which every entry shares.
+    pub fn pinned_values(&self) -> [Option<Value>; 2] {
+        let value = |k: usize| {
+            let params = self.block_params(*self.layout.first()?);
+            params.get(*self.pinned_params().get(k)?).copied()
+        };
+        [value(0), value(1)]
+    }
+
+    /// For a call of a `CallConv::Pinned` function with `args`: what its second
+    /// argument adds to this function's own second pinned parameter, if it is
+    /// that plus a constant, which the call then makes in its register.
+    pub(crate) fn pinned_step(&self, args: ValueList) -> Option<i32> {
+        let own = self.pinned_values()[1]?;
+        let v = *self.list(args).get(1)?;
+        if v == own {
+            return Some(0);
+        }
+        let ValueDef::Result(i, 0) = self.value_def(v) else {
+            return None;
+        };
+        let InstData::Binary {
+            op: BinaryOp::Iadd,
+            args: [x, y],
+        } = *self.inst(i)
+        else {
+            return None;
+        };
+        let ValueDef::Result(c, 0) = self.value_def(y) else {
+            return None;
+        };
+        match *self.inst(c) {
+            InstData::Iconst { imm, .. } if x == own => i32::try_from(imm).ok(),
+            _ => None,
+        }
+    }
+
+    /// For a call with `args` of a function of convention `conv`: which of the
+    /// parameters kept in registers it leaves with another value.
+    pub(crate) fn pins_lost(&self, conv: CallConv, args: ValueList) -> [bool; 2] {
+        let [first, second] = self.pinned_values();
+        let lost = [first.is_some(), second.is_some()];
+        match conv {
+            CallConv::SystemV => [false; 2],
+            CallConv::Internal => lost,
+            CallConv::Pinned => [
+                lost[0] && self.list(args).first().copied() != first,
+                lost[1] && self.pinned_step(args).is_none(),
+            ],
+        }
     }
 
     /// Makes a function of a module callable from this one.

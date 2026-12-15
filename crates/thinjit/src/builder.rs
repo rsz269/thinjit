@@ -87,7 +87,7 @@ impl<'f> FunctionBuilder<'f> {
     pub fn create_entry_block(&mut self, sig: Signature) -> Block {
         let block = self.func.create_block();
         for (n, &ty) in sig.params.iter().enumerate() {
-            if self.func.pinned != Some(n) {
+            if !self.func.pinned_params().contains(&n) {
                 self.func.append_block_param(block, ty);
             }
         }
