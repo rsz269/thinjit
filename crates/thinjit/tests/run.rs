@@ -4975,3 +4975,49 @@ fn links_stand_for_what_they_were_last_set_to() {
         assert_eq!(other.install(g, &compiled).is_err(), near);
     }
 }
+
+/// A value two ways into a block give it, one of them laid out last, past
+/// calls: the block's parameter needs no register a call keeps, nor a slot.
+#[test]
+fn a_parameter_written_past_calls() {
+    extern "C" fn twice(x: i64) -> i64 {
+        2 * x
+    }
+    let mut m = Module::new();
+    let sig = Signature::new(&[I64], &[I64]);
+    let twice = m.declare_extern("twice", sig.clone(), twice as *const u8);
+    let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+        let callee = b.import_function(twice, sig.clone());
+        let mut v = p[0];
+        let mut cold = Vec::new();
+        for k in 0..12 {
+            let (usual, rare, on) = (b.create_block(), b.create_block(), b.create_block());
+            let r = b.append_block_param(on, I64);
+            let odd = b.ins().band_imm(v, 1);
+            b.ins().brif(odd, rare, &[], usual, &[]);
+            b.switch_to_block(usual);
+            let call = b.ins().call(callee, &[v]);
+            let w = b.inst_results(call)[0];
+            let w = b.ins().iadd_imm(w, k);
+            b.ins().jump(on, &[w]);
+            cold.push((rare, on, v));
+            b.switch_to_block(on);
+            v = b.ins().imul_imm(r, 3);
+        }
+        b.ins().return_(&[v]);
+        for (rare, on, v) in cold {
+            b.switch_to_block(rare);
+            let call = b.ins().call(callee, &[v]);
+            let w = b.inst_results(call)[0];
+            let w = b.ins().iadd_imm(w, 7);
+            b.ins().jump(on, &[w]);
+        }
+    });
+    for x in [0, 1, 2, 5, -3, 1 << 20] {
+        let mut v: i64 = x;
+        for k in 0..12 {
+            v = (2 * v + if v & 1 != 0 { 7 } else { k }).wrapping_mul(3);
+        }
+        assert_eq!((x, f(x)), (x, v));
+    }
+}

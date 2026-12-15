@@ -483,11 +483,13 @@ pub fn generate_in(
     // ends pass values between blocks: the variable and the index of the
     // block that reads it.
     let mut temps = Vec::new();
+    // Half the functions have dominators first in their layout.
+    let detours = g.rng.below(2) == 0;
     for (i, &blk) in blocks.iter().enumerate() {
         // Sometimes a detour: a block only this one jumps to, which goes on
         // as this one would, laid out before it. It reads this block's values,
         // defined after it in the layout, so it does not put dominators first.
-        let detour = (i > 0 && i < n - 1 && g.rng.below(6) == 0).then(|| {
+        let detour = (detours && i > 0 && i < n - 1 && g.rng.below(6) == 0).then(|| {
             let x = b.create_block();
             // Sometimes an unreachable block laid out before the detour,
             // jumping to it, to exercise dominance-order checks.
@@ -608,6 +610,26 @@ pub fn generate_in(
                 let c = b.use_var(counter);
                 let c = b.ins().iadd_imm(c, 1);
                 b.def_var(counter, c);
+                // Sometimes by a block of its own, whose jump goes back: it
+                // writes the head's parameters where they may have ended, and
+                // other values have their places.
+                let via = (g.rng.below(2) == 0).then(|| b.create_block());
+                if let Some(via) = via {
+                    let next_args = g.args(&mut b, next);
+                    let limit = 1 + g.rng.below(3) as i64;
+                    let more = b.ins().icmp_imm(IntCC::Ult, c, limit);
+                    b.ins().brif(more, via, &[], next, &next_args);
+                    b.switch_to_block(via);
+                    for _ in 0..g.rng.below(4) {
+                        g.inst(&mut b);
+                    }
+                    let back_args = g.args(&mut b, head);
+                    b.ins().jump(head, &back_args);
+                    if g.rng.below(3) == 0 {
+                        b.set_cold_block(via);
+                    }
+                    continue;
+                }
                 let back_args = if to_self {
                     g.rotated(&mut b, blk)
                 } else {

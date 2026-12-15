@@ -1713,13 +1713,17 @@ impl Codegen {
                 next_call += 1;
             }
             let mut crosses = self.calls.get(next_call).is_some_and(|&c| c < hi);
-            if crosses && f.value_type(v) == Type::F64 {
-                crosses = self.live_across_calls(f, v, next_call, hi);
-            }
-            if self.slot_only[v.index()]
-                || (!self.try_calls.is_empty() && inside(&self.try_calls, lo, hi))
-                || f.value_type(v) == Type::F64 && crosses
+            let mut crosses_try = !self.try_calls.is_empty() && inside(&self.try_calls, lo, hi);
+            // The interval may hold calls on ways where the value is not
+            // needed any more. (Not a `try_call`: it is not in `calls`.)
+            if crosses
+                && !self.slot_only[v.index()]
+                && !self.live_across_calls(f, v, next_call, (lo, hi))
             {
+                crosses = false;
+                crosses_try = crosses_try && self.holds_try_call(lo, hi);
+            }
+            if self.slot_only[v.index()] || crosses_try || f.value_type(v) == Type::F64 && crosses {
                 unplaced.push(v.index() as u32);
                 continue;
             }
@@ -1927,14 +1931,20 @@ impl Codegen {
     /// Whether `v` is actually live strictly after any call in `self.calls[first_call..]`
     /// with ordinal `< hi`. Avoids spilling values across calls in disjoint cold exits,
     /// with a fixed instruction budget so large functions stay linear-time.
-    fn live_across_calls(&mut self, f: &Function, v: Value, first_call: usize, hi: u32) -> bool {
+    fn live_across_calls(
+        &mut self,
+        f: &Function,
+        v: Value,
+        first_call: usize,
+        (lo, hi): (u32, u32),
+    ) -> bool {
         let mut budget = 128u32;
         let mut idx = first_call;
         while let Some(&c) = self.calls.get(idx)
             && c < hi
         {
             let (call_block, call_pos) = self.call_sites[idx];
-            if self.live_after_call(f, v, call_block, call_pos as usize, &mut budget) {
+            if self.live_after_call(f, v, (call_block, call_pos as usize), (lo, hi), &mut budget) {
                 return true;
             }
             idx += 1;
@@ -1942,12 +1952,22 @@ impl Codegen {
         false
     }
 
+    /// Whether a `try_call` is inside `lo..hi`: one of `try_calls` that is not
+    /// in `calls`, where those with the internal convention are too.
+    fn holds_try_call(&self, lo: u32, hi: u32) -> bool {
+        let k = self.try_calls.partition_point(|&c| c <= lo);
+        self.try_calls[k..]
+            .iter()
+            .take_while(|&&c| c < hi)
+            .any(|c| self.calls.binary_search(c).is_err())
+    }
+
     fn live_after_call(
         &mut self,
         f: &Function,
         v: Value,
-        call_block: Block,
-        call_pos: usize,
+        (call_block, call_pos): (Block, usize),
+        (lo, hi): (u32, u32),
         budget: &mut u32,
     ) -> bool {
         let def = f.value_def(v);
@@ -1996,6 +2016,11 @@ impl Codegen {
             }
             self.visited[b.index()] = stamp;
             let b_insts = f.block_insts(b);
+            // Not live past the end of its interval, nor before its start.
+            let start = self.block_start[b.index()];
+            if start > hi || start + (b_insts.len() as u32) < lo {
+                continue;
+            }
             match def {
                 ValueDef::Param(def_b, _) if b == def_b => continue,
                 ValueDef::Result(def_i, _) if b_insts.contains(&def_i) => continue,

@@ -130,6 +130,12 @@ Measured: the host's benchmarks run 7.4% fewer instructions, all 65 fewer (`nest
 
 The same run of 100,000 cases found an older bug: `x & c` compared with 0, with `x` a constant defined in a block laid out later, read a place `x` does not have.
 
+**Done: integers past calls on other ways (2026-12-15).** An interval is one range in layout order, so it may hold calls the value is not live across: those of a slow path that goes elsewhere, or that comes back with another value for a block parameter. An integer with such an interval took a callee-saved register, or a slot where the calls have the internal convention, which keeps no register. For doubles `live_across_calls` already looked: from each call in the interval, it searches the blocks reached for a use. Now integers are asked the same. The search leaves out blocks outside the value's interval, where it cannot be live; without that, a shared exit used up its budget (128 instructions a value), and the answer was "live".
+
+Measured: the host's 65 benchmarks run 0.75% fewer instructions (the best −8.5%, the worst +0.2%), with 1.7% less code; one whose loop gets its values back in registers takes 17% fewer cycles. Compiling our random functions takes 5 to 8% longer. The generator's 50,000 cases pass; with the search answering "not live" always, seven tests of `run.rs` fail. The generator now also makes functions whose dominators come first in the layout half of the time, and loops closed by a block of their own.
+
+Tried first and not kept: not counting a jump back to a block as a write of its parameters. It is sound, but the host's cold blocks are laid out before the block they go to, so it changed nothing there.
+
 **Done: unused results, and results in their registers (2026-12-11).** Asked for after the step above left 64-bit constants and moves through `rax`. The constants proved to be 0.8% of the instructions the host's benchmarks run, nearly all in the host's own float conversions, so they were left alone. What was done instead:
 
 - A result with a register is always computed in it. Before, one that only the next instruction read went to `rax`, which saved writing a slot but cost a move back when the next result had a register. Only values without a register go through `rax` now.
