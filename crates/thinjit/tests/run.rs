@@ -2,7 +2,8 @@
 
 use Type::*;
 use thinjit::{
-    CallConv, FloatCC, FuncId, Function, FunctionBuilder, IntCC, Module, Signature, Type, Value,
+    CallConv, FloatCC, FuncId, Function, FunctionBuilder, IntCC, Module, RETURN_ADDRESS_AT,
+    Signature, Type, Value,
 };
 
 /// Builds a function with `body`, which gets the builder and the entry block's
@@ -1478,23 +1479,31 @@ mod unwinding {
         static RAISED: Cell<i64> = const { Cell::new(0) };
     }
 
-    /// Raises `value` from the compiled frame whose frame pointer is `fp`.
+    /// Raises `value` from the frame of a `SystemV` function, whose frame
+    /// pointer is `fp`.
     extern "C" fn raise(fp: usize, value: i64) -> i64 {
+        raise_from(fp + 8, value)
+    }
+
+    /// As `raise`, from an internal function's.
+    extern "C" fn raise_internal(fp: usize, value: i64) -> i64 {
+        raise_from(fp + RETURN_ADDRESS_AT as usize, value)
+    }
+
+    /// Raises `value` from the compiled frame whose return address is at `at`.
+    fn raise_from(mut at: usize, value: i64) -> i64 {
         RAISED.with(|r| r.set(value));
         let module = unsafe { &*MODULE.with(|m| m.get()) };
-        let mut fp = fp;
         loop {
-            // SAFETY: `fp` is a compiled frame's frame pointer; its return
-            // address is above.
-            let ret = unsafe { *((fp + 8) as *const usize) };
-            let size = module.frame_size_at(ret).expect("called by compiled code");
-            let caller_fp = fp + size as usize;
+            // SAFETY: where a live compiled frame keeps its return address.
+            let ret = unsafe { *(at as *const usize) };
+            let caller = module.frame_at(ret).expect("called by compiled code");
+            at += caller.size as usize;
             if let Some(pad) = module.landing_pad(ret) {
-                // SAFETY: the pad belongs to the frame `caller_fp`, which is live:
-                // it is the caller of a frame being unwound.
-                unsafe { resume(caller_fp, pad) }
+                // SAFETY: the pad belongs to the frame of the caller, which is
+                // live, with that frame pointer.
+                unsafe { resume(at - caller.return_at as usize, pad) }
             }
-            fp = caller_fp;
         }
     }
 
@@ -1643,7 +1652,7 @@ mod unwinding {
         let raise_id = m.declare_extern(
             "raise",
             Signature::new(&[I64, I64], &[I64]),
-            raise as *const u8,
+            raise_internal as *const u8,
         );
         // down(ctx, at): counts itself in ctx[0]; at[0] is its argument, 0 to
         // end and raise if ctx[1], else it calls itself with one less, from
@@ -2543,6 +2552,29 @@ mod listing {
             assert_eq!((slot, code.frame_size() % 16), (slot, 0));
             assert_eq!((slot, sub >= slot), (slot, true));
         }
+    }
+
+    /// An internal function's frame holds its return address and its slots,
+    /// the calls from it at a multiple of 16; on x86-64, nothing else.
+    #[test]
+    fn internal_frames_are_no_larger_than_needed() {
+        let size = |slot: u32| {
+            let sig = Signature::new(&[], &[I64]).with_call_conv(CallConv::Internal);
+            let mut func = Function::new("f", sig);
+            let mut b = FunctionBuilder::new(&mut func);
+            let entry = b.create_block();
+            b.switch_to_block(entry);
+            let ss = b.create_frame_slot(slot);
+            let at = b.ins().stack_addr(ss, 0);
+            b.ins().return_(&[at]);
+            let code = Compiler::new().compile(&func).unwrap();
+            assert_eq!(code.frame().return_at, RETURN_ADDRESS_AT);
+            (code.frame_size(), code.frame_size() % 16)
+        };
+        // (With 8 bytes for what it returns.)
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!([0, 8, 16, 24, 32].map(|s| size(s).0), [16, 32, 32, 48, 48]);
+        assert_eq!([0, 8, 16, 24, 32].map(|s| size(s).1), [0; 5]);
     }
 
     #[test]
@@ -3681,8 +3713,8 @@ fn the_frame_pointer_after_an_internal_call() {
         // SAFETY: `top` is SystemV `(i64) -> i64` and `m` outlives the call.
         let top: extern "C" fn(i64) -> i64 =
             unsafe { std::mem::transmute(m.get_function(ids[2].0).unwrap()) };
-        assert_eq!(m.frame_size_at(0), None);
-        assert_eq!(m.frame_size_at(usize::MAX), None);
+        assert_eq!(m.frame_at(0), None);
+        assert_eq!(m.frame_at(usize::MAX), None);
         // Each function with a slot adds its own argument.
         let kept = |size, x| if size > 0 { x } else { 0 };
         let want = 12 + kept(inner, 12) + kept(outer, 11) + kept(outer, 10);

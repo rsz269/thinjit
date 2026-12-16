@@ -593,9 +593,10 @@ pub enum InstData {
         callee: Value,
         args: ValueList,
     },
-    /// The current function's frame pointer: the address where the caller's
-    /// frame pointer is saved, with the return address above it. Frame pointers
-    /// are always kept, so a chain of them can be walked.
+    /// The current function's frame pointer: what its frame is right under. The
+    /// return address is above it, by `RETURN_ADDRESS_AT` in an internal
+    /// function, whether or not a register keeps the frame pointer; from
+    /// there a stack can be walked (`Module::landing_pad`).
     GetFramePointer,
     /// The current stack pointer.
     GetStackPointer,

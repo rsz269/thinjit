@@ -601,7 +601,8 @@ impl Codegen {
                 out.callees.push((fref.id, fref.sig.clone()));
             }
         }
-        out.frame_size = 16 + self.frame as u32;
+        out.frame.return_at = 8;
+        out.frame.size = 16 + self.frame as u32;
         Ok(())
     }
 

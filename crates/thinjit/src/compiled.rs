@@ -36,6 +36,22 @@ pub struct SrcSpan {
     pub loc: SourceLoc,
 }
 
+/// The frame of a function on the native stack.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Frame {
+    /// The bytes a call of the function takes, from the return address to the
+    /// end of what its prologue reserves. They stay the same until it returns:
+    /// nothing is pushed for calls it makes.
+    pub size: u32,
+    /// How far above its frame pointer (`get_frame_pointer`) its return address
+    /// is: `RETURN_ADDRESS_AT` for an internal function, 8 for others.
+    pub return_at: u32,
+}
+
+/// `Frame::return_at` of an internal function: on x86-64 its frame pointer is
+/// where its return address is.
+pub const RETURN_ADDRESS_AT: u32 = if cfg!(target_arch = "x86_64") { 0 } else { 8 };
+
 /// A function's machine code, not yet installed in a module.
 #[derive(Clone, Debug, Default)]
 pub struct CompiledFunction {
@@ -49,7 +65,7 @@ pub struct CompiledFunction {
     pub(crate) data: Vec<(u32, u32)>,
     pub(crate) landing_pads: Vec<(u32, u32)>,
     pub(crate) internal_calls: Vec<(u32, SourceLoc)>,
-    pub(crate) frame_size: u32,
+    pub(crate) frame: Frame,
     pub(crate) entries: Vec<u32>,
     pub(crate) cold_start: Option<u32>,
 }
@@ -65,7 +81,7 @@ impl CompiledFunction {
         self.data.clear();
         self.landing_pads.clear();
         self.internal_calls.clear();
-        self.frame_size = 0;
+        self.frame = Frame::default();
         self.entries.clear();
         self.cold_start = None;
     }
@@ -91,11 +107,14 @@ impl CompiledFunction {
         &self.signature
     }
 
-    /// The bytes of native stack a call of the function takes, from the
-    /// return address to the end of what its prologue reserves. It stays the
-    /// same until it returns: nothing is pushed for calls it makes.
+    /// The bytes of native stack a call of the function takes (`Frame::size`).
     pub fn frame_size(&self) -> u32 {
-        self.frame_size
+        self.frame.size
+    }
+
+    /// The function's frame, for a walker of the stack.
+    pub fn frame(&self) -> Frame {
+        self.frame
     }
 
     /// The machine code. Calls of module functions hold zero as the callee's

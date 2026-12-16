@@ -54,9 +54,10 @@
 //! The frame: `push rbp; mov rbp, rsp; sub rsp, N`, then value slots, stack
 //! slots, a scratch area for branch arguments, and the callee-saved registers
 //! the function uses. An internal function (`CallConv::is_internal`) keeps no
-//! frame pointer: `sub rsp, N + 8`, the same frame with nothing in the place of
-//! `rbp`, addressed from `rsp`, and `add rsp, N + 8; ret`. A walker of the stack
-//! goes by the frames' sizes (`CompiledFunction::frame_size`). A `SystemV`
+//! frame pointer in a register: `sub rsp, N`, the frame addressed from `rsp`,
+//! and `add rsp, N; ret`. Its frame pointer is where its return address is,
+//! and its slots start right under that. A walker of the stack
+//! goes by the frames' sizes (`Module::frame_at`). A `SystemV`
 //! function that calls an internal one makes its own `rbp` again after it,
 //! `lea rbp, [rsp + N]`: an unwinder may have set it on the way.
 
@@ -442,8 +443,7 @@ impl Codegen {
         let frame = self.frame;
         let a = &mut self.asm;
         if self.no_rbp {
-            // With the place its caller's `rbp` would have.
-            a.alu_imm(true, Alu::Sub, RSP, frame + 8);
+            a.alu_imm(true, Alu::Sub, RSP, frame);
         } else {
             a.push_rbp();
             a.mov_rbp_rsp();
@@ -643,8 +643,9 @@ impl Codegen {
             out.entries.push(self.asm.offset(self.labels[b.index()]));
         }
         out.code.extend_from_slice(&self.asm.buf);
-        // The return address, the saved `rbp`, and the frame.
-        out.frame_size = 16 + self.frame as u32;
+        // The return address, the saved `rbp` if there is one, and the frame.
+        out.frame.return_at = if self.no_rbp { 0 } else { 8 };
+        out.frame.size = 8 + out.frame.return_at + self.frame as u32;
         // Spans of code by source location, neighbours with the same one merged.
         let end = self.asm.buf.len() as u32;
         for (n, &(start, loc)) in self.starts.iter().enumerate() {
@@ -2810,7 +2811,12 @@ impl Codegen {
         } else {
             None
         };
-        self.frame = ((size + 15) & !15) as i32;
+        // `rsp` is a multiple of 16 at the calls made from here: under the
+        // return address and `rbp`, or the return address alone.
+        self.frame = match self.no_rbp {
+            true => ((size + 7) & !15) as i32 + 8,
+            false => ((size + 15) & !15) as i32,
+        };
         Ok(())
     }
 
@@ -3537,7 +3543,7 @@ impl Codegen {
                     }
                 }
                 if f.signature.call_conv.is_internal() {
-                    self.asm.alu_imm(true, Alu::Add, RSP, self.frame + 8);
+                    self.asm.alu_imm(true, Alu::Add, RSP, self.frame);
                     self.asm.ret();
                 } else {
                     self.asm.leave_ret();

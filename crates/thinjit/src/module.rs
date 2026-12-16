@@ -60,7 +60,7 @@
 
 use crate::Error;
 use crate::arch::patch_call;
-use crate::compiled::{CompiledFunction, Compiler};
+use crate::compiled::{CompiledFunction, Compiler, Frame};
 use crate::ir::{FuncId, Function, Signature};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -128,9 +128,9 @@ pub struct Module {
     pads: BTreeMap<usize, usize>,
     /// The functions of pending code: where each starts and ends, as offsets in
     /// it, and its frame's size.
-    pending_frames: Vec<(usize, usize, u32)>,
+    pending_frames: Vec<(usize, usize, Frame)>,
     /// The finalized ones, by the address each starts at: the end, and the size.
-    frames: BTreeMap<usize, (usize, u32)>,
+    frames: BTreeMap<usize, (usize, Frame)>,
     regions: Vec<Region>,
     /// Address space near the host's code (`with_code_near`), if reserved.
     near: Option<Near>,
@@ -359,7 +359,7 @@ impl Module {
         self.pending_funcs.push((id, start));
         self.pending.extend_from_slice(&compiled.code);
         let end = self.pending.len();
-        self.pending_frames.push((start, end, compiled.frame_size));
+        self.pending_frames.push((start, end, compiled.frame));
         let mut pending = std::mem::take(&mut self.pending);
         let mut near = std::mem::take(&mut self.pending_near);
         self.relocate(compiled, &mut pending[start..], |offset, callee| {
@@ -427,8 +427,8 @@ impl Module {
         for &(ret, pad) in &self.pending_pads {
             self.pads.insert(base + ret, base + pad);
         }
-        for (start, end, size) in self.pending_frames.drain(..) {
-            self.frames.insert(base + start, (base + end, size));
+        for (start, end, frame) in self.pending_frames.drain(..) {
+            self.frames.insert(base + start, (base + end, frame));
         }
         for (id, offset, site) in self.pending_links.drain(..) {
             self.decls[id.index()].sites.push((base + offset, site));
@@ -506,23 +506,23 @@ impl Module {
     /// `return_address` belongs to, if that call is a `try_call` of finalized
     /// code: the address of its landing pad.
     ///
-    /// The unwinder walks frames: in one whose frame pointer is `fp`
-    /// (`get_frame_pointer`), the return address is at `fp + 8`, and the frame
-    /// pointer of the caller, if it is compiled code, is `fp` plus the size of
-    /// the caller's frame (`frame_size_at` the return address). To resume at a pad found for the return address in
-    /// frame `fp`, it sets `rbp` (`x29`) to the caller's frame pointer and jumps
-    /// to the pad. The pad sets `rsp` itself;
-    /// every other register is clobbered.
+    /// The unwinder walks from return address to return address: that of the
+    /// caller, if it is compiled code, is kept `size` bytes above the callee's,
+    /// with `size` from the caller's `Frame` (`frame_at` the callee's return
+    /// address), and a function's frame pointer (`get_frame_pointer`) is
+    /// `return_at` bytes under where its return address is. To resume at a pad
+    /// found for a return address, it sets `rbp` (`x29`) to the frame pointer
+    /// of the caller that has the pad and jumps to it. The pad sets `rsp`
+    /// itself; every other register is clobbered.
     pub fn landing_pad(&self, return_address: usize) -> Option<usize> {
         self.pads.get(&return_address).copied()
     }
 
-    /// The size of the frame (`CompiledFunction::frame_size`) of the finalized
-    /// function whose code `address`, a return address say, is in; `None` if it
-    /// is in none.
-    pub fn frame_size_at(&self, address: usize) -> Option<u32> {
-        let (_, &(end, size)) = self.frames.range(..=address).next_back()?;
-        (address < end).then_some(size)
+    /// The frame of the finalized function whose code `address`, a return
+    /// address say, is in; `None` if it is in none.
+    pub fn frame_at(&self, address: usize) -> Option<Frame> {
+        let (_, &(end, frame)) = self.frames.range(..=address).next_back()?;
+        (address < end).then_some(frame)
     }
 }
 
