@@ -238,7 +238,9 @@ pub struct Codegen {
     /// function as `last` counts, its block and its place there.
     ord: u32,
     block: Option<Block>,
-    block_returns: bool,
+    /// The value the function returns right after the block's other code
+    /// (`returned`).
+    returned: Option<Value>,
     pos: usize,
     /// An instruction handled earlier (a paired division or an empty
     /// jump that passes flags to the next block).
@@ -545,8 +547,9 @@ impl Codegen {
                 .copied()
                 .find(|b| self.goto[b.index()] == *b);
             self.asm.bind(self.labels[block.index()]);
-            // Reached from elsewhere: nothing known about `rax`.
-            self.rax = None;
+            // Reached from elsewhere: nothing known about `rax`, unless the
+            // block before left in it what this one returns (`returned`).
+            self.rax = self.returned.filter(|&v| self.only_rax == Some(v));
             self.zero_flags = None;
             // An entry of its own: its prologue.
             if i > 0
@@ -561,9 +564,7 @@ impl Codegen {
             }
             let insts = func.block_insts(block);
             self.block = Some(block);
-            self.block_returns = insts
-                .last()
-                .is_some_and(|&i| matches!(func.inst(i), InstData::Return { .. }));
+            self.returned = self.returned(func, insts, next);
             self.ord = self.block_start[block.index()] + 1; // the block's start
             for (k, &inst) in insts.iter().enumerate() {
                 self.pos = k;
@@ -2144,6 +2145,44 @@ impl Codegen {
         self.rax = Some(r);
     }
 
+    /// The value the function returns right after the code of the block of
+    /// `insts`: by the `return` that ends the block, or, where it ends in a jump,
+    /// by one that is all the code of the block it goes to, if that is the
+    /// `next` in the code. A value defined in the first block has no other way
+    /// to the second, as a definition dominates its uses.
+    fn returned(&self, f: &Function, insts: &[Inst], next: Option<Block>) -> Option<Value> {
+        let mut last = *insts.last()?;
+        if let InstData::Jump { dest } = f.inst(last)
+            && dest.args.is_empty()
+            && Some(self.goto[dest.block.index()]) == next
+        {
+            last = *(f.block_insts(next?).iter()).find(|i| !self.no_code[i.index()])?;
+        }
+        match f.inst(last) {
+            InstData::Return { args } => f.list(*args).first().copied(),
+            _ => None,
+        }
+    }
+
+    /// Whether `r`, a result of the instruction being emitted, is best computed
+    /// in `rax`, though it has a register: the function returns it next, or
+    /// returns next what the next instruction makes of it, read from `rax`.
+    fn to_return(&self, f: &Function, r: Value) -> bool {
+        if self.uses[r.index()] != 1 {
+            return false;
+        }
+        let Some((next, _)) = self.next_code(f) else {
+            return false;
+        };
+        if self.returned == Some(r) {
+            return matches!(
+                f.inst(next),
+                InstData::Return { .. } | InstData::Jump { .. }
+            );
+        }
+        f.inst_results(next).first().copied() == self.returned && self.unread(f, r, false)
+    }
+
     /// Where to compute `r`, a result of the instruction being emitted: in its
     /// register if it has one, else in `rax`; and whether the next instruction
     /// takes it from there (`unread`), so that it needs no slot written. A
@@ -2152,12 +2191,7 @@ impl Codegen {
     fn target(&self, f: &Function, r: Value) -> (Gpr, bool) {
         match self.reg_of(r) {
             Some(g) => {
-                if self.block_returns
-                    && self.uses[r.index()] == 1
-                    && self.span[r.index()].home < SHARED
-                    && let Some((next, _)) = self.next_code(f)
-                    && matches!(f.inst(next), InstData::Return { args } if f.list(*args) == [r])
-                {
+                if self.returned.is_some() && self.to_return(f, r) {
                     (RAX, true)
                 } else {
                     (g, false)

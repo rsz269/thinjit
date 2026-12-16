@@ -667,6 +667,46 @@ fn flags_do_not_reach_a_loop_head_through_a_block_left_out() {
     }
 }
 
+/// What a function returns is computed in `rax`, also where the `return` is in
+/// a block of its own, after blocks with only a jump; but not where another way
+/// goes to that block, or the value is used again.
+#[test]
+fn returning_from_a_block_of_its_own() {
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        let (mid, out) = (b.create_block(), b.create_block());
+        let x = b.ins().imul(p[0], p[1]);
+        let y = b.ins().ishl_imm(x, 1);
+        b.ins().jump(mid, &[]);
+        b.switch_to_block(mid);
+        b.ins().jump(out, &[]);
+        b.switch_to_block(out);
+        b.ins().return_(&[y]);
+    });
+    let g = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        let (low, high, out) = (b.create_block(), b.create_block(), b.create_block());
+        let x = b.ins().iadd(p[0], p[1]);
+        b.ins().brif(p[0], high, &[], low, &[]);
+        b.switch_to_block(high);
+        let y = b.ins().imul(x, p[1]);
+        b.ins().jump(out, &[]);
+        b.switch_to_block(out);
+        let z = b.ins().isub(y, x);
+        b.ins().return_(&[z]);
+        b.switch_to_block(low);
+        b.ins().return_(&[x]);
+    });
+    for (x, y) in [(3, 5), (0, 7), (-4, 9), (i64::MAX, 2)] {
+        let s = x.wrapping_add(y);
+        let want = match x {
+            0 => s,
+            _ => s.wrapping_mul(y).wrapping_sub(s),
+        };
+        let twice = x.wrapping_mul(y).wrapping_mul(2);
+        assert_eq!((x, y, f(x, y), g(x, y)), (x, y, twice, want));
+    }
+}
+
 /// A float computed in `rax` and returned at once is still returned in `xmm0`.
 #[test]
 fn returning_a_float_made_just_before() {
