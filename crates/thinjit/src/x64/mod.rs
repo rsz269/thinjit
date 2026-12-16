@@ -53,10 +53,12 @@
 //!
 //! The frame: `push rbp; mov rbp, rsp; sub rsp, N`, then value slots, stack
 //! slots, a scratch area for branch arguments, and the callee-saved registers
-//! the function uses. Frame pointers are always kept, for debuggers, profilers
-//! and a front end's own stack walker. A `CallConv::Internal` function leaves
-//! its caller's `rbp` in its frame and does not read it back on returning
-//! (`add rsp, N + 8; ret`): the caller makes it again, `lea rbp, [rsp + N]`.
+//! the function uses. An internal function (`CallConv::is_internal`) keeps no
+//! frame pointer: `sub rsp, N + 8`, the same frame with nothing in the place of
+//! `rbp`, addressed from `rsp`, and `add rsp, N + 8; ret`. A walker of the stack
+//! goes by the frames' sizes (`CompiledFunction::frame_size`). A `SystemV`
+//! function that calls an internal one makes its own `rbp` again after it,
+//! `lea rbp, [rsp + N]`: an unwinder may have set it on the way.
 
 pub(crate) mod asm;
 
@@ -166,6 +168,8 @@ pub struct Codegen {
     /// For each value defined by an `iconst` whose slot would hold a 32-bit
     /// signed number: that number. Such values have no slot.
     konst: Vec<Option<i32>>,
+    /// Whether the function keeps no frame pointer: an internal one.
+    no_rbp: bool,
     /// Each value's slot, as an offset from `rbp`.
     disp: Vec<i32>,
     /// Each value's positions and interval, together so that a value's are
@@ -395,6 +399,17 @@ fn float_cond(cc: FloatCC) -> Option<Cond> {
     }
 }
 
+/// What is at `$disp` from the frame pointer, as a memory operand: from `rsp`
+/// where the function keeps no `rbp`.
+macro_rules! frame_at {
+    ($me:expr, $disp:expr) => {
+        match $me.no_rbp {
+            true => mem(RSP, $me.frame + $disp),
+            false => mem(RBP, $disp),
+        }
+    };
+}
+
 /// The slot of value `$v` (`Codegen::disp`), as a memory operand. A macro, so
 /// that it borrows only that field while `self.asm` is borrowed.
 macro_rules! slot {
@@ -403,7 +418,7 @@ macro_rules! slot {
             $me.xreg[$v.index()] == NO_REG,
             "a double in a register has no slot"
         );
-        mem(RBP, $me.disp[$v.index()])
+        frame_at!($me, $me.disp[$v.index()])
     }};
 }
 
@@ -426,14 +441,19 @@ impl Codegen {
     fn prologue(&mut self, func: &Function, entry: Block, sig: &Signature) -> Result<(), Error> {
         let frame = self.frame;
         let a = &mut self.asm;
-        a.push_rbp();
-        a.mov_rbp_rsp();
-        if frame > 0 {
-            a.alu_imm(true, Alu::Sub, RSP, frame);
+        if self.no_rbp {
+            // With the place its caller's `rbp` would have.
+            a.alu_imm(true, Alu::Sub, RSP, frame + 8);
+        } else {
+            a.push_rbp();
+            a.mov_rbp_rsp();
+            if frame > 0 {
+                a.alu_imm(true, Alu::Sub, RSP, frame);
+            }
         }
         if let Some(disp) = self.saved_disp {
             for (k, &r) in self.saved.iter().enumerate() {
-                a.store64(mem(RBP, disp + 8 * k as i32), r);
+                a.store64(frame_at!(self, disp + 8 * k as i32), r);
             }
         }
         for &ss in func.zeroed_stack_slots() {
@@ -456,7 +476,7 @@ impl Codegen {
             let size = func.stack_slot_size(ss) as i32;
             for k in (0..size).step_by(8) {
                 self.asm
-                    .mov_imm32(true, mem(RBP, self.slot_disp[ss.index()] + k), 0);
+                    .mov_imm32(true, frame_at!(self, self.slot_disp[ss.index()] + k), 0);
             }
         }
         // The entry's parameters: an entry besides the first has no
@@ -511,6 +531,7 @@ impl Codegen {
                 func.name
             )));
         }
+        self.no_rbp = func.signature.call_conv.is_internal();
         self.skip = None;
         self.only_rax = None;
         self.zero_flags = None;
@@ -1680,11 +1701,18 @@ impl Codegen {
         for &v in &order {
             let v = Value::new(v as usize);
             // The frame pointer is in its own register throughout.
-            if let ValueDef::Result(i, _) = f.value_def(v)
-                && matches!(f.inst(i), InstData::GetFramePointer)
-            {
-                self.reg[v.index()] = RBP.0;
-                continue;
+            if let ValueDef::Result(i, _) = f.value_def(v) {
+                match f.inst(i) {
+                    InstData::GetFramePointer if !self.no_rbp => {
+                        self.reg[v.index()] = RBP.0;
+                        continue;
+                    }
+                    InstData::GetStackPointer => {
+                        self.reg[v.index()] = RSP.0;
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             // Never used, a constant, or already in a register: the pinned
             // parameter, and what `alias_variables` placed.
@@ -2476,7 +2504,7 @@ impl Codegen {
     fn save_pins(&mut self) {
         for (k, r) in PINS.into_iter().enumerate() {
             if self.pinned[k].is_some() {
-                self.asm.store64(mem(RBP, self.pinned_disp[k]), r);
+                self.asm.store64(frame_at!(self, self.pinned_disp[k]), r);
             }
         }
     }
@@ -2492,7 +2520,7 @@ impl Codegen {
 
     /// Reads pinned parameter `k` from its slot into `r`.
     fn load_pin(&mut self, r: Gpr, k: usize) {
-        self.asm.load64(r, mem(RBP, self.pinned_disp[k]));
+        self.asm.load64(r, frame_at!(self, self.pinned_disp[k]));
     }
 
     /// Puts pinned parameter `k` in `rax`, though `pass_pins` has been.
@@ -2525,13 +2553,14 @@ impl Codegen {
         }
     }
 
-    /// After a call: `rbp`, the pinned parameter, if the call clobbers it, and
-    /// the variables `live` it clobbers come back. `rbp` is made from `rsp`,
-    /// which is where it was before the call: reading it back from where the
-    /// callee saved it made each call wait for the one before.
+    /// After a call: `rbp`, if the function keeps one, the pinned parameter, if
+    /// the call clobbers it, and the variables `live` it clobbers come back.
+    /// `rbp` is made from `rsp`, which is where it was before the call.
     fn after_call(&mut self, conv: CallConv, live: u8) {
         if conv.is_internal() {
-            self.asm.lea(true, RBP, mem(RSP, self.frame));
+            if !self.no_rbp {
+                self.asm.lea(true, RBP, mem(RSP, self.frame));
+            }
             let (lost, step) = self.lost;
             if step != 0 {
                 self.asm.alu_imm(true, Alu::Sub, R15, step);
@@ -2572,7 +2601,7 @@ impl Codegen {
             let bit = m.trailing_zeros() as usize;
             m &= m - 1;
             let k = self.var_slot_of[bit] as usize;
-            let at = mem(RBP, self.slot_disp[k]);
+            let at = frame_at!(self, self.slot_disp[k]);
             match (bit < 3, store) {
                 (true, true) => self.asm.store64(at, Gpr(self.var_reg[k])),
                 (true, false) => self.asm.load64(Gpr(self.var_reg[k]), at),
@@ -3075,7 +3104,7 @@ impl Codegen {
                 self.flags = flags;
                 self.zero_flags = zero_flags;
                 let m = if let Some((slot, off)) = stack_addr_fold(f, addr, offset) {
-                    mem(RBP, self.slot_disp[slot.index()] + off)
+                    frame_at!(self, self.slot_disp[slot.index()] + off)
                 } else {
                     match self.folded_addr(f, addr, offset) {
                         FoldedAddr::Base(base, disp) => mem(self.reg_for(base, RCX), disp),
@@ -3134,7 +3163,7 @@ impl Codegen {
                 offset,
             } => {
                 if let Some((slot, off)) = stack_addr_fold(f, addr, offset) {
-                    let m = mem(RBP, self.slot_disp[slot.index()] + off);
+                    let m = frame_at!(self, self.slot_disp[slot.index()] + off);
                     if let Some(x) = self.xreg_of(value) {
                         self.asm.movsd_store(m, x);
                         self.rax = self.avail;
@@ -3215,8 +3244,11 @@ impl Codegen {
             }
             InstData::StackAddr { slot: ss, offset } => {
                 let (d, unread) = self.target(f, result());
-                self.asm
-                    .lea(true, d, mem(RBP, self.slot_disp[ss.index()] + offset));
+                self.asm.lea(
+                    true,
+                    d,
+                    frame_at!(self, self.slot_disp[ss.index()] + offset),
+                );
                 self.done(result(), d, unread);
             }
             InstData::StackLoad {
@@ -3248,7 +3280,7 @@ impl Codegen {
                     self.rax = self.avail;
                     return Ok(());
                 }
-                let at = mem(RBP, self.slot_disp[ss.index()] + offset);
+                let at = frame_at!(self, self.slot_disp[ss.index()] + offset);
                 if let Some(x) = self.xreg_of(result()) {
                     self.asm.movsd_load(x, at);
                     self.rax = self.avail;
@@ -3281,7 +3313,7 @@ impl Codegen {
                     self.rax = self.avail;
                     return Ok(());
                 }
-                let at = mem(RBP, self.slot_disp[ss.index()] + offset);
+                let at = frame_at!(self, self.slot_disp[ss.index()] + offset);
                 if let Some(x) = self.xreg_of(value) {
                     self.asm.movsd_store(at, x);
                     self.rax = self.avail;
@@ -3373,6 +3405,11 @@ impl Codegen {
                 });
                 a.load64(RAX, mem(RAX, 0));
                 self.put(f, r);
+            }
+            InstData::GetFramePointer if self.no_rbp => {
+                let (d, unread) = self.target(f, result());
+                self.asm.lea(true, d, mem(RSP, self.frame));
+                self.done(result(), d, unread);
             }
             InstData::GetFramePointer => self.def(result(), RBP),
             InstData::GetStackPointer => self.def(result(), RSP),
@@ -3496,12 +3533,10 @@ impl Codegen {
                 }
                 if let Some(disp) = self.saved_disp {
                     for (k, &r) in self.saved.iter().enumerate() {
-                        self.asm.load64(r, mem(RBP, disp + 8 * k as i32));
+                        self.asm.load64(r, frame_at!(self, disp + 8 * k as i32));
                     }
                 }
                 if f.signature.call_conv.is_internal() {
-                    // The caller's `rbp` is not read back: the caller makes it
-                    // from `rsp` (`after_call`).
                     self.asm.alu_imm(true, Alu::Add, RSP, self.frame + 8);
                     self.asm.ret();
                 } else {
@@ -4217,13 +4252,13 @@ impl Codegen {
         if args.len() > 16 {
             for (n, (&x, &p)) in args.iter().zip(params).enumerate() {
                 if self.uses[p.index()] != 0 {
-                    self.move_to(mem(RBP, self.scratch_disp + 8 * n as i32), x);
+                    self.move_to(frame_at!(self, self.scratch_disp + 8 * n as i32), x);
                 }
             }
             for (n, &p) in params.iter().enumerate() {
                 if self.uses[p.index()] != 0 {
                     self.asm
-                        .load64(RAX, mem(RBP, self.scratch_disp + 8 * n as i32));
+                        .load64(RAX, frame_at!(self, self.scratch_disp + 8 * n as i32));
                     self.avail = None;
                     self.def(p, RAX);
                 }
@@ -4258,7 +4293,7 @@ impl Codegen {
         }
         let emit = |a: &mut Asm, src: Loc, dst: Loc| match (src, dst) {
             (Loc::Imm(c), Loc::Gpr(d)) => a.mov_imm32(true, d, c),
-            (Loc::Imm(c), Loc::Slot(d)) => a.mov_imm32(true, mem(RBP, d), c),
+            (Loc::Imm(c), Loc::Slot(d)) => a.mov_imm32(true, frame_at!(self, d), c),
             (Loc::Imm(c), Loc::Xmm(d)) => {
                 if c == 0 {
                     a.xorps(d, d);
@@ -4268,17 +4303,17 @@ impl Codegen {
                 }
             }
             (Loc::Gpr(s), Loc::Gpr(d)) => a.mov_load(Size::S64, d, s),
-            (Loc::Gpr(s), Loc::Slot(d)) => a.store64(mem(RBP, d), s),
+            (Loc::Gpr(s), Loc::Slot(d)) => a.store64(frame_at!(self, d), s),
             (Loc::Gpr(s), Loc::Xmm(d)) => a.movq_to_xmm(d, s),
             (Loc::Xmm(s), Loc::Xmm(d)) => a.movaps(d, s),
-            (Loc::Xmm(s), Loc::Slot(d)) => a.movsd_store(mem(RBP, d), s),
+            (Loc::Xmm(s), Loc::Slot(d)) => a.movsd_store(frame_at!(self, d), s),
             (Loc::Xmm(s), Loc::Gpr(d)) => a.movq_from_xmm(d, s),
-            (Loc::Slot(s), Loc::Gpr(d)) => a.load64(d, mem(RBP, s)),
-            (Loc::Slot(s), Loc::Xmm(d)) => a.movsd_load(d, mem(RBP, s)),
+            (Loc::Slot(s), Loc::Gpr(d)) => a.load64(d, frame_at!(self, s)),
+            (Loc::Slot(s), Loc::Xmm(d)) => a.movsd_load(d, frame_at!(self, s)),
             (Loc::Slot(s), Loc::Slot(d)) => {
                 // `xmm0` is never a GPR or slot cycle-breaker.
-                a.movsd_load(XMM0, mem(RBP, s));
-                a.movsd_store(mem(RBP, d), XMM0);
+                a.movsd_load(XMM0, frame_at!(self, s));
+                a.movsd_store(frame_at!(self, d), XMM0);
             }
             (_, Loc::Imm(_)) => unreachable!("destination is never an immediate"),
         };
@@ -4435,14 +4470,14 @@ impl Codegen {
         } else {
             if returns == 1 {
                 if sig.returns[0] == Type::F64 {
-                    self.asm.movsd_store(mem(RBP, self.ret_disp), XMM0);
+                    self.asm.movsd_store(frame_at!(self, self.ret_disp), XMM0);
                 } else {
-                    self.asm.store64(mem(RBP, self.ret_disp), RAX);
+                    self.asm.store64(frame_at!(self, self.ret_disp), RAX);
                 }
             }
             self.moves(args, &params[returns..]);
             if returns == 1 {
-                self.asm.load64(RAX, mem(RBP, self.ret_disp));
+                self.asm.load64(RAX, frame_at!(self, self.ret_disp));
                 self.avail = None;
                 self.def(params[0], RAX);
             }

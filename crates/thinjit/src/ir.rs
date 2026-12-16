@@ -196,8 +196,8 @@ pub enum CallConv {
     /// An internal convention for functions called only from thinjit code:
     /// no register is callee-saved, so callees save nothing in their prologue
     /// or epilogue (even with `try_call`), while callers treat the call as
-    /// clobbering every register. On x86-64 that includes `rbp`: the callee
-    /// saves it, for stack walkers, but returns with its own.
+    /// clobbering every register. On x86-64 they keep no frame pointer: a
+    /// stack walker goes by their frames' sizes (`Module::landing_pad`).
     Internal,
     /// As `Internal`, but for the first two parameters, integers, which every
     /// function of this convention has in registers throughout (as
@@ -935,7 +935,8 @@ impl Function {
         slot
     }
 
-    /// A stack slot that ends right under the frame pointer, at `[rbp - size]`
+    /// A stack slot that ends right under the frame pointer (`get_frame_pointer`,
+    /// whether or not a register keeps it), at `[fp - size]`
     /// with the size rounded up to 8 bytes, for what a front end that walks the
     /// native stack keeps in each frame. A function has one at most. What is
     /// written there is kept, whether or not the function reads it, where it is

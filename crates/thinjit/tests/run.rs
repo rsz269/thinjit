@@ -1466,8 +1466,8 @@ fn a_loop_head_parameter_read_before_its_block_in_layout() {
 }
 
 mod unwinding {
-    //! A minimal unwinder, as a runtime would write one: walk the frame
-    //! pointers from the raising frame to a call site with a landing pad, then
+    //! A minimal unwinder, as a runtime would write one: walk the frames, by
+    //! their sizes, from the raising frame to a call site with a landing pad, then
     //! resume there.
 
     use super::*;
@@ -1484,9 +1484,11 @@ mod unwinding {
         let module = unsafe { &*MODULE.with(|m| m.get()) };
         let mut fp = fp;
         loop {
-            // SAFETY: `fp` is a compiled frame's frame pointer; frames save
-            // their caller's frame pointer at `fp` and the return address above.
-            let (caller_fp, ret) = unsafe { (*(fp as *const usize), *((fp + 8) as *const usize)) };
+            // SAFETY: `fp` is a compiled frame's frame pointer; its return
+            // address is above.
+            let ret = unsafe { *((fp + 8) as *const usize) };
+            let size = module.frame_size_at(ret).expect("called by compiled code");
+            let caller_fp = fp + size as usize;
             if let Some(pad) = module.landing_pad(ret) {
                 // SAFETY: the pad belongs to the frame `caller_fp`, which is live:
                 // it is the caller of a frame being unwound.
@@ -3679,6 +3681,8 @@ fn the_frame_pointer_after_an_internal_call() {
         // SAFETY: `top` is SystemV `(i64) -> i64` and `m` outlives the call.
         let top: extern "C" fn(i64) -> i64 =
             unsafe { std::mem::transmute(m.get_function(ids[2].0).unwrap()) };
+        assert_eq!(m.frame_size_at(0), None);
+        assert_eq!(m.frame_size_at(usize::MAX), None);
         // Each function with a slot adds its own argument.
         let kept = |size, x| if size > 0 { x } else { 0 };
         let want = 12 + kept(inner, 12) + kept(outer, 11) + kept(outer, 10);
