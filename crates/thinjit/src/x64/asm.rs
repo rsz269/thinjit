@@ -217,7 +217,7 @@ impl Asm {
         }
     }
 
-    /// Pads with `int3` to a multiple of `n` bytes.
+    /// Pads with `int3` to a multiple of `n` bytes, where nothing runs into it.
     pub fn align(&mut self, n: usize) {
         while !self.buf.len().is_multiple_of(n) {
             self.byte(0xcc);
@@ -228,6 +228,28 @@ impl Asm {
     pub fn table_entry(&mut self, table: Label, target: Label) {
         self.entries.push((self.buf.len() as u32, table, target));
         self.i32(0);
+    }
+
+    /// Fills up to a multiple of `to` with no-ops, as few as there can be.
+    pub fn align_code(&mut self, to: usize) {
+        // The forms Intel's manual recommends, of 1 to 9 bytes.
+        const NOPS: [&[u8]; 9] = [
+            &[0x90],
+            &[0x66, 0x90],
+            &[0x0f, 0x1f, 0x00],
+            &[0x0f, 0x1f, 0x40, 0],
+            &[0x0f, 0x1f, 0x44, 0, 0],
+            &[0x66, 0x0f, 0x1f, 0x44, 0, 0],
+            &[0x0f, 0x1f, 0x80, 0, 0, 0, 0],
+            &[0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0],
+            &[0x66, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0],
+        ];
+        let mut left = self.buf.len().next_multiple_of(to) - self.buf.len();
+        while left > 0 {
+            let nop = NOPS[left.min(NOPS.len()) - 1];
+            self.buf.extend_from_slice(nop);
+            left -= nop.len();
+        }
     }
 
     fn byte(&mut self, b: u8) {

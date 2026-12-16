@@ -64,7 +64,7 @@
 pub(crate) mod asm;
 
 use crate::Error;
-use crate::compiled::{CompiledFunction, Reloc, SrcSpan};
+use crate::compiled::{CompiledFunction, LOOP_ALIGN, Reloc, SrcSpan};
 use crate::divide;
 use crate::fold::{fold_binary, fold_icmp, stored_const};
 use crate::ir::*;
@@ -567,6 +567,10 @@ impl Codegen {
                 .iter()
                 .copied()
                 .find(|b| self.goto[b.index()] == *b);
+            if (1..func.hot_blocks()).contains(&i) && self.heads_innermost_loop(block) {
+                self.asm.align_code(LOOP_ALIGN);
+                out.loops_aligned = true;
+            }
             self.asm.bind(self.labels[block.index()]);
             // Reached from elsewhere: nothing known about `rax`, unless the
             // block before left in it what this one returns (`returned`).
@@ -2610,6 +2614,19 @@ impl Codegen {
                 (false, false) => self.asm.movsd_load(Xmm(self.var_xreg[k]), at),
             }
         }
+    }
+
+    /// Whether a loop with no other loop in it starts at `block`, by the
+    /// layout: one a later block, or itself, jumps back to.
+    fn heads_innermost_loop(&self, block: Block) -> bool {
+        let start = self.block_start[block.index()];
+        // Sorted, so the last one from `start` is the longest, and the next
+        // starts first of those after it.
+        let after = self.back_edges.partition_point(|e| e.0 <= start);
+        let longest = after.checked_sub(1).map(|k| self.back_edges[k]);
+        longest.is_some_and(|(s, end)| {
+            s == start && self.back_edges.get(after).is_none_or(|next| next.0 > end)
+        })
     }
 
     /// Which variables are live, as bits of `var_bit`: into each block

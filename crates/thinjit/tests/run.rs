@@ -5097,3 +5097,65 @@ fn a_parameter_written_past_calls() {
         assert_eq!((x, f(x)), (x, v));
     }
 }
+
+/// An innermost loop starts at a multiple of 64 bytes, and so does a function
+/// that has one, after functions that need not.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn innermost_loops_are_aligned() {
+    use thinjit::{Compiler, SourceLoc};
+    let mut m = Module::new();
+    // How much code there is before the loops: paddings of many lengths.
+    for before in 0..24 {
+        let one = jit!(&mut m, fn() -> i64, &[], &[I64], |b, _p| {
+            let x = b.ins().iconst(I64, 1);
+            b.ins().return_(&[x]);
+        });
+        let name = format!("f{before}");
+        let (id, func) = build(&mut m, &name, &[I64], &[I64], |b, p| {
+            let mut n = p[0];
+            for k in 0..before {
+                n = b.ins().bxor_imm(n, 1 << (k % 7));
+            }
+            let (outer, inner, next, exit) = (
+                b.create_block(),
+                b.create_block(),
+                b.create_block(),
+                b.create_block(),
+            );
+            let i = b.append_block_param(outer, I64);
+            let total = b.append_block_param(outer, I64);
+            let j = b.append_block_param(inner, I64);
+            let sum = b.append_block_param(inner, I64);
+            let zero = b.ins().iconst(I64, 0);
+            b.ins().jump(outer, &[zero, zero]);
+            b.switch_to_block(outer);
+            b.ins().jump(inner, &[zero, total]);
+            b.switch_to_block(inner);
+            b.set_srcloc(SourceLoc::new(1));
+            let sum2 = b.ins().iadd(sum, j);
+            let j2 = b.ins().iadd_imm(j, 1);
+            let more = b.ins().icmp(IntCC::Slt, j2, n);
+            b.ins().brif(more, inner, &[j2, sum2], next, &[]);
+            b.switch_to_block(next);
+            b.set_srcloc(SourceLoc::new(2));
+            let i2 = b.ins().iadd_imm(i, 1);
+            let more = b.ins().icmp_imm(IntCC::Slt, i2, 3);
+            b.ins().brif(more, outer, &[i2, sum2], exit, &[]);
+            b.switch_to_block(exit);
+            b.ins().return_(&[sum2]);
+        });
+        let mut compiler = Compiler::new();
+        let code = compiler.compile(&func).unwrap();
+        let at = code.srclocs().iter().find(|s| s.loc.bits() == 1).unwrap();
+        assert_eq!((before, at.start % 64), (before, 0));
+        m.install(id, &code).unwrap();
+        m.finalize().unwrap();
+        let ptr = m.get_function(id).unwrap();
+        assert_eq!((before, ptr as usize % 64), (before, 0));
+        let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(ptr) };
+        let n = (0..before).fold(100, |n: i64, k| n ^ (1 << (k % 7))).max(1);
+        assert_eq!((before, f(100)), (before, 3 * n * (n - 1) / 2));
+        assert_eq!(one(), 1);
+    }
+}

@@ -52,6 +52,11 @@ pub struct Frame {
 /// where its return address is.
 pub const RETURN_ADDRESS_AT: u32 = if cfg!(target_arch = "x86_64") { 0 } else { 8 };
 
+/// Where the code of an innermost loop starts: at a multiple of this, as the
+/// processor fetches and keeps decoded code in blocks of it. So does a function
+/// that has one. Only on x86-64 so far.
+pub(crate) const LOOP_ALIGN: usize = 64;
+
 /// A function's machine code, not yet installed in a module.
 #[derive(Clone, Debug, Default)]
 pub struct CompiledFunction {
@@ -68,6 +73,8 @@ pub struct CompiledFunction {
     pub(crate) frame: Frame,
     pub(crate) entries: Vec<u32>,
     pub(crate) cold_start: Option<u32>,
+    /// Whether a loop in it starts at a multiple of `LOOP_ALIGN` from its start.
+    pub(crate) loops_aligned: bool,
 }
 
 impl CompiledFunction {
@@ -84,6 +91,7 @@ impl CompiledFunction {
         self.frame = Frame::default();
         self.entries.clear();
         self.cold_start = None;
+        self.loops_aligned = false;
     }
 
     /// Where the code of the cold blocks (`set_cold_block`, and those only

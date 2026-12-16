@@ -60,7 +60,7 @@
 
 use crate::Error;
 use crate::arch::patch_call;
-use crate::compiled::{CompiledFunction, Compiler, Frame};
+use crate::compiled::{CompiledFunction, Compiler, Frame, LOOP_ALIGN};
 use crate::ir::{FuncId, Function, Signature};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -351,8 +351,13 @@ impl Module {
                 )));
             }
         }
-        // Functions start 16-byte aligned.
-        while !self.pending.len().is_multiple_of(16) {
+        // Functions start 16-byte aligned, or as their loops need.
+        let align = if compiled.loops_aligned {
+            LOOP_ALIGN
+        } else {
+            16
+        };
+        while !self.pending.len().is_multiple_of(align) {
             self.pending.push(0xcc);
         }
         let start = self.pending.len();
