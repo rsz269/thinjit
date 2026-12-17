@@ -54,8 +54,9 @@ pub const RETURN_ADDRESS_AT: u32 = if cfg!(target_arch = "x86_64") { 0 } else { 
 
 /// Where the code of an innermost loop starts: at a multiple of this, as the
 /// processor fetches and keeps decoded code in blocks of it. So does a function
-/// that has one. Only on x86-64 so far.
-pub(crate) const LOOP_ALIGN: usize = 64;
+/// that has one. (On Neoverse V2, loops of 11 instructions that started 24 or
+/// 28 bytes after a multiple of 32 took half as long again.)
+pub(crate) const LOOP_ALIGN: usize = if cfg!(target_arch = "x86_64") { 64 } else { 32 };
 
 /// A function's machine code, not yet installed in a module.
 #[derive(Clone, Debug, Default)]

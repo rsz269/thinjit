@@ -831,13 +831,49 @@ impl Gen<'_> {
         v
     }
 
+    /// Arguments for `block`. Some are made here, as a loop's counter is for
+    /// its next round, so that others, made after them, may still read what
+    /// they were made from.
     fn args(&mut self, b: &mut FunctionBuilder, block: thinjit::Block) -> Vec<Value> {
         let types: Vec<Type> = b
             .block_params(block)
             .iter()
             .map(|&p| b.value_type(p))
             .collect();
-        types.into_iter().map(|t| self.value(b, t)).collect()
+        let own = (b.current_block()).map_or(Vec::new(), |x| b.block_params(x).to_vec());
+        let args = (types.into_iter())
+            .map(|t| {
+                let mut v = self.value(b, t);
+                // Sometimes from one of `block`'s own parameters, if it is
+                // this block or the one before.
+                let seen: Vec<Value> = (b.block_params(block).iter().copied())
+                    .filter(|p| b.value_type(*p) == t)
+                    .filter(|p| own.contains(p) || self.pool.contains(p))
+                    .collect();
+                if !seen.is_empty() && self.rng.below(2) == 0 {
+                    v = self.rng.pick(&seen);
+                }
+                match (self.rng.below(3), t) {
+                    (0, Type::F64) => {
+                        let one = b.ins().f64const(1.0);
+                        b.ins().fadd(v, one)
+                    }
+                    (0, _) => b.ins().iadd_imm(v, 1),
+                    _ => v,
+                }
+            })
+            .collect();
+        // Sometimes they live past a call.
+        if let Some(h) = self.helper
+            && self.rng.below(8) == 0
+        {
+            let (x, y) = self.call_args(b);
+            let h = self.one_of(h);
+            let c = b.ins().call(h, &[x, y]);
+            let r = b.inst_results(c)[0];
+            self.push(r);
+        }
+        args
     }
 
     /// Arguments for `block`, from inside it: each parameter gets the next
@@ -889,7 +925,20 @@ impl Gen<'_> {
     fn condition(&mut self, b: &mut FunctionBuilder) -> Value {
         if self.rng.below(2) == 0 {
             let t = self.rng.pick(&INTS);
-            return self.value(b, t);
+            let x = self.value(b, t);
+            // One bit of it, or a few, or its sign, in a value of its own.
+            return match self.rng.below(6) {
+                0 => {
+                    let bit = self.rng.below(t.bits() as usize);
+                    let mask = (1u64 << bit) as i64;
+                    b.ins()
+                        .band_imm(x, mask << (64 - t.bits()) >> (64 - t.bits()))
+                }
+                1 => b.ins().band_imm(x, 6),
+                2 => b.ins().icmp_imm(IntCC::Slt, x, 0),
+                3 => b.ins().icmp_imm(IntCC::Sge, x, 0),
+                _ => x,
+            };
         }
         let c = self.comparison(b);
         if self.rng.below(3) == 0 {
@@ -1083,8 +1132,49 @@ impl Gen<'_> {
         self.pool.push(v);
     }
 
+    /// A loop as front ends make them, of one to three rounds: a head that
+    /// only tests a counter, and a body whose end goes back to it with the
+    /// next round's values. The block after it goes on.
+    fn counted_loop(&mut self, b: &mut FunctionBuilder) {
+        let (head, body, after) = (b.create_block(), b.create_block(), b.create_block());
+        let count = b.append_block_param(head, Type::I64);
+        for _ in 0..self.rng.below(4) {
+            b.append_block_param(head, self.rng.pick(&BLOCK_PARAM_TYPES));
+        }
+        let mut first = self.args(b, head);
+        first[0] = b.ins().iconst(Type::I64, 0);
+        b.ins().jump(head, &first);
+        b.switch_to_block(head);
+        self.pool.extend_from_slice(b.block_params(head));
+        let limit = 1 + self.rng.below(3) as i64;
+        if self.rng.below(2) == 0 {
+            let more = b.ins().icmp_imm(IntCC::Slt, count, limit);
+            b.ins().brif(more, body, &[], after, &[]);
+        } else {
+            let done = b.ins().icmp_imm(IntCC::Eq, count, limit);
+            b.ins().brif(done, after, &[], body, &[]);
+        }
+        b.switch_to_block(body);
+        let outside = self.pool.len();
+        for _ in 0..self.rng.below(4) {
+            self.inst(b);
+        }
+        // The counter's next value before the others, which may read it, or
+        // after them.
+        let early = self.rng.below(2) == 0;
+        let mut next = early.then(|| b.ins().iadd_imm(count, 1));
+        let mut again = self.args(b, head);
+        again[0] = *next.get_or_insert_with(|| b.ins().iadd_imm(count, 1));
+        b.ins().jump(head, &again);
+        self.pool.truncate(outside);
+        b.switch_to_block(after);
+    }
+
     /// One random instruction, or a few that belong together.
     fn inst(&mut self, b: &mut FunctionBuilder) {
+        if self.rng.below(40) == 0 {
+            return self.counted_loop(b);
+        }
         let ty = self.rng.pick(&INTS);
         match self.rng.below(18) {
             16 => {
@@ -1125,6 +1215,19 @@ impl Gen<'_> {
                 }
             }
             0..=3 if self.rng.below(4) == 0 => {
+                // A product added to another value, or taken from it.
+                if self.rng.below(4) == 0 {
+                    let (x, y, z) = (self.value(b, ty), self.value(b, ty), self.value(b, ty));
+                    let t = b.ins().imul(x, y);
+                    let r = match self.rng.below(4) {
+                        0 => b.ins().iadd(z, t),
+                        1 => b.ins().iadd(t, z),
+                        2 => b.ins().isub(z, t),
+                        _ => b.ins().isub(t, z),
+                    };
+                    self.push(r);
+                    return;
+                }
                 // A shift by a constant combined with another value: a
                 // shifted operand, a rotation (`x << c` with
                 // `x >> (bits - c)`), or a bit field (`(x >> c) & mask`).

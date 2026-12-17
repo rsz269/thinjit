@@ -4176,6 +4176,7 @@ fn calls_of_addresses_and_float_bits() {
     assert_eq!(g([3.0, 5.0].as_ptr()), 18.0);
 }
 
+#[cfg(target_arch = "x86_64")]
 extern "C" fn triple(x: i64) -> i64 {
     x * 3
 }
@@ -5157,5 +5158,230 @@ fn innermost_loops_are_aligned() {
         let n = (0..before).fold(100, |n: i64, k| n ^ (1 << (k % 7))).max(1);
         assert_eq!((before, f(100)), (before, 3 * n * (n - 1) / 2));
         assert_eq!(one(), 1);
+    }
+}
+
+/// Values passed on to the next round of a loop, whose parameters are still
+/// read after they are computed, or are not, or are swapped.
+#[test]
+fn values_passed_on_to_the_next_round() {
+    let mut m = Module::new();
+    let f = jit!(
+        &mut m,
+        fn(i64, i64, i64) -> i64,
+        &[I64, I64, I64],
+        &[I64],
+        |b, p| {
+            let (head, body, exit) = (b.create_block(), b.create_block(), b.create_block());
+            let ps: Vec<Value> = (0..4).map(|_| b.append_block_param(head, I64)).collect();
+            let zero = b.ins().iconst(I64, 0);
+            b.ins().jump(head, &[p[0], p[1], p[2], zero]);
+            b.switch_to_block(head);
+            let more = b.ins().icmp(IntCC::Sgt, ps[0], zero);
+            b.ins().brif(more, body, &[], exit, &[]);
+            b.switch_to_block(body);
+            // `n` is read after `n - 1` is computed; `x` is not after `x + 3`.
+            let n = b.ins().iadd_imm(ps[0], -1);
+            let x = b.ins().iadd_imm(ps[1], 3);
+            let t = b.ins().imul(ps[0], x);
+            let sum = b.ins().iadd(ps[3], t);
+            let y = b.ins().bxor(ps[2], sum);
+            // `x` and `y` change places.
+            b.ins().jump(head, &[n, y, x, sum]);
+            b.switch_to_block(exit);
+            let r = b.ins().bxor(ps[1], ps[3]);
+            let r = b.ins().isub(r, ps[2]);
+            b.ins().return_(&[r]);
+        }
+    );
+    let want = |mut n: i64, mut x: i64, mut y: i64| {
+        let mut sum = 0i64;
+        while n > 0 {
+            let x2 = x.wrapping_add(3);
+            sum = sum.wrapping_add(n.wrapping_mul(x2));
+            (n, x, y) = (n - 1, y ^ sum, x2);
+        }
+        (x ^ sum).wrapping_sub(y)
+    };
+    for (n, x, y) in [(0, 5, 6), (1, 5, 6), (2, -7, 9), (9, i64::MAX, i64::MIN)] {
+        assert_eq!((n, x, y, f(n, x, y)), (n, x, y, want(n, x, y)));
+    }
+}
+
+/// Sums and differences with a product, and a remainder next to its quotient.
+#[test]
+fn products_added_and_remainders_of_quotients() {
+    let mut m = Module::new();
+    macro_rules! check {
+        ($ty:ident, $t:ty, $u:ty, $xs:expr) => {{
+            let f = jit!(
+                &mut m,
+                fn($t, $t, $t) -> $t,
+                &[$ty, $ty, $ty],
+                &[$ty],
+                |b, p| {
+                    let t = b.ins().imul(p[0], p[1]);
+                    let t = b.ins().iadd(t, p[2]);
+                    let u = b.ins().imul(t, p[0]);
+                    let t = b.ins().isub(p[1], u);
+                    // A product minus something is no `msub`.
+                    let u = b.ins().imul(t, p[2]);
+                    let t = b.ins().isub(u, p[0]);
+                    let d = b.ins().bor_imm(p[1], 2);
+                    let q = b.ins().sdiv(t, d);
+                    let r = b.ins().srem(t, d);
+                    let uq = b.ins().udiv(t, d);
+                    let ur = b.ins().urem(t, d);
+                    let s = b.ins().bxor(q, r);
+                    let s = b.ins().iadd(s, uq);
+                    let s = b.ins().bxor(s, ur);
+                    b.ins().return_(&[s]);
+                }
+            );
+            for x in $xs {
+                for y in $xs {
+                    for z in $xs {
+                        let t = x.wrapping_mul(y).wrapping_add(z);
+                        let t = y.wrapping_sub(t.wrapping_mul(x));
+                        let t = t.wrapping_mul(z).wrapping_sub(x);
+                        let d = y | 2;
+                        if t == <$t>::MIN && d == -1 {
+                            continue;
+                        }
+                        let (ut, ud) = (t as $u, d as $u);
+                        let s = ((t / d) ^ (t % d)).wrapping_add((ut / ud) as $t);
+                        assert_eq!((x, y, z, f(x, y, z)), (x, y, z, s ^ (ut % ud) as $t));
+                    }
+                }
+            }
+        }};
+    }
+    check!(
+        I64,
+        i64,
+        u64,
+        [0i64, 1, -1, 7, -13, 1 << 40, i64::MIN, i64::MAX]
+    );
+    check!(
+        I32,
+        i32,
+        u32,
+        [0i32, 1, -1, 7, -13, 1 << 20, i32::MIN, i32::MAX]
+    );
+}
+
+/// Branches on one bit, on the sign and on several bits of a value, each also
+/// over more code than a bit test reaches.
+#[test]
+fn branches_on_bits() {
+    let mut m = Module::new();
+    for filler in [0, 4_500, 12_000] {
+        for (mask, sign) in [(1i64, false), (1 << 63, false), (1 << 35, true), (6, true)] {
+            let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+                let (yes, no) = (b.create_block(), b.create_block());
+                let bits = b.ins().band_imm(p[0], mask);
+                let c = match sign {
+                    false => bits,
+                    true => {
+                        let x = b.ins().ishl_imm(p[0], 1);
+                        let x = b.ins().iadd(x, bits);
+                        b.ins().icmp_imm(IntCC::Slt, x, 0)
+                    }
+                };
+                b.ins().brif(c, yes, &[], no, &[]);
+                b.switch_to_block(no);
+                let mut t = p[1];
+                for k in 0..filler {
+                    t = match k % 2 {
+                        0 => b.ins().bxor(t, p[0]),
+                        _ => b.ins().iadd(t, p[1]),
+                    };
+                }
+                b.ins().return_(&[t]);
+                b.switch_to_block(yes);
+                let r = b.ins().iconst(I64, -5);
+                b.ins().return_(&[r]);
+            });
+            for x in [0, 1, 2, 4, 1 << 35, 1 << 62, i64::MIN, -1, 1 << 34] {
+                let yes = match sign {
+                    false => x & mask != 0,
+                    true => (x << 1).wrapping_add(x & mask) < 0,
+                };
+                let mut want = 11i64;
+                for k in 0..filler {
+                    want = if k % 2 == 0 {
+                        want ^ x
+                    } else {
+                        want.wrapping_add(11)
+                    };
+                }
+                let want = if yes { -5 } else { want };
+                assert_eq!((filler, mask, x, f(x, 11)), (filler, mask, x, want));
+            }
+        }
+    }
+}
+
+/// A division by zero, and that of the minimum by -1, end the process; their
+/// neighbours do not. Each runs in a process of its own: this test again, told
+/// by an environment variable what to divide.
+#[cfg(unix)]
+#[test]
+fn divisions_that_trap() {
+    use std::os::unix::process::ExitStatusExt;
+    const VAR: &str = "THINJIT_TEST_DIVIDE";
+    let cases = [
+        ("sdiv", 5i64, 0i64, true),
+        ("sdiv", i64::MIN, -1, true),
+        ("sdiv", i64::MIN, 1, false),
+        ("sdiv", i64::MIN + 1, -1, false),
+        ("sdiv", 1, -1, false),
+        ("srem", 5, 0, true),
+        ("udiv", 5, 0, true),
+        ("udiv", i64::MIN, -1, false),
+        ("urem", 5, 0, true),
+        ("urem", i64::MIN, -1, false),
+    ];
+    if let Ok(k) = std::env::var(VAR) {
+        let (op, x, y, _) = cases[k.parse::<usize>().unwrap()];
+        #[cfg(target_os = "linux")]
+        {
+            unsafe extern "C" {
+                fn prctl(option: i32, arg: u64) -> i32;
+            }
+            const PR_SET_DUMPABLE: i32 = 4;
+            // No core dump, which takes a second.
+            // SAFETY: it only clears a flag of this process.
+            unsafe { prctl(PR_SET_DUMPABLE, 0) };
+        }
+        let mut m = Module::new();
+        let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+            let r = match op {
+                "sdiv" => b.ins().sdiv(p[0], p[1]),
+                "srem" => b.ins().srem(p[0], p[1]),
+                "udiv" => b.ins().udiv(p[0], p[1]),
+                _ => b.ins().urem(p[0], p[1]),
+            };
+            b.ins().return_(&[r]);
+        });
+        // First: Rust's own division by zero is a panic.
+        let got = f(x, y);
+        let want = match op {
+            "sdiv" => x / y,
+            "srem" => x % y,
+            "udiv" => (x as u64 / y as u64) as i64,
+            _ => (x as u64 % y as u64) as i64,
+        };
+        assert_eq!((op, x, y, got), (op, x, y, want));
+        return;
+    }
+    for (k, (op, x, y, traps)) in cases.into_iter().enumerate() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "divisions_that_trap"])
+            .env(VAR, k.to_string())
+            .output()
+            .unwrap();
+        let got = (out.status.signal().is_some(), out.status.success());
+        assert_eq!((op, x, y, got), (op, x, y, (traps, !traps)));
     }
 }

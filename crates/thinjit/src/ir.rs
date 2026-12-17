@@ -1080,7 +1080,6 @@ impl Function {
 
     /// How many blocks of `code_order` come before the cold ones: all of them
     /// if none are.
-    #[cfg(target_arch = "x86_64")]
     pub(crate) fn hot_blocks(&self) -> usize {
         match self.code_order.is_empty() {
             true => self.layout.len(),

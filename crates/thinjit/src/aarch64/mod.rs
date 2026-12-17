@@ -15,7 +15,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use crate::Error;
-use crate::compiled::{CompiledFunction, Reloc, SrcSpan};
+use crate::compiled::{CompiledFunction, LOOP_ALIGN, Reloc, SrcSpan};
 use crate::divide;
 use crate::fold::{fold_binary, fold_icmp, stored_const};
 use crate::ir::*;
@@ -164,6 +164,32 @@ enum Fold {
     /// On a `band` of a shift right with a mask of low bits: `ubfx` of the
     /// `Value` from the bit, of the width.
     Ubfx(Value, u8, u8),
+    /// On an `iadd` or `isub`: the first `Value`, plus or less the product of
+    /// the other two.
+    Mul(Value, Value, Value),
+    /// On a remainder: the `Value` is the quotient of the same operands.
+    Rem(Value),
+}
+
+impl Fold {
+    /// The operands it adds to the instruction's own.
+    fn for_each(self, mut f: impl FnMut(Value)) {
+        match self {
+            Fold::None | Fold::Slot(..) => {}
+            Fold::Reg(x, _) | Fold::Rot(x, _) | Fold::Ubfx(x, ..) | Fold::Fwd(x) | Fold::Rem(x) => {
+                f(x)
+            }
+            Fold::Shifted(x, y, ..) | Fold::Index(x, y, _) | Fold::Tst(x, y) => {
+                f(x);
+                f(y);
+            }
+            Fold::Mul(x, y, z) => {
+                f(x);
+                f(y);
+                f(z);
+            }
+        }
+    }
 }
 
 /// What the condition flags hold after a fused compare, for the branch or
@@ -175,6 +201,9 @@ enum Flags {
     /// Not computed yet: the bool `Value` is whether the integer of the
     /// second `Value` (of the `Type`) is zero (`true`) or not, for `cbz`.
     Zero(Value, Value, Type, bool),
+    /// Not computed yet: the bool `Value` is whether the bit of the second
+    /// `Value` is clear (`true`) or set, for `tbz`.
+    Bit(Value, Value, u8, bool),
 }
 
 #[derive(Default)]
@@ -214,6 +243,13 @@ pub(crate) struct Codegen {
     /// For a block parameter, a value a branch passes for it (the first
     /// met): its register is the one the parameter prefers.
     hint: Vec<Option<Value>>,
+    /// Values computed in the place of the block parameter they are passed
+    /// for at the end of their block, and that parameter (`join_params`).
+    joined: Vec<(Value, Value)>,
+    /// Per value: its index in `joined` plus 1, or 0.
+    join_of: Vec<u32>,
+    /// Scratch for `drop_joins`.
+    joins_bad: Vec<usize>,
     /// For a value passed to a `call` or `call_indirect`: the ord of the
     /// last such call and the pool index of its argument register there.
     call_hint: Vec<(u32, u8)>,
@@ -291,8 +327,17 @@ pub(crate) struct Codegen {
     fwd_cands: Vec<(Inst, Value)>,
     /// The stores to slots.
     fwd_stores: Vec<Inst>,
-    /// Results of shifts by a constant, for `fold_shifts`.
+    /// Results of shifts by a constant and of products, for `fold_shifts`.
     is_shift: Vec<bool>,
+    /// Per branch back: the start (`block_start`) of the block it goes to, its
+    /// own position, and whether it is a jump. Sorted.
+    heads: Vec<(u32, u32, bool)>,
+    /// Where the block whose code is being emitted starts (`block_start`).
+    block_at: u32,
+    /// Where a division that must trap goes: a `brk` after the code.
+    trap: Option<Label>,
+    /// The function is too large for `tbz`, which reaches 32 KiB.
+    far: bool,
     /// Instructions folded into this one.
     fold: Vec<Fold>,
     /// What the flags hold for the next instruction.
@@ -361,6 +406,16 @@ impl Codegen {
     pub(crate) fn set_near(&mut self, _: &[bool]) {}
 
     pub fn compile(&mut self, func: &Function, out: &mut CompiledFunction) -> Result<(), Error> {
+        self.far = func.num_insts() > 5000;
+        let result = self.compile_once(func, out);
+        if !self.far && self.asm.too_far {
+            self.far = true;
+            return self.compile_once(func, out);
+        }
+        result
+    }
+
+    fn compile_once(&mut self, func: &Function, out: &mut CompiledFunction) -> Result<(), Error> {
         if !func.entries().is_empty() {
             return Err(Error::Unsupported(format!(
                 "%{}: entries besides the first are not supported on aarch64 yet",
@@ -415,6 +470,7 @@ impl Codegen {
         out.signature = func.signature.clone();
 
         self.asm.clear();
+        self.trap = None;
         self.labels.clear();
         self.relocs.clear();
         self.landing_pads.clear();
@@ -436,11 +492,15 @@ impl Codegen {
         }
         self.thread_jumps(func);
         self.choose_vars(func);
+        self.join_params(func);
         self.place_values(func);
         self.alias_vars(func);
         self.compute_into_vars(func);
         self.var_liveness(func);
         self.layout_frame(func)?;
+        for &(v, p) in &self.joined {
+            self.disp[v.index()] = self.disp[p.index()];
+        }
 
         // ---- Prologue ----
         // Always `stp x29, x30, [sp, #-16]!; mov x29, sp` then `sub sp, sp, #frame`.
@@ -483,7 +543,10 @@ impl Codegen {
 
         // Zero stack slots that need zeroing.
         for &ss in func.zeroed_stack_slots() {
-            if self.set_first[ss.index()] {
+            // Written first, or read nowhere.
+            let k = ss.index();
+            let unread = self.slot_reads[k] == 0 && self.slot_uses[k] != u32::MAX;
+            if self.set_first[k] || unread && func.frame_slot != Some(ss) {
                 continue;
             }
             let r = self.var_reg[ss.index()];
@@ -541,16 +604,34 @@ impl Codegen {
         }
 
         // ---- Body ----
-        let layout = func.layout();
-        for (bi, &block) in layout.iter().enumerate() {
+        let order = func.code_order();
+        let mut top = false;
+        for (bi, &block) in order.iter().enumerate() {
+            if bi >= func.hot_blocks() && out.cold_start.is_none() {
+                out.cold_start = Some(self.asm.pos());
+            }
             if self.left_out[block.index()] {
                 continue;
             }
-            let next_block = layout[bi + 1..]
+            let next_block = order[bi + 1..]
                 .iter()
                 .copied()
                 .find(|b| !self.left_out[b.index()]);
+            // An innermost loop starts where its rounds do: at its head, or
+            // after it if its code goes in place of the jumps back to it
+            // (`small_head`).
+            let hot = out.cold_start.is_none();
+            let mut align = std::mem::take(&mut top) && hot;
+            if hot && let Some(jump) = self.heads_innermost_loop(block) {
+                top = jump && self.small(func, block);
+                align |= !top;
+            }
+            if align {
+                self.asm.align_code(LOOP_ALIGN as u32);
+                out.loops_aligned = true;
+            }
             self.asm.bind(self.labels[block.index()]);
+            self.block_at = self.block_start[block.index()];
             // The flags hold on into a block only the one before falls
             // through to.
             if !(self.fell_through && self.preds[block.index()] == 1) {
@@ -569,6 +650,11 @@ impl Codegen {
             }
         }
 
+        if let Some(l) = self.trap {
+            self.starts.push((self.asm.pos(), SourceLoc::default()));
+            self.asm.bind(l);
+            self.asm.brk(0);
+        }
         if let Some(range) = self.asm.emit_pool() {
             self.data_ranges.push(range);
         }
@@ -621,6 +707,7 @@ impl Codegen {
         self.block_start.clear();
         self.block_start.resize(nb, UNSEEN);
         self.loops.clear();
+        self.heads.clear();
         self.calls.clear();
         self.call_insts.clear();
         self.bad_call = false;
@@ -728,21 +815,7 @@ impl Codegen {
             }
         }
 
-        // Mark dead pure instructions.
-        for &b in func.layout().iter().rev() {
-            for &inst in func.block_insts(b).iter().rev() {
-                let res = func.inst_results(inst);
-                if res.is_empty() || !is_pure(func.inst(inst)) {
-                    continue;
-                }
-                if res.iter().all(|v| self.uses[v.index()] == 0) {
-                    self.no_code[inst.index()] = true;
-                    for_each_operand(func, inst, |v| {
-                        self.uses[v.index()] -= 1;
-                    });
-                }
-            }
-        }
+        self.drop_unused(func);
 
         // Dominance-order check (ignoring unreachable blocks).
         self.seen_from_before.clear();
@@ -801,22 +874,35 @@ impl Codegen {
                 for_each_operand(func, inst, |v| {
                     self.touch(v, ord, b.index() as u32);
                 });
-                match self.fold[inst.index()] {
-                    Fold::Reg(x, _) | Fold::Rot(x, _) | Fold::Ubfx(x, ..) | Fold::Fwd(x) => {
-                        self.touch(x, ord, b.index() as u32)
-                    }
-                    Fold::Shifted(x, y, ..) => {
-                        self.touch(x, ord, b.index() as u32);
-                        self.touch(y, ord, b.index() as u32);
-                    }
-                    Fold::Index(x, y, _) | Fold::Tst(x, y) => {
-                        self.touch(x, ord, b.index() as u32);
-                        self.touch(y, ord, b.index() as u32);
-                    }
-                    Fold::None | Fold::Slot(..) => {}
-                }
+                let fold = self.fold[inst.index()];
+                fold.for_each(|v| self.touch(v, ord, b.index() as u32));
                 for &r in func.inst_results(inst) {
                     self.touch(r, ord, b.index() as u32);
+                }
+                // A copy prefers the register of what it copies.
+                let copied = match *func.inst(inst) {
+                    InstData::Binary {
+                        op: BinaryOp::Iadd,
+                        args: [x, y],
+                    } => match (self.konst[x.index()], self.konst[y.index()]) {
+                        (_, Some(0)) => Some(x),
+                        (Some(0), _) => Some(y),
+                        _ => None,
+                    },
+                    InstData::Convert {
+                        op: ConvertOp::Ireduce,
+                        arg,
+                        ..
+                    } => Some(arg),
+                    InstData::Convert {
+                        op: ConvertOp::Uextend,
+                        arg,
+                        ..
+                    } if self.is_bool[arg.index()] => Some(arg),
+                    _ => None,
+                };
+                if let Some(x) = copied {
+                    self.hint[func.inst_results(inst)[0].index()] = Some(x);
                 }
                 let in_entry = Some(b) == entry;
                 match *func.inst(inst) {
@@ -943,6 +1029,17 @@ impl Codegen {
                     InstData::Jump { dest } => {
                         self.touch_edge_params(func, dest.block, dest.args, ord, false);
                     }
+                    // A value returned asks for the register it returns in,
+                    // as one passed to a call does.
+                    InstData::Return { args } => {
+                        if let Some(&v) = func.list(args).first() {
+                            let k = match func.value_type(v).is_int() {
+                                true => NUM_CALLER_GPR,
+                                false => NUM_CALLER_FPR,
+                            };
+                            self.call_hint[v.index()] = (ord, k as u8);
+                        }
+                    }
                     InstData::Brif {
                         then_dest,
                         else_dest,
@@ -970,6 +1067,8 @@ impl Codegen {
                         let start = self.block_start[t.index()];
                         if start != UNSEEN {
                             self.loops.push((start, end_ord));
+                            let jump = matches!(func.inst(last), InstData::Jump { .. });
+                            self.heads.push((start, end_ord, jump));
                         }
                     }
                 });
@@ -977,6 +1076,8 @@ impl Codegen {
         }
 
         self.read_first = read_first;
+
+        self.heads.sort_unstable();
 
         // Merge overlapping loops when !dom_order.
         if !self.dom_order && !self.loops.is_empty() {
@@ -1033,6 +1134,78 @@ impl Codegen {
         }
     }
 
+    /// Marks the instructions whose results nothing uses, and which do nothing
+    /// else, as making no code: the last first, as one may leave an earlier
+    /// one's result unused. A store into a slot nothing reads is none either,
+    /// and no use of its value, so the two alternate until no slot is left.
+    fn drop_unused(&mut self, func: &Function) {
+        loop {
+            for &b in func.layout().iter().rev() {
+                for &inst in func.block_insts(b).iter().rev() {
+                    if self.no_code[inst.index()] {
+                        continue;
+                    }
+                    let res = func.inst_results(inst);
+                    if res.is_empty() || !is_pure(func.inst(inst)) {
+                        continue;
+                    }
+                    if res.iter().all(|v| self.uses[v.index()] == 0) {
+                        self.no_code[inst.index()] = true;
+                        for_each_operand(func, inst, |v| {
+                            self.uses[v.index()] -= 1;
+                        });
+                    }
+                }
+            }
+            if !self.drop_unread_stores(func) {
+                return;
+            }
+        }
+    }
+
+    /// Drops the stores into slots nothing reads; whether that left a value
+    /// unused.
+    fn drop_unread_stores(&mut self, func: &Function) -> bool {
+        if func.num_stack_slots() == 0 {
+            return false;
+        }
+        let mut read = std::mem::take(&mut self.slot_bad);
+        read.clear();
+        read.resize(func.num_stack_slots(), false);
+        if let Some(slot) = func.frame_slot {
+            read[slot.index()] = true;
+        }
+        let mut stores = std::mem::take(&mut self.fwd_stores);
+        stores.clear();
+        for &b in func.layout() {
+            for &inst in func.block_insts(b) {
+                if self.no_code[inst.index()] {
+                    continue;
+                }
+                match *func.inst(inst) {
+                    InstData::StackLoad { slot, .. } | InstData::StackAddr { slot, .. } => {
+                        read[slot.index()] = true
+                    }
+                    InstData::StackStore { .. } => stores.push(inst),
+                    _ => {}
+                }
+            }
+        }
+        let mut unused = false;
+        for &inst in &stores {
+            if let InstData::StackStore { slot, value, .. } = *func.inst(inst)
+                && !read[slot.index()]
+            {
+                self.no_code[inst.index()] = true;
+                self.uses[value.index()] -= 1;
+                unused |= self.uses[value.index()] == 0;
+            }
+        }
+        self.slot_bad = read;
+        self.fwd_stores = stores;
+        unused
+    }
+
     /// Folds instructions into those that use them, after dead code is
     /// known: address arithmetic into loads and stores, a `band` into a
     /// compare with 0 (`tst`), and a compare into the `brif` or `select` right
@@ -1065,6 +1238,7 @@ impl Codegen {
             // The instruction that set the flags before `prev`.
             let mut before: Option<Inst> = None;
             let mut last: Option<Inst> = None;
+            let mut quotient: Option<(BinaryOp, [Value; 2], Value)> = None;
             for &inst in func.block_insts(b) {
                 if self.no_code[inst.index()] {
                     continue;
@@ -1081,6 +1255,34 @@ impl Codegen {
                         args: [_, c],
                     } if self.konst[c.index()].is_some() => {
                         self.is_shift[func.inst_results(inst)[0].index()] = true;
+                    }
+                    InstData::Binary {
+                        op: BinaryOp::Imul,
+                        args: [x, y],
+                    } if self.konst[x.index()].is_none() && self.konst[y.index()].is_none() => {
+                        self.is_shift[func.inst_results(inst)[0].index()] = true;
+                    }
+                    InstData::Binary {
+                        op: op @ (BinaryOp::Sdiv | BinaryOp::Udiv),
+                        args,
+                    } => quotient = Some((op, args, func.inst_results(inst)[0])),
+                    InstData::Binary {
+                        op: op @ (BinaryOp::Srem | BinaryOp::Urem),
+                        args,
+                    } => {
+                        // `x % y` is `x - (x / y) * y`, with the quotient
+                        // taken before in the block.
+                        let by = match op {
+                            BinaryOp::Srem => BinaryOp::Sdiv,
+                            _ => BinaryOp::Udiv,
+                        };
+                        if let Some((o, a, q)) = quotient
+                            && (o, a) == (by, args)
+                            && func.value_type(q).bits() >= 32
+                        {
+                            self.fold[inst.index()] = Fold::Rem(q);
+                            self.uses[q.index()] += 1;
+                        }
                     }
                     InstData::StackStore {
                         value,
@@ -1156,6 +1358,21 @@ impl Codegen {
                             self.uses[x.index()] = 0;
                             self.fold[inst.index()] = Fold::Tst(p, q);
                         }
+                    }
+                    // Of a `band`, which makes no bool: it is tested instead.
+                    InstData::Brif { cond, .. }
+                        if self.uses[cond.index()] == 1
+                            && let ValueDef::Result(d, 0) = func.value_def(cond)
+                            && !self.no_code[d.index()]
+                            && let InstData::Binary {
+                                op: BinaryOp::Band,
+                                args: [p, q],
+                            } = *func.inst(d) =>
+                    {
+                        self.no_code[d.index()] = true;
+                        self.skip[cond.index()] = true;
+                        self.uses[cond.index()] = 0;
+                        self.fold[inst.index()] = Fold::Tst(p, q);
                     }
                     InstData::Brif { cond, .. } | InstData::Select { cond, .. }
                         if self.uses[cond.index()] == 1 && prev.is_some() =>
@@ -1306,6 +1523,25 @@ impl Codegen {
             };
             (n != 0).then_some((sd, kind, a, n))
         };
+        // A product used only here: its instruction and operands.
+        let product = |me: &Self, v: Value| -> Option<(Inst, Value, Value)> {
+            let ValueDef::Result(d, 0) = func.value_def(v) else {
+                return None;
+            };
+            match *func.inst(d) {
+                InstData::Binary {
+                    op: BinaryOp::Imul,
+                    args: [p, q],
+                } if me.uses[v.index()] == 1
+                    && !me.no_code[d.index()]
+                    && me.konst[p.index()].is_none()
+                    && me.konst[q.index()].is_none() =>
+                {
+                    Some((d, p, q))
+                }
+                _ => None,
+            }
+        };
         let (kx, ky) = (self.konst[x.index()], self.konst[y.index()]);
         let take = |me: &mut Self, v: Value, sd: Inst| {
             me.no_code[sd.index()] = true;
@@ -1334,6 +1570,18 @@ impl Codegen {
             take(self, v, sd);
             let width = (m.count_ones() as u8).min(bits - n);
             return Some(Fold::Ubfx(a, n, width));
+        }
+        if matches!(op, BinaryOp::Iadd | BinaryOp::Isub) {
+            if let Some((d, p, q)) = product(self, y) {
+                take(self, y, d);
+                return Some(Fold::Mul(x, p, q));
+            }
+            if op == BinaryOp::Iadd
+                && let Some((d, p, q)) = product(self, x)
+            {
+                take(self, x, d);
+                return Some(Fold::Mul(y, p, q));
+            }
         }
         let (sx, sy) = (shift(self, x), shift(self, y));
         if op != BinaryOp::Isub
@@ -1676,6 +1924,133 @@ impl Codegen {
         }
     }
 
+    /// Finds the values to compute in the place of a block parameter: those
+    /// whose last use is to be passed for it at the end of the block they are
+    /// in, as `i + 1` is for a loop's `i`. The branch then has no move to
+    /// make, and the two take one register. From the value's definition on
+    /// the parameter must not be read any more: either nowhere (`use_hi`), or
+    /// not in the block, when its jump always leads to where the parameter is
+    /// written. An instruction may then compute a value in the register of an
+    /// operand, which no other result is: so the code of each must read all
+    /// its operands before it writes a result.
+    fn join_params(&mut self, func: &Function) {
+        self.joined.clear();
+        self.join_of.clear();
+        self.join_of.resize(func.num_values(), 0);
+        if !self.dom_order {
+            return;
+        }
+        for &b in func.layout() {
+            let insts = func.block_insts(b);
+            let Some(&term) = insts.last() else {
+                continue;
+            };
+            let (edges, always) = match *func.inst(term) {
+                InstData::Jump { dest } => ([Some(dest), None], true),
+                InstData::Brif {
+                    then_dest,
+                    else_dest,
+                    ..
+                } if then_dest.block != else_dest.block => {
+                    ([Some(then_dest), Some(else_dest)], false)
+                }
+                _ => continue,
+            };
+            let from = self.joined.len();
+            // The values' definitions, in order of the position.
+            let mut first = u32::MAX;
+            for dest in edges.into_iter().flatten() {
+                let params = func.block_params(dest.block);
+                for (&v, &p) in func.list(dest.args).iter().zip(params) {
+                    let (sv, sp) = (self.spans[v.index()], self.spans[p.index()]);
+                    if sv.home != b.index() as u32
+                        || self.konst[v.index()].is_some()
+                        || self.join_of[v.index()] != 0
+                        || self.uses[p.index()] == 0
+                        || !matches!(func.value_def(v), ValueDef::Result(..))
+                        // The parameter has its place to itself all along.
+                        || sp.lo > sv.first
+                        || sp.hi < sv.last
+                    {
+                        continue;
+                    }
+                    if sp.use_hi > sv.first {
+                        if !always {
+                            continue;
+                        }
+                        first = first.min(sv.first);
+                    }
+                    self.joined.push((v, p));
+                    self.join_of[v.index()] = self.joined.len() as u32;
+                }
+            }
+            if first != u32::MAX {
+                self.drop_joins(func, b, from, first);
+            }
+            // The parameter's place holds the value up to the branch, also
+            // over a call.
+            for &(v, p) in &self.joined[from..] {
+                let Span { first, last, .. } = self.spans[v.index()];
+                let k = self.clobbers.partition_point(|&c| c <= first);
+                if self.clobbers.get(k).is_some_and(|&c| c < last) {
+                    let sp = &mut self.spans[p.index()];
+                    sp.use_hi = sp.use_hi.max(last);
+                }
+            }
+        }
+    }
+
+    /// Drops from `joined[from..]` those of block `b` whose parameter is read
+    /// in it after the value's definition; none is before `first`.
+    fn drop_joins(&mut self, func: &Function, b: Block, from: usize, first: u32) {
+        // For the reads, the parameters have their joins too.
+        for (k, &(_, p)) in self.joined.iter().enumerate().skip(from) {
+            self.join_of[p.index()] = k as u32 + 1;
+        }
+        let mut bad = std::mem::take(&mut self.joins_bad);
+        bad.clear();
+        let mut ord = self.block_start[b.index()];
+        for &inst in func.block_insts(b) {
+            if self.no_code[inst.index()] {
+                continue;
+            }
+            ord += 1;
+            if ord <= first {
+                continue;
+            }
+            let mut read = |x: Value| {
+                let k = self.join_of[x.index()];
+                if k != 0 {
+                    let (v, p) = self.joined[k as usize - 1];
+                    if p == x && ord > self.spans[v.index()].first {
+                        bad.push(k as usize - 1);
+                    }
+                }
+            };
+            for_each_operand(func, inst, &mut read);
+            self.fold[inst.index()].for_each(read);
+        }
+        for &(_, p) in &self.joined[from..] {
+            self.join_of[p.index()] = 0;
+        }
+        if !bad.is_empty() {
+            for &k in &bad {
+                self.join_of[self.joined[k].0.index()] = 0;
+            }
+            let mut n = from;
+            for k in from..self.joined.len() {
+                let (v, p) = self.joined[k];
+                if self.join_of[v.index()] != 0 {
+                    self.joined[n] = (v, p);
+                    n += 1;
+                    self.join_of[v.index()] = n as u32;
+                }
+            }
+            self.joined.truncate(n);
+        }
+        self.joins_bad = bad;
+    }
+
     /// Which variables in registers are live where (`var_live_in`,
     /// `live_after`), so that calls keep only those.
     fn var_liveness(&mut self, func: &Function) {
@@ -1980,6 +2355,14 @@ impl Codegen {
             let sp = self.spans[v.index()];
             let lo = sp.lo;
             let hi = sp.hi;
+            // It goes where its parameter is, which comes before it.
+            let join = self.join_of[v.index()];
+            if join != 0 {
+                let (_, p) = self.joined[join as usize - 1];
+                self.reg[v.index()] = self.reg[p.index()];
+                self.freg[v.index()] = self.freg[p.index()];
+                continue;
+            }
 
             // Expire ended intervals.
             if lo > expire_at {
@@ -2133,6 +2516,12 @@ impl Codegen {
                 }
                 None => self.spilled.push(v),
             }
+        }
+
+        // The parameter may have lost its register since.
+        for &(v, p) in &self.joined {
+            self.reg[v.index()] = self.reg[p.index()];
+            self.freg[v.index()] = self.freg[p.index()];
         }
 
         // Record which callee-saved registers were used.
@@ -2418,6 +2807,8 @@ impl Codegen {
             | Fold::Shifted(..)
             | Fold::Rot(..)
             | Fold::Ubfx(..)
+            | Fold::Mul(..)
+            | Fold::Rem(_)
             | Fold::Fwd(_) => (self.load_gpr(addr, SCRATCH0), None, offset),
         }
     }
@@ -2466,6 +2857,42 @@ impl Codegen {
         int_cond(cc)
     }
 
+    /// The bit that the compare `inst` (`a cc b`) tells from, if it is one:
+    /// the one a folded `band` keeps, or the sign. It is set for `ne` and
+    /// `slt`.
+    fn bit_test(
+        &self,
+        func: &Function,
+        inst: Inst,
+        cc: IntCC,
+        a: Value,
+        b: Value,
+    ) -> Option<(Value, u8)> {
+        match self.fold[inst.index()] {
+            Fold::Tst(p, q) => self.one_bit(func, p, q),
+            _ if matches!(cc, IntCC::Slt | IntCC::Sge)
+                && self.konst[b.index()] == Some(0)
+                && self.konst[a.index()].is_none()
+                && !self.far =>
+            {
+                Some((a, func.value_type(a).bits() as u8 - 1))
+            }
+            _ => None,
+        }
+    }
+
+    /// The bit of one of `p` and `q` that the other, a constant, keeps, if it
+    /// keeps one and `tbz` reaches.
+    fn one_bit(&self, func: &Function, p: Value, q: Value) -> Option<(Value, u8)> {
+        let (x, k) = match (self.konst[p.index()], self.konst[q.index()]) {
+            (None, Some(k)) => (p, k),
+            (Some(k), None) => (q, k),
+            _ => return None,
+        };
+        let k = k as u64 & width_mask(func.value_type(x));
+        (k.is_power_of_two() && !self.far).then_some((x, k.trailing_zeros() as u8))
+    }
+
     /// Sets the zero flag for `p & q == 0`, in the width of `ty`.
     fn tst(&mut self, ty: Type, p: Value, q: Value) {
         let (p, q) = if self.konst[p.index()].is_some() {
@@ -2506,6 +2933,7 @@ impl Codegen {
                 self.test_nonzero(ty, rx);
                 if zero { Cond::EQ } else { Cond::NE }
             }
+            Some(Flags::Bit(v, ..)) if v == cond => unreachable!("only for a branch"),
             _ => {
                 let rc = self.load_gpr(cond, SCRATCH2);
                 let ty = func.value_type(cond);
@@ -2539,6 +2967,9 @@ impl Codegen {
                 let rx = self.extend_narrow(ty, false, rx, SCRATCH0);
                 Test::Zero(rx, ty == Type::I64, zero)
             }
+            Some(Flags::Bit(v, x, bit, clear)) if v == cond => {
+                Test::Bit(self.load_gpr(x, SCRATCH0), bit, clear)
+            }
             _ => {
                 let ty = func.value_type(cond);
                 let rc = self.load_gpr(cond, SCRATCH0);
@@ -2563,6 +2994,7 @@ impl Codegen {
                     self.asm.cbnz(w64, r, target);
                 }
             }
+            Test::Bit(r, bit, clear) => self.asm.tbz(r, bit, clear == when, target),
         }
     }
 
@@ -2637,6 +3069,15 @@ impl Codegen {
             }
             InstData::Binary { op, args: [a, b] } => match self.fold[inst.index()] {
                 Fold::None => self.emit_binary(func, op, res[0], a, b),
+                Fold::Rem(q) => {
+                    let w64 = func.value_type(a) == Type::I64;
+                    let d = self.dst_gpr(res[0]);
+                    let ra = self.load_gpr(a, SCRATCH0);
+                    let rq = self.load_gpr(q, SCRATCH1);
+                    let rb = self.load_gpr(b, SCRATCH2);
+                    self.asm.msub(w64, d, rq, rb, ra);
+                    self.finish_gpr(res[0], d);
+                }
                 fold => self.emit_shift_fold(func, op, res[0], fold),
             },
             InstData::Unary { op, arg: x } => {
@@ -2663,6 +3104,10 @@ impl Codegen {
                             && self.adjacent[inst.index()]
                         {
                             Flags::Zero(res[0], a, func.value_type(a), cc == IntCC::Eq)
+                        } else if self.adjacent[inst.index()]
+                            && let Some((x, bit)) = self.bit_test(func, inst, cc, a, b)
+                        {
+                            Flags::Bit(res[0], x, bit, matches!(cc, IntCC::Eq | IntCC::Sge))
                         } else {
                             Flags::Cond(res[0], self.int_flags(func, inst, cc, a, b))
                         },
@@ -2986,6 +3431,19 @@ impl Codegen {
                 );
             }
             InstData::Jump { dest } => {
+                if let Some(head) = self.small_head(func, dest.block) {
+                    let args = func.list(dest.args);
+                    if !args.is_empty() {
+                        self.emit_parallel_move(func, args, func.block_params(head));
+                    }
+                    self.flags = None;
+                    for &i in func.block_insts(head) {
+                        if !self.no_code[i.index()] {
+                            self.emit_inst(func, i, next_block)?;
+                        }
+                    }
+                    return Ok(());
+                }
                 self.emit_edge(func, dest.block, dest.args, next_block);
                 if next_block == Some(dest.block) && func.list(dest.args).is_empty() {
                     self.flags = flags;
@@ -2997,7 +3455,16 @@ impl Codegen {
                 then_dest,
                 else_dest,
             } => {
-                let test = self.branch_test(func, cond, flags);
+                let test = match self.fold[inst.index()] {
+                    Fold::Tst(p, q) => match self.one_bit(func, p, q) {
+                        Some((x, bit)) => Test::Bit(self.load_gpr(x, SCRATCH0), bit, false),
+                        None => {
+                            self.tst(func.value_type(p), p, q);
+                            Test::Flags(Cond::NE)
+                        }
+                    },
+                    _ => self.branch_test(func, cond, flags),
+                };
                 let then_empty = self.no_moves(func, then_dest.block, then_dest.args);
                 let else_empty = self.no_moves(func, else_dest.block, else_dest.args);
 
@@ -3142,6 +3609,51 @@ impl Codegen {
         Ok(())
     }
 
+    /// The block that a jump to `to` goes back to, if that is the head of a
+    /// loop that does little but test whether to go on: its code then goes
+    /// here again in place of the jump, so that a round of the loop takes one
+    /// branch, not two. (Here the registers are as they are at the head, so
+    /// the same code does the same.)
+    fn small_head(&self, func: &Function, to: Block) -> Option<Block> {
+        let head = self.goto_block[to.index()];
+        if self.block_start[head.index()] > self.block_at {
+            return None;
+        }
+        self.small(func, head).then_some(head)
+    }
+
+    /// Whether `block` does little but test which way to go on.
+    fn small(&self, func: &Function, block: Block) -> bool {
+        let mut n = 0;
+        for &i in func.block_insts(block) {
+            if self.no_code[i.index()] {
+                continue;
+            }
+            n += 1;
+            match func.inst(i) {
+                InstData::Brif { .. } => return true,
+                InstData::Icmp { .. }
+                | InstData::Fcmp { .. }
+                | InstData::Binary { .. }
+                | InstData::Load { .. }
+                | InstData::StackLoad { .. }
+                    if n < 4 => {}
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether a loop with no other loop in it starts at `block`, by the
+    /// layout, and whether a jump goes back to it.
+    fn heads_innermost_loop(&self, block: Block) -> Option<bool> {
+        let start = self.block_start[block.index()];
+        let after = self.heads.partition_point(|e| e.0 <= start);
+        let (s, end, jump) = self.heads[after.checked_sub(1)?];
+        let inner = self.heads.get(after).is_none_or(|next| next.0 > end);
+        (s == start && inner).then_some(jump)
+    }
+
     fn emit_epilogue(&mut self) {
         // Restore callee-saved FPRs in pairs.
         let mut i = 0;
@@ -3201,6 +3713,15 @@ impl Codegen {
             Fold::Ubfx(x, lsb, width) => {
                 let rx = self.load_gpr(x, SCRATCH0);
                 self.asm.ubfm(w64, d, rx, lsb, lsb + width - 1);
+            }
+            Fold::Mul(a, x, y) => {
+                let ra = self.load_gpr(a, SCRATCH0);
+                let rx = self.load_gpr(x, SCRATCH1);
+                let ry = self.load_gpr(y, SCRATCH2);
+                match op {
+                    BinaryOp::Iadd => self.asm.madd(w64, d, rx, ry, ra),
+                    _ => self.asm.msub(w64, d, rx, ry, ra),
+                }
             }
             _ => unreachable!(),
         }
@@ -3361,8 +3882,8 @@ impl Codegen {
                 // Trap on division by zero, unless dividing by a constant.
                 let k = kb.map(|k| ext(k, ty, signed));
                 if k.is_none_or(|k| k == 0) {
-                    self.asm.cbnz_rel(w64, rhs, 2);
-                    self.asm.brk(0);
+                    let trap = self.trap();
+                    self.asm.cbz(w64, rhs, trap);
                 }
                 // For signed 32/64-bit `sdiv`, trap on INT_MIN / -1 (`srem` gives 0).
                 if signed
@@ -3370,18 +3891,11 @@ impl Codegen {
                     && matches!(ty, Type::I32 | Type::I64)
                     && k.is_none_or(|k| k == -1)
                 {
-                    let ok = self.asm.new_label();
+                    // If `rhs` is -1, `lhs - 1` overflows for the minimum only.
+                    let trap = self.trap();
                     self.asm.cmn_imm(w64, rhs, 1);
-                    self.asm.b_cond(Cond::NE, ok);
-                    if w64 {
-                        self.asm.movz(true, SCRATCH2, 0x8000, 3);
-                    } else {
-                        self.asm.movz(false, SCRATCH2, 0x8000, 1);
-                    }
-                    self.asm.cmp_reg(w64, lhs, SCRATCH2);
-                    self.asm.b_cond(Cond::NE, ok);
-                    self.asm.brk(0);
-                    self.asm.bind(ok);
+                    self.asm.ccmp_imm(w64, lhs, 1, 0, Cond::EQ);
+                    self.asm.b_cond(Cond::VS, trap);
                 }
                 if is_rem {
                     if signed {
@@ -3399,6 +3913,21 @@ impl Codegen {
             _ => unreachable!(),
         }
         self.finish_gpr(res, d);
+    }
+
+    /// Where to branch to trap.
+    fn trap(&mut self) -> Label {
+        let asm = &mut self.asm;
+        *self.trap.get_or_insert_with(|| asm.new_label())
+    }
+
+    /// `d = k`, from the literal pool if that is fewer instructions.
+    fn const_into(&mut self, d: Gpr, k: u64) {
+        if imm64_insts(k) > 2 {
+            self.asm.ldr_lit(d.0, false, k, true);
+        } else {
+            self.asm.mov_imm64(d, k);
+        }
     }
 
     /// `d = x + k`.
@@ -3525,7 +4054,7 @@ impl Codegen {
                     neg,
                 } => {
                     if w64 {
-                        self.asm.mov_imm64(SCRATCH2, magic as u64);
+                        self.const_into(SCRATCH2, magic as u64);
                         self.asm.smulh(SCRATCH2, x, SCRATCH2);
                     } else {
                         // The high half of the 64-bit product.
@@ -3566,7 +4095,7 @@ impl Codegen {
                 }
                 divide::Unsigned::Magic { magic, shift, add } => {
                     if w64 {
-                        self.asm.mov_imm64(SCRATCH2, magic);
+                        self.const_into(SCRATCH2, magic);
                         self.asm.umulh(SCRATCH2, x, SCRATCH2);
                     } else {
                         self.asm.mov_reg(false, SCRATCH1, x);
@@ -3729,6 +4258,7 @@ impl Codegen {
                 let rx = self.load_gpr(x, SCRATCH0);
                 let d = self.dst_gpr(res);
                 match from {
+                    _ if self.is_bool[x.index()] => self.asm.mov_reg(true, d, rx),
                     Type::I8 => self.asm.uxtb(d, rx),
                     Type::I16 => self.asm.uxth(d, rx),
                     Type::I32 => self.asm.mov_reg(false, d, rx), // 32-bit mov zero-extends to 64
@@ -3751,7 +4281,8 @@ impl Codegen {
             ConvertOp::Ireduce => {
                 let rx = self.load_gpr(x, SCRATCH0);
                 let d = self.dst_gpr(res);
-                self.asm.mov_reg(false, d, rx);
+                // (The upper bits of a narrower integer mean nothing.)
+                self.asm.mov_reg(true, d, rx);
                 self.finish_gpr(res, d);
             }
             ConvertOp::FcvtFromSint => {
@@ -4260,19 +4791,23 @@ impl Codegen {
                 Some(i) => {
                     let (s, d, tmp) = (self.pm_src[i], self.pm_dst[i], self.pm_tmp[i]);
                     if func.value_type(d).is_int() {
-                        let r = if tmp {
-                            SCRATCH2
-                        } else {
-                            self.load_gpr(s, SCRATCH0)
-                        };
-                        self.store_gpr(d, r);
+                        match self.gpr_of(d) {
+                            _ if tmp => self.store_gpr(d, SCRATCH2),
+                            Some(g) => self.load_gpr_into(s, g),
+                            None => {
+                                let r = self.src_gpr(s, SCRATCH0);
+                                self.store_gpr(d, r);
+                            }
+                        }
                     } else {
-                        let f = if tmp {
-                            FSCRATCH1
-                        } else {
-                            self.load_fpr(s, FSCRATCH0)
-                        };
-                        self.store_fpr(d, f);
+                        match self.fpr_of(d) {
+                            _ if tmp => self.store_fpr(d, FSCRATCH1),
+                            Some(g) => self.load_fpr_into(s, g),
+                            None => {
+                                let f = self.load_fpr(s, FSCRATCH0);
+                                self.store_fpr(d, f);
+                            }
+                        }
                     }
                     self.pm_src.swap_remove(i);
                     self.pm_dst.swap_remove(i);
@@ -4329,6 +4864,8 @@ enum Test {
     /// On a register (64-bit if the `bool`): taken if it is zero (`true`)
     /// or not (`false`).
     Zero(Gpr, bool, bool),
+    /// On a bit of a register: taken if it is clear (`true`) or set.
+    Bit(Gpr, u8, bool),
 }
 
 /// The compare of the same operands swapped: `a cc b` is `b swap_cc(cc) a`.
@@ -4486,6 +5023,8 @@ fn is_pure(inst: &InstData) -> bool {
             BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem
         ),
         InstData::Convert { op, .. } => op != ConvertOp::FcvtToSint,
+        InstData::StackLoad { .. } => true,
+        InstData::Load { notrap, .. } => notrap,
         _ => false,
     }
 }

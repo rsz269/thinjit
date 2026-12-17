@@ -130,6 +130,8 @@ enum FixupKind {
     B26,
     /// 19-bit word-offset branch (`b.cond`, `cbz`, `cbnz`).
     B19,
+    /// 14-bit word-offset branch (`tbz`, `tbnz`).
+    B14,
     /// 21-bit byte-offset `adr`.
     Adr21,
     /// 32-bit signed byte offset from `base` (for jump tables).
@@ -151,6 +153,8 @@ pub(crate) struct Asm {
     /// The literal pool, placed after the code: each entry's label, its
     /// value, and whether loads of the same value may share it.
     lits: Vec<(Label, u64, bool)>,
+    /// A `tbz` did not reach its target (`finish_into`).
+    pub(crate) too_far: bool,
 }
 
 #[inline]
@@ -164,6 +168,7 @@ impl Asm {
         self.labels.clear();
         self.fixups.clear();
         self.lits.clear();
+        self.too_far = false;
     }
 
     /// `ldr rt, =value` from the literal pool: `xN` (`fp` false) or `dN`.
@@ -261,6 +266,18 @@ impl Asm {
                     }
                     let mut w = u32::from_le_bytes(self.code[at..at + 4].try_into().unwrap());
                     w |= ((diff as u32) & 0x7ffff) << 5;
+                    self.code[at..at + 4].copy_from_slice(&w.to_le_bytes());
+                }
+                FixupKind::B14 => {
+                    let diff = (target as i64 - f.at as i64) >> 2;
+                    if !(-(1 << 13)..(1 << 13)).contains(&diff) {
+                        self.too_far = true;
+                        return Err(crate::Error::Unsupported(
+                            "bit test target out of 14-bit range".into(),
+                        ));
+                    }
+                    let mut w = u32::from_le_bytes(self.code[at..at + 4].try_into().unwrap());
+                    w |= ((diff as u32) & 0x3fff) << 5;
                     self.code[at..at + 4].copy_from_slice(&w.to_le_bytes());
                 }
                 FixupKind::Adr21 => {
@@ -698,6 +715,19 @@ impl Asm {
     pub(crate) fn mul(&mut self, w64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
         self.emit(
             sf(w64) | 0x1b00_7c00 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32,
+        );
+    }
+
+    /// `rd = ra + rn * rm`.
+    #[inline]
+    pub(crate) fn madd(&mut self, w64: bool, rd: Gpr, rn: Gpr, rm: Gpr, ra: Gpr) {
+        self.emit(
+            sf(w64)
+                | 0x1b00_0000
+                | u32::from(rm.0) << 16
+                | u32::from(ra.0) << 10
+                | u32::from(rn.0) << 5
+                | u32::from(rd.0),
         );
     }
 
@@ -1217,6 +1247,32 @@ impl Asm {
         });
     }
 
+    /// `tbz rt, #bit, target` (`clear`), or `tbnz`.
+    #[inline]
+    pub(crate) fn tbz(&mut self, rt: Gpr, bit: u8, clear: bool, target: Label) {
+        self.fixups.push(Fixup {
+            at: self.pos(),
+            target,
+            kind: FixupKind::B14,
+        });
+        let op = if clear { 0x3600_0000 } else { 0x3700_0000 };
+        let b = u32::from(bit);
+        self.emit(op | (b >> 5) << 31 | (b & 31) << 19 | u32::from(rt.0));
+    }
+
+    /// `ccmp rn, #imm5, #nzcv, cc`: if `cc` holds, compares; else the flags
+    /// are `nzcv`.
+    pub(crate) fn ccmp_imm(&mut self, w64: bool, rn: Gpr, imm5: u32, nzcv: u32, cc: Cond) {
+        self.emit(
+            sf(w64)
+                | 0x7a40_0800
+                | imm5 << 16
+                | u32::from(cc.0) << 12
+                | u32::from(rn.0) << 5
+                | nzcv,
+        );
+    }
+
     /// Short backward `cbnz` with a known negative word offset (for LL/SC loops).
     #[inline]
     pub(crate) fn cbnz_rel(&mut self, w64: bool, rt: Gpr, word_offset: i32) {
@@ -1259,10 +1315,16 @@ impl Asm {
         self.emit(0xd65f_03c0);
     }
 
-    #[cfg(test)]
     #[inline]
     pub(crate) fn nop(&mut self) {
         self.emit(0xd503_201f);
+    }
+
+    /// Pads with `nop` up to a multiple of `to` bytes.
+    pub(crate) fn align_code(&mut self, to: u32) {
+        while !self.pos().is_multiple_of(to) {
+            self.nop();
+        }
     }
 
     #[inline]
