@@ -5385,3 +5385,47 @@ fn divisions_that_trap() {
         assert_eq!((op, x, y, got), (op, x, y, (traps, !traps)));
     }
 }
+
+/// A loop of one block that swaps its floats for the next round and passes one
+/// of this round's on when it ends.
+#[test]
+fn a_loop_passes_on_a_float_it_also_rotates() {
+    extern "C" fn nothing(x: i64) -> i64 {
+        x
+    }
+    let mut m = Module::new();
+    let sig = Signature::new(&[I64], &[I64]);
+    let h = m.declare_extern("nothing", sig.clone(), nothing as *const u8);
+    let f = jit!(
+        &mut m,
+        fn(i64, f64, f64, f64) -> f64,
+        &[I64, F64, F64, F64],
+        &[F64],
+        |b, p| {
+            let (body, after) = (b.create_block(), b.create_block());
+            let count = b.append_block_param(body, I64);
+            let [x, y, z] = [(); 3].map(|()| b.append_block_param(body, F64));
+            let last = b.append_block_param(after, F64);
+            let zero = b.ins().iconst(I64, 0);
+            b.ins().jump(body, &[zero, p[1], p[2], p[3]]);
+            b.switch_to_block(body);
+            let next = b.ins().iadd_imm(count, 1);
+            let more = b.ins().icmp(IntCC::Slt, next, p[0]);
+            b.ins().brif(more, body, &[next, y, z, x], after, &[y]);
+            b.switch_to_block(after);
+            let h = b.import_function(h, sig);
+            b.ins().call(h, &[count]);
+            // last * 100 + x * 10 + y
+            let hundred = b.ins().f64const(100.0);
+            let ten = b.ins().f64const(10.0);
+            let a = b.ins().fmul(last, hundred);
+            let c = b.ins().fmul(x, ten);
+            let r = b.ins().fadd(a, c);
+            let r = b.ins().fadd(r, y);
+            b.ins().return_(&[r]);
+        }
+    );
+    for (n, want) in [(1, 212.0), (2, 323.0), (3, 131.0), (4, 212.0)] {
+        assert_eq!((n, f(n, 1.0, 2.0, 3.0)), (n, want));
+    }
+}

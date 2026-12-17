@@ -4314,7 +4314,10 @@ impl Codegen {
                 len += 1;
             }
         }
-        let emit = |a: &mut Asm, src: Loc, dst: Loc| match (src, dst) {
+        // `saved`: a cycle's value is in `xmm0`, which a move between slots must
+        // then leave alone. When only cycles are left they share nothing, and
+        // one is done before the next is broken: one value is saved at a time.
+        let emit = |a: &mut Asm, src: Loc, dst: Loc, saved: bool| match (src, dst) {
             (Loc::Imm(c), Loc::Gpr(d)) => a.mov_imm32(true, d, c),
             (Loc::Imm(c), Loc::Slot(d)) => a.mov_imm32(true, frame_at!(self, d), c),
             (Loc::Imm(c), Loc::Xmm(d)) => {
@@ -4333,20 +4336,24 @@ impl Codegen {
             (Loc::Xmm(s), Loc::Gpr(d)) => a.movq_from_xmm(d, s),
             (Loc::Slot(s), Loc::Gpr(d)) => a.load64(d, frame_at!(self, s)),
             (Loc::Slot(s), Loc::Xmm(d)) => a.movsd_load(d, frame_at!(self, s)),
+            (Loc::Slot(s), Loc::Slot(d)) if saved => {
+                a.load64(RCX, frame_at!(self, s));
+                a.store64(frame_at!(self, d), RCX);
+            }
             (Loc::Slot(s), Loc::Slot(d)) => {
-                // `xmm0` is never a GPR or slot cycle-breaker.
                 a.movsd_load(XMM0, frame_at!(self, s));
                 a.movsd_store(frame_at!(self, d), XMM0);
             }
             (_, Loc::Imm(_)) => unreachable!("destination is never an immediate"),
         };
+        let mut saved = false;
         while len > 0 {
             if let Some(i) = (0..len).find(|&i| {
                 let dst = pending[i].1;
                 (0..len).all(|j| j == i || pending[j].0 != dst)
             }) {
                 let (src, dst) = pending[i];
-                emit(&mut self.asm, src, dst);
+                emit(&mut self.asm, src, dst, saved);
                 len -= 1;
                 pending[i] = pending[len];
             } else {
@@ -4357,7 +4364,8 @@ impl Codegen {
                 } else {
                     Loc::Gpr(RCX)
                 };
-                emit(&mut self.asm, dst0, scratch);
+                emit(&mut self.asm, dst0, scratch, false);
+                saved = scratch == Loc::Xmm(XMM0);
                 for m in &mut pending[..len] {
                     if m.0 == dst0 {
                         m.0 = scratch;
