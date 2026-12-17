@@ -4,7 +4,7 @@
 //! Cranelift-like builder (`builder`). Nothing is abstracted away: memory,
 //! object layout, calls into a runtime and dispatch are the front end's to
 //! write out as loads, stores and calls. The output is machine code for the host
-//! (x86-64, System V, for now), placed in executable memory by a `Module`.
+//! (x86-64 or AArch64), placed in executable memory by a `Module`.
 //!
 //! ```
 //! use thinjit::{FunctionBuilder, Function, Module, Signature, Type};

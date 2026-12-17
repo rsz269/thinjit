@@ -45,7 +45,7 @@ Calls between functions are plain `call` and `ret`. That was decided 2026-12-08,
 The unwinder is the runtime's; thinjit's part is the contract:
 
 - **Finding the pad:** `Module::landing_pad(return_address)` gives the landing pad of a `try_call` whose call returns to `return_address`, or `None`.
-- **Walking frames:** a walker goes from return address to return address. `Module::frame_at(return_address)` gives the caller's `Frame`: its size, which is how far the caller's own return address is above the callee's, and how far its frame pointer is under that (`return_at`). `get_frame_pointer` gives the raising frame's frame pointer to start from; its return address is `return_at` above it, which is `RETURN_ADDRESS_AT` in an internal function (0 on x86-64, 8 on AArch64) and 8 in others. A host with a table of its own takes the same from `CompiledFunction::frame`. (Until 2026-12-16 the caller's frame pointer was also kept at `fp`; an internal function on x86-64 no longer keeps it.)
+- **Walking frames:** a walker goes from return address to return address. `Module::frame_at(return_address)` gives the caller's `Frame`: its size, which is how far the caller's own return address is above the callee's, and how far its frame pointer is under that (`return_at`). `get_frame_pointer` gives the raising frame's frame pointer to start from; its return address is `return_at` above it, which is `RETURN_ADDRESS_AT`, 0, in an internal function (until 2026-12-17 it was 8 on AArch64) and 8 in others. A host with a table of its own takes the same from `CompiledFunction::frame`. (Until 2026-12-16 the caller's frame pointer was also kept at `fp`; an internal function no longer keeps it, on AArch64 since 2026-12-17.)
 - **Resuming:** set `rbp` to the frame being resumed and jump to the pad. The pad resets `rsp` itself from `rbp`. Every other register is clobbered. A function with a `try_call` therefore saves the callee-saved registers (`rbx`, `r12`–`r15`) in its prologue and restores them before it returns, so that its caller gets them back as the System V convention promises even after a landing pad (2026-12-08; found integrating with the host, whose trampoline from Rust into compiled code catches exceptions). Functions without a `try_call` save the ones they use (register allocation, below).
 
 This works because no value live across a `try_call`, or passed to its edges, is in a register: those values are in the frame. Values in callee-saved registers across plain calls belong to frames that unwinding abandons, and the catching frame restores its caller's registers when it returns.
@@ -70,7 +70,7 @@ One pass over the blocks in layout order. At first every SSA value had an 8-byte
 
 Properties that matter to the host:
 
-- **Frame pointer kept** (`push rbp; mov rbp, rsp`) by `SystemV` functions, and by all on AArch64. On x86-64 internal functions keep none and address their frame from `rsp` (2026-12-16, below).
+- **Frame pointer kept** (`push rbp; mov rbp, rsp`) by `SystemV` functions. Internal functions keep none and address their frame from the stack pointer (x86-64 2026-12-16, AArch64 2026-12-17, below).
 - **No callee-saved registers used, and no value is ever held only in a register across a call.** At any call site, every live value is in the frame. A landing pad therefore needs no register state restored, which makes `try_call` simple to add (see the gaps below).
 - **Calls to module functions go through a cell.** A function can be defined again and callers pick up the new code at the next `finalize`. The host recompiles functions that keep leaving compiled code, so it needs this.
 
@@ -320,6 +320,33 @@ Compile time paid for it: 220 / 201 / 215 ns per instruction before (small / med
 
 Small functions do not get faster in time with fewer instructions: their cost is mostly per function (clearing and sizing buffers), and the last row's small figure moves by 2% between builds of the same code.
 
+### AArch64 brought up to x86-64 (2026-12-17)
+
+The x86-64 backend had got ahead with near calls, cold blocks and frames without a frame pointer. The 26 workloads of [thinjit-bench](host-benchmarks.md) decided what to do here. Cycles, geometric mean over them, against commit c1fdf49:
+
+| | Google Axion | Cortex-A76 |
+|---|---:|---:|
+| run time | 0.70 | 0.73 |
+| compile time | 1.10 | 1.08 |
+
+What was done:
+
+- **Loops.** A short test at a loop's head is copied to its back jump (`small_head`). A value passed for a block's parameter is computed in the parameter's register when nothing reads the parameter after that (`join_params`). Every instruction therefore reads its operands before it writes a result. Innermost loops start at a multiple of 32 bytes: on Axion loops that start 6, 7, 14 or 15 instructions past a multiple of 64 took up to 50% longer.
+- **Instructions.** `madd` and `msub`; `tbz` and `tbnz`, for which a function is compiled again without them if one does not reach; a remainder from the quotient of the same operands; division traps out of line; constants made where they go.
+- **Layout.** Cold blocks go last, and landing pads after them.
+- **Internal functions keep no frame pointer**, and leaf functions save no return address. `RETURN_ADDRESS_AT` is 0 here too. `SystemV` functions make `x29` again after an internal call.
+- **Reloads.** Registers that nothing is allocated to keep what was last read from or written to a slot (`kept_regs`). A branch hands them on to blocks reached from it alone.
+- **`try_call` of a C function.** Values no landing pad leads to may stay in the registers it keeps (`pad_reads`).
+- **Near calls and links** with `bl` (see "Near calls"). `helper` took 0.38 of the time on the A76, and no less on Axion.
+
+Compiling first took 1.19 times as long. Keeping the buffers of the analysis between functions, and sorting the values by start in place, brought that to 1.10 and 1.08.
+
+`flags` runs 2.2 times as long as before on the A76. Its branch is mispredicted more or less depending on where it is in memory, as a sweep over positions showed (36,000 to 107,000 cycles). No general rule came out of that.
+
+x86-64 does not have the loop changes or the registers that keep slots' values. Whether they pay there is open.
+
+Tests: `values_passed_on_to_the_next_round`, `products_added_and_remainders_of_quotients`, `branches_on_bits`, `divisions_that_trap`, `near_code_past_all_that_is_near`, and the tests of near calls, links and frame sizes, which now run on both. The generator of the differential test makes counted loops, loops with their test at the end, calls in loops, products in sums and conditions on single bits. 20,000 cases pass on both machines. Bugs planted in the new code were caught, but for one that only weakened a check that other code makes unneeded. The new loops also found an old bug on x86-64: a cycle of moves through an xmm register and stack slots lost a value.
+
 ### macOS on Apple Silicon (2026-12-13)
 
 The AArch64 backend ran on macOS unchanged: it never allocates `x18`, and its executable memory and cache flush already had macOS branches. What needed changing was the test code: `thinjit-ref`'s assembly helpers now name themselves through `sym` operands, which give them the leading underscore of Mach-O names. `.github/workflows/macos.yml` runs the build, the tests, clippy and the differential test (20,000 cases by default) on GitHub's `macos-26` (macOS 26.7) or `xcode-27` (macOS 27.0) runner, an Apple M1 VM with 3 cores; it is started by hand only. Both passed on 2026-12-13.
@@ -328,6 +355,7 @@ Open questions:
 - Apple's convention differs from AAPCS64 in two places. Stack arguments are packed by their size, which does not arise while thinjit refuses more than 8 integer or float arguments. And a caller extends `i8`/`i16` arguments to 32 bits, which a callee may rely on. Whether thinjit does that when it calls a C function with narrow arguments, and whether the differential test makes such calls, is not checked yet.
 - Executable memory is mapped without `MAP_JIT`. That works for a process without the hardened runtime, as the tests are; a signed application with the hardened runtime would need `MAP_JIT` and `pthread_jit_write_protect_np`.
 - No compile-time or run-time figures yet: the runners are shared VMs.
+- The AArch64 changes of 2026-12-17, near calls among them, have not run there yet.
 
 ### x86-64: the AArch64 techniques (2026-12-12)
 
@@ -369,7 +397,7 @@ On x86-64 a call of an absolute address took two instructions, `movabs rax, imm6
 - An external function declared within 1 GiB of the anchor (less a page) is near (`Module::near_calls`): any two addresses in the window are less than 2 GiB apart. `define_function` tells its compiler which (`Compiler::set_near_calls`), and calls of those compile to `call rel32`, with a relocation marked `near` at the displacement. A host compiling with a `Compiler` of its own does the same; `install` refuses near calls a module cannot reach.
 - `finalize` takes whole pages from the reservation, fills in the displacements now that the code's address is known, then makes the pages writable, copies the code and makes them executable (`commit`), as before with fresh memory. When the window has no space left, code without near calls goes to fresh memory anywhere; code with them fails to finalize.
 - Calls of the module's own functions still go through their cells (`movabs rax, cell; call [rax]`), so that redefinition keeps working. `call_indirect` of a constant address still loads it.
-- AArch64 does not have it: `bl` reaches 128 MiB, which would need veneers. The module is one made with `new` there.
+- AArch64 has it since 2026-12-17, with `bl`, which reaches 128 MiB: the window is 64 MiB each way, reserved 4 MiB at a time. It can fill up, so code with near calls then goes to fresh memory too, and calls through stubs added after it (`reach_from_afar`).
 
 The differential test compiles each random function twice, with and without near calls. In the host: instructions −0.10% over its 65 benchmarks (one per call); cycles −0.48% (best of three alternating runs), single benchmarks moving −12% to +14% with the same instruction counts: where the code falls.
 
@@ -387,7 +415,7 @@ Tests: `pinned_parameters_survive_calls_and_unwinding`, `the_pinned_convention_t
 
 A host that compiles functions one by one as they get hot has calls of functions not compiled yet. It had to read the callee's address from memory, test it and call through it, each time.
 
-`Module::declare_link(name, sig)` declares a function that stands for another: `set_link(id, Some(function))` says which, and `None` again for none. `is_linked` in the IR is nonzero where it stands for one, and only then may the link be called. In a module with code near the host's, where `is_linked` is used only by the `brif` right after it, whose edges have no arguments, the two are one 5-byte instruction: `jmp` to the other way while the link is not set, and `nop` once it is. The call is one `call rel32`. `set_link` rewrites both in place, at every use. Elsewhere, on AArch64 always, the test and the call read the link's cell, which is 0 while it is not set.
+`Module::declare_link(name, sig)` declares a function that stands for another: `set_link(id, Some(function))` says which, and `None` again for none. `is_linked` in the IR is nonzero where it stands for one, and only then may the link be called. In a module with code near the host's, where `is_linked` is used only by the `brif` right after it, whose edges have no arguments, the two are one 5-byte instruction (4 bytes on AArch64): `jmp` to the other way while the link is not set, and `nop` once it is. The call is one `call rel32`. `set_link` rewrites both in place, at every use. Elsewhere the test and the call read the link's cell, which is 0 while it is not set.
 
 Rewriting makes the page writable and then executable again, so no other thread may be running the module's code at the time: a host that shares a module between threads must not set links while they run. `CompiledFunction::link_tests` gives the places, and `Module::relocated` shows the tests as `nop`.
 
@@ -807,12 +835,12 @@ Beyond single instructions:
 | `atomic_load`, `atomic_store` (and rmw, cas, fence) | The heap's "collection wanted" flag | **Done**. |
 | Tail calls, `CallConv::Tail` | Calls between compiled functions (today) | Tail calls **not needed**: calls use `call`/`ret` (decided 2026-12-08). `CallConv::Internal` is **done** (2026-12-11) for JIT-to-JIT calls without callee-saved register saves. |
 | Variables (`declare_var`, `def_var`, `use_var`) | Values the emitter keeps across its blocks (one per bytecode instruction): the register-file and module-slot pointers, reloaded after each call of the VM; unboxed doubles, one variable per bytecode register; and the length and items of a list or tuple, merged after a two-way branch | **Done** as stack slots, same names and meaning (see "Variables"). `seal_block` and `seal_all_blocks` are not needed and do not exist; the port drops those calls. |
-| `set_cold_block` (29 uses) | Moving rarely run code out of the way | **Done** (2026-12-14): the code of cold blocks goes last, with `finalize`, the values placed as before; see "Cold blocks" under "Closing the run-time gap". |
+| `set_cold_block` (29 uses) | Moving rarely run code out of the way | **Done** (2026-12-14; AArch64 2026-12-17): the code of cold blocks goes last, with `finalize`, the values placed as before; see "Cold blocks" under "Closing the run-time gap". |
 | Machine-code listing | Listings of compiled code | **Done** (2026-12-08). `FunctionBuilder::set_srcloc` as in Cranelift; `CompiledFunction` gives the code, `srclocs()` (byte spans by source location), `relocs()` (call sites), `data_ranges()` (jump tables) and `landing_pads()`. See "Compiling apart from installing". |
 | More than 6 integer / 8 float arguments; several return values | Not yet known | Fails with a clear error if the port needs it. |
 | `Send` modules | Threads | **Done** (2026-12-08). `Module` is `Send + Sync`; `Compiler` and `CompiledFunction` are `Send`, so compiling can run on a background thread. See "Threads". |
 | `f32`, `i128`, SIMD | Not used by the host | Not planned. |
-| AArch64 | The host on ARM machines | **Done** (2026-12-12). ARMv8.0-A, AAPCS64 and the internal convention. See "AArch64 (2026-12-12)". |
+| AArch64 | The host on ARM machines | **Done** (2026-12-12). ARMv8.0-A, AAPCS64 and the internal convention. See "AArch64 (2026-12-12)" and "AArch64 brought up to x86-64 (2026-12-17)". Missing: entries besides the first (`create_entry_block`). |
 
 ### Rounding (2026-12-08)
 

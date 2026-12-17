@@ -475,11 +475,15 @@ impl Reference {
                         vec![]
                     }
                     InstData::BrTable { index, table } => {
-                        // Cranelift's index is an i32; ours is any unsigned integer.
+                        // Cranelift's index is an i32; ours is any unsigned integer. One
+                        // past an i32 goes to the default, as the largest does.
                         let ty = func.value_type(index);
-                        assert!(ty != Type::I64, "translating br_table on an i64 index");
                         let mut x = v(&vals, index);
-                        if ty != Type::I32 {
+                        if ty == Type::I64 {
+                            let most = b.ins().iconst(types::I64, 0xffff_ffff);
+                            let x64 = b.ins().umin(x, most);
+                            x = b.ins().ireduce(types::I32, x64);
+                        } else if ty != Type::I32 {
                             x = b.ins().uextend(types::I32, x);
                         }
                         let jt = func.jump_table(table);

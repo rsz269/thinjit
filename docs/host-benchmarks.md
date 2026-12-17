@@ -69,6 +69,12 @@ objdump -D -b binary -m i386:x86-64 -Mintel /tmp/loop.bin
 
 The example disassembles x86-64. The raw body is for inspection only. Calls can refer to process-local addresses. The command prints jump-table ranges so they can be skipped. Compare the back edge with `float-exit` and look for the accumulator moving through the frame.
 
+On an AArch64 machine use `objdump -D -b binary -m aarch64`.
+
+## Against Cranelift
+
+`cargo run --release -p thinjit-ref --bin workloads [NAME ...]` compiles the same cases with Cranelift too, and reports its compile time, code size and run time relative to thinjit's. The results are in [benchmarks.md](benchmarks.md).
+
 ## Coverage
 
 All bodies use the internal convention. A pinned context holds a pointer to a collection flag, the body's address and a bound. The other arguments are a count and a 256-word register file. A generated platform-ABI wrapper calls the body indirectly. The module requests code near the external helper where supported. The Rust models check results, floating-point bits and every register-file word twice without resetting the storage between calls. They cover zero, one, seven and the timed input count, plus applicable cold exits and invalid guards.

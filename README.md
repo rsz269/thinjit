@@ -55,7 +55,7 @@ The IR is verified before it is compiled. A front end known to make correct IR c
   - `Internal` is for calls between compiled functions. It saves no callee-saved registers.
   - `Pinned` is `Internal` with the first two parameters kept in the same registers in every function, such as a context and a stack pointer.
 - **Exceptions:** `try_call` calls a function and names a landing pad. The unwinder is the runtime's own; thinjit tells it where the landing pads are and how large each frame is.
-- **Cold blocks:** `set_cold_block` marks code that rarely runs. On x86-64 it is placed after the rest; AArch64 ignores the mark so far.
+- **Cold blocks:** `set_cold_block` marks code that rarely runs. It is placed after the rest.
 - **Several entries** (x86-64 only so far): `create_entry_block` makes another way into a function, with a signature of its own.
 
 **Running the code**
@@ -105,6 +105,11 @@ A value that lives across no call can have a register from either row. AArch64 n
 - **Multiplication** by some constants is a shift or an addition.
 - **Jumps.** A block that only jumps on has no code; branches to it go straight to its target.
 - **Unused results** are not computed.
+- **The quotient and the remainder** of the same operands share one division.
+- **No frame pointer** in functions with an internal convention. Their frame is addressed from the stack pointer, which saves instructions in each call.
+- **Near calls.** `Module::with_code_near` places code within reach of the host's own (1 GiB on x86-64, 64 MiB on AArch64), so that its functions are called with one `call` or `bl`. Links are then called directly too, and rewritten in place when they change.
+- **Cold blocks** are placed after the rest of the code.
+- **Innermost loops** start at a multiple of 64 bytes on x86-64, 32 on AArch64.
 
 ### Only on x86-64
 
@@ -119,15 +124,8 @@ Instruction selection:
 
 - **Memory operands.** A 32- or 64-bit load used once, by the next instruction, folds into a comparison, an integer operation or an `imul`; an `f64` load into float arithmetic. A byte load that only feeds a branch becomes `cmp byte ptr [m], 0`.
 - **Flags of arithmetic.** A comparison with zero uses the flags that `and`, `or`, `xor`, `add` or `sub` already set.
-- **Division.** The quotient and the remainder of the same operands share one `div`, and a remainder only compared with zero is tested in `rdx`.
+- **Division.** A remainder only compared with zero is tested in `rdx`.
 - **Short forms:** `test` for comparisons with zero, 8- and 16-bit `cmp` for narrow integers, and 2-byte backward branches.
-
-Calls and layout:
-
-- **No frame pointer** in functions with an internal convention. Their frame is addressed from `rsp`, which saves three instructions a call.
-- **Near calls.** `Module::with_code_near` places code within reach of the host's own, so that its functions are called with one 5-byte `call`. Links are then called directly too, and rewritten in place when they change.
-- **Cold blocks** are placed after the rest of the code.
-- **Innermost loops** start at a multiple of 64 bytes.
 
 ### Only on AArch64
 
@@ -136,6 +134,9 @@ Register allocation:
 - **The value to evict** is the one that ends last.
 - **Argument registers.** A parameter stays in the register it arrives in if no call comes before its last use. A call's arguments move as one parallel move, so a value may stay in an argument register up to the call that reads it last.
 - **Loop parameters.** Each jump back to a loop writes its parameters again, so a call after a parameter's last read does not count as one it lives across.
+- **Values for the next round.** The `i + 1` of a loop is computed in the register of `i`, when `i` is not read after it, so the jump back has nothing to move. The same holds for other values passed to a block at the end of the one they are computed in.
+- **Registers left over** keep what was last read from or written to the frame, so it is not read again.
+- **Landing pads.** A value that no landing pad leads to may stay in a register across a `try_call` of a C function.
 
 Instruction selection:
 
@@ -143,7 +144,14 @@ Instruction selection:
 - **Constants.** A 64-bit constant that would take more than two instructions is loaded from a literal pool after the code, as are float constants `fmov` cannot make and the addresses of called functions.
 - **Zero** comes from `xzr` without loading a constant, and a branch on a comparison with zero is one `cbz` or `cbnz`.
 - **`select`** is `csel`, `cset` or `csinc`, depending on its constants.
+- **Single bits.** A branch on one bit or on the sign is a `tbz` or `tbnz`.
+- **`madd` and `msub`** do a multiplication and the addition or subtraction that uses it.
 - **Small jump tables,** up to four targets, are a chain of comparisons, which is easier to predict than an indirect branch.
+
+Layout:
+
+- **Loops with one branch.** A short test at the head of a loop is repeated at its end, so a round takes one branch and not two.
+- **Landing pads and division traps** are placed after the code that normally runs.
 
 ### Not done
 
@@ -158,7 +166,7 @@ Instruction selection:
 |---|---|
 | `crates/thinjit` | The compiler: IR, builder, verifier, x86-64 and AArch64 code generation, module and executable memory. Depends only on `libc`. |
 | `crates/thinjit-bench` | [Standalone benchmarks](docs/host-benchmarks.md) for the code a bytecode VM generates. Depends only on thinjit. |
-| `crates/thinjit-ref` | Development only: thinjit IR translated to Cranelift, a random program generator, the differential test, and the `compare` benchmark. |
+| `crates/thinjit-ref` | Development only: thinjit IR translated to Cranelift, a random program generator, the differential test, and the `compare` and `workloads` benchmarks against Cranelift. |
 | `docs/design.md` | Goals, the IR, code generation, measurements, what the first user needs, and the plan. |
 
 ## Development
