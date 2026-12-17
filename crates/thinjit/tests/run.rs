@@ -5507,3 +5507,216 @@ fn a_loop_passes_on_a_float_it_also_rotates() {
         assert_eq!((n, f(n, 1.0, 2.0, 3.0)), (n, want));
     }
 }
+
+/// Branches on every comparison of doubles, with equal, unequal and unordered
+/// ones, whichever way the code falls through, right after the comparison and
+/// past a jump.
+#[test]
+fn branches_on_doubles() {
+    let values = [0.0, -0.0, 1.5, -1.5, f64::INFINITY, f64::NAN];
+    type Holds = fn(f64, f64) -> bool;
+    let all: [(FloatCC, Holds); 8] = [
+        (FloatCC::Eq, |x, y| x == y),
+        (FloatCC::Ne, |x, y| x != y),
+        (FloatCC::Lt, |x, y| x < y),
+        (FloatCC::Le, |x, y| x <= y),
+        (FloatCC::Gt, |x, y| x > y),
+        (FloatCC::Ge, |x, y| x >= y),
+        (FloatCC::Ordered, |x, y| !x.is_nan() && !y.is_nan()),
+        (FloatCC::Unordered, |x, y| x.is_nan() || y.is_nan()),
+    ];
+    let mut m = Module::new();
+    for (cc, holds) in all {
+        for shape in 0..8 {
+            let (yes_first, past_jump, with_args) =
+                (shape & 1 != 0, shape & 2 != 0, shape & 4 != 0);
+            let f = jit!(&mut m, fn(f64, f64) -> i64, &[F64, F64], &[I64], |b, p| {
+                let c = b.ins().fcmp(cc, p[0], p[1]);
+                if past_jump {
+                    let on = b.create_block();
+                    b.ins().jump(on, &[]);
+                    b.switch_to_block(on);
+                }
+                let (one, two) = (b.ins().iconst(I64, 1), b.ins().iconst(I64, 2));
+                let [yes, no, end] = [(); 3].map(|()| b.create_block());
+                let r = b.append_block_param(end, I64);
+                if with_args {
+                    b.ins().brif(c, end, &[one], end, &[two]);
+                } else {
+                    b.ins().brif(c, yes, &[], no, &[]);
+                }
+                let mut arms = [(yes, one), (no, two)];
+                if !yes_first {
+                    arms.reverse();
+                }
+                for (block, v) in arms {
+                    b.switch_to_block(block);
+                    b.ins().jump(end, &[v]);
+                }
+                b.switch_to_block(end);
+                b.ins().return_(&[r]);
+            });
+            for x in values {
+                for y in values {
+                    let want = if holds(x, y) { 1 } else { 2 };
+                    assert_eq!(
+                        (cc, shape, x.to_bits(), y.to_bits(), f(x, y)),
+                        (cc, shape, x.to_bits(), y.to_bits(), want)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Doubles in variables without registers: stored and read back, the
+/// register they came from written meanwhile, over a call, and where two ways
+/// meet.
+#[test]
+fn doubles_read_back_from_slots() {
+    extern "C" fn nothing(x: i64) -> i64 {
+        x
+    }
+    let mut m = Module::new();
+    let sig = Signature::new(&[I64], &[I64]);
+    let h = m.declare_extern("nothing", sig.clone(), nothing as *const u8);
+    let f = jit!(
+        &mut m,
+        fn(i64, f64, f64) -> f64,
+        &[I64, F64, F64],
+        &[F64],
+        |b, p| {
+            // Used more, these have the registers.
+            let hot = [(); 3].map(|()| b.declare_var(F64));
+            let [s, t] = [(); 2].map(|()| b.declare_var(F64));
+            for v in hot {
+                b.def_var(v, p[1]);
+                for _ in 0..12 {
+                    let x = b.use_var(v);
+                    let y = b.ins().fadd(x, p[2]);
+                    b.def_var(v, y);
+                }
+            }
+            let x = b.ins().fmul(p[1], p[2]);
+            b.def_var(s, p[1]); // written again at once
+            b.def_var(s, x);
+            let y = b.use_var(s);
+            let y = b.ins().fadd(y, p[2]);
+            b.def_var(t, y);
+            let z = b.use_var(t);
+            let w = b.use_var(s);
+            let w = b.ins().fsub(z, w); // y
+            b.def_var(s, w);
+            let h = b.import_function(h, sig);
+            b.ins().call(h, &[p[0]]);
+            let [other, end] = [(); 2].map(|()| b.create_block());
+            let a = b.use_var(s);
+            let c = b.use_var(t);
+            b.ins().brif(p[0], other, &[], end, &[]);
+            b.switch_to_block(other);
+            let d = b.ins().fadd(a, c);
+            b.def_var(t, d);
+            let d = b.use_var(t);
+            let d = b.ins().fmul(d, d);
+            b.def_var(s, d);
+            b.ins().jump(end, &[]);
+            b.switch_to_block(end);
+            let (a, c) = (b.use_var(s), b.use_var(t));
+            let c = b.ins().fmul(c, p[2]);
+            let mut r = b.ins().fadd(a, c);
+            for v in hot {
+                let x = b.use_var(v);
+                r = b.ins().fadd(r, x);
+            }
+            b.ins().return_(&[r]);
+        }
+    );
+    let (x, y) = (3.0, 5.0);
+    let hot = 3.0 * (x + 12.0 * y);
+    let (s, t) = (y, x * y + y);
+    assert_eq!(f(0, x, y), s + t * y + hot);
+    let t = s + t;
+    assert_eq!(f(1, x, y), t * t + t * y + hot);
+}
+
+/// A register that held a slot's double too is written by what an edge passes,
+/// and as a variable's own: the slot is read again after that, not the register.
+#[test]
+fn slots_outlive_the_registers_that_held_the_same() {
+    let mut m = Module::new();
+    for shape in 0..3 {
+        let f = jit!(
+            &mut m,
+            fn(i64, f64, f64) -> f64,
+            &[I64, F64, F64],
+            &[F64],
+            |b, p| {
+                // Used more, these have the registers.
+                let hot = [(); 3].map(|()| b.declare_var(F64));
+                for v in hot {
+                    b.def_var(v, p[1]);
+                    for _ in 0..12 {
+                        let x = b.use_var(v);
+                        let y = b.ins().fadd(x, p[2]);
+                        b.def_var(v, y);
+                    }
+                }
+                let s = b.declare_var(F64);
+                let y = b.ins().fsub(p[1], p[2]);
+                let x = b.ins().fmul(p[1], p[2]);
+                b.def_var(s, x); // the last use of `x`
+                let mut r;
+                let [on, other] = [(); 2].map(|()| b.create_block());
+                if shape < 2 {
+                    let params = [(); 8].map(|()| b.append_block_param(on, F64));
+                    let args = [p[1], p[2], y, p[1], p[2], y, p[1], p[2]];
+                    if shape == 0 {
+                        b.ins().jump(on, &args);
+                    } else {
+                        b.ins().brif(p[0], on, &args, other, &[]);
+                    }
+                    b.switch_to_block(on);
+                    r = b.use_var(s);
+                    for x in params {
+                        r = b.ins().fsub(x, r);
+                    }
+                } else {
+                    // The slot's double in a variable's register, then another.
+                    let x = b.use_var(s);
+                    b.def_var(hot[0], x);
+                    b.def_var(hot[0], p[1]);
+                    // Every other register written.
+                    let xs = [1.0, 2.0, 3.0, 4.0, 5.0].map(|k| {
+                        let k = b.ins().f64const(k);
+                        b.ins().fadd(p[1], k)
+                    });
+                    r = xs.into_iter().reduce(|x, y| b.ins().fadd(x, y)).unwrap();
+                }
+                // Enough uses for the slot to be one.
+                for _ in 0..4 {
+                    let x = b.use_var(s);
+                    r = b.ins().fmul(r, x);
+                }
+                for v in hot {
+                    let x = b.use_var(v);
+                    r = b.ins().fadd(r, x);
+                }
+                b.ins().return_(&[r]);
+                if shape == 1 {
+                    b.switch_to_block(other);
+                    b.ins().return_(&[y]);
+                }
+            }
+        );
+        let (x, y) = (3.0, 5.0);
+        let (s, one) = (x * y, x + 12.0 * y);
+        let want = if shape < 2 {
+            let z = x - y;
+            let r = [x, y, z, x, y, z, x, y].iter().fold(s, |r, p| p - r);
+            r * s * s * s * s + 3.0 * one
+        } else {
+            (5.0 * x + 15.0) * s * s * s * s + x + 2.0 * one
+        };
+        assert_eq!((shape, f(1, x, y)), (shape, want));
+    }
+}

@@ -235,6 +235,13 @@ pub struct Codegen {
     avail: Option<Value>,
     /// The comparison just emitted and the condition its flags still hold.
     flags: Option<(Value, Cond)>,
+    /// The `fcmp ne` (`true`) or `eq` just emitted that has its bool only in the
+    /// flags, for the branch that comes next.
+    unequal: Option<(Value, bool)>,
+    /// For `xmm8` to `xmm15`: the private stack slot whose double it holds too,
+    /// where `slot_xmms` has its bit.
+    xmm_slot: [u32; 8],
+    slot_xmms: u8,
     /// The integer result whose flags are still live from an ALU op (`add`/`sub`
     /// set `ZF` for `== 0`/`!= 0`; `and`/`or`/`xor` also clear `OF`/`CF` for all
     /// zero comparisons, indicated by `true`).
@@ -400,6 +407,24 @@ fn float_cond(cc: FloatCC) -> Option<Cond> {
     }
 }
 
+/// What a branch tests in the flags.
+#[derive(Clone, Copy)]
+enum Test {
+    One(Cond),
+    /// After `float_flags`: whether the two are unequal or unordered (`true`),
+    /// or the opposite. That takes two flags.
+    Unequal(bool),
+}
+
+impl Test {
+    fn invert(self) -> Test {
+        match self {
+            Test::One(c) => Test::One(c.invert()),
+            Test::Unequal(yes) => Test::Unequal(!yes),
+        }
+    }
+}
+
 /// What is at `$disp` from the frame pointer, as a memory operand: from `rsp`
 /// where the function keeps no `rbp`.
 macro_rules! frame_at {
@@ -556,6 +581,8 @@ impl Codegen {
         // In the order of the code, which may not be the layout's: each
         // block's positions are the layout's, as `analyze` counts them.
         let order = func.code_order();
+        let mut before = None;
+        (self.unequal, self.slot_xmms) = (None, 0);
         for (i, &block) in order.iter().enumerate() {
             if self.goto[block.index()] != block {
                 continue;
@@ -576,6 +603,10 @@ impl Codegen {
             // block before left in it what this one returns (`returned`).
             self.rax = self.returned.filter(|&v| self.only_rax == Some(v));
             self.zero_flags = None;
+            if self.slot_xmms != 0 && !self.falls_into(func, before, block) {
+                self.slot_xmms = 0;
+            }
+            before = Some(block);
             // An entry of its own: its prologue.
             if i > 0
                 && let Some((_, sig)) = func.entries().iter().find(|e| e.0 == block)
@@ -614,6 +645,9 @@ impl Codegen {
                         self.flags = flags;
                         self.zero_flags = zero_flags;
                     }
+                }
+                if self.slot_xmms != 0 {
+                    self.forget_written(func, inst);
                 }
                 self.ord += 1;
             }
@@ -2321,6 +2355,134 @@ impl Codegen {
         uses == 1
     }
 
+    /// Whether the only way into `block` is from `before`, laid out right before
+    /// it, by an edge without arguments: the registers are as that left them.
+    #[inline(never)]
+    fn falls_into(&self, f: &Function, before: Option<Block>, block: Block) -> bool {
+        let Some(&last) = before.and_then(|b| f.block_insts(b).last()) else {
+            return false;
+        };
+        if f.is_entry(block) || self.entered[block.index()].count != 1 {
+            return false;
+        }
+        match *f.inst(last) {
+            InstData::Jump { dest } => dest.block == block && dest.args.is_empty(),
+            InstData::Brif {
+                then_dest,
+                else_dest,
+                ..
+            } => {
+                (then_dest.block == block || else_dest.block == block)
+                    && then_dest.args.is_empty()
+                    && else_dest.args.is_empty()
+            }
+            _ => false,
+        }
+    }
+
+    /// Updates `slot_xmms` for what `inst`, just emitted, wrote: its results'
+    /// registers; every one if it is a call. (A
+    /// `stack_load`'s may be the one it just took note of.)
+    #[inline(never)]
+    fn forget_written(&mut self, f: &Function, inst: Inst) {
+        match f.inst(inst) {
+            InstData::StackLoad { slot, .. } => {
+                if let Some(x) = self.xreg_of(f.inst_results(inst)[0])
+                    && self.xmm_slot[usize::from(x.0 - 8)] != slot.index() as u32
+                {
+                    self.forget_xmm(x);
+                }
+            }
+            InstData::Call { .. }
+            | InstData::CallIndirect { .. }
+            | InstData::TryCall { .. }
+            | InstData::TryCallIndirect { .. } => self.slot_xmms = 0,
+            _ => {
+                for &r in f.inst_results(inst) {
+                    if let Some(x) = self.xreg_of(r) {
+                        self.forget_xmm(x);
+                    }
+                }
+            }
+        }
+    }
+
+    fn forget_xmm(&mut self, x: Xmm) {
+        self.slot_xmms &= !(1 << (x.0 - 8));
+    }
+
+    /// A register that holds what private slot `ss` does, if one is known.
+    #[inline(never)]
+    fn xmm_of_slot(&self, ss: StackSlot) -> Option<Xmm> {
+        let mut m = self.slot_xmms;
+        while m != 0 {
+            let k = m.trailing_zeros() as usize;
+            if self.xmm_slot[k] == ss.index() as u32 {
+                return Some(Xmm(8 + k as u8));
+            }
+            m &= m - 1;
+        }
+        None
+    }
+
+    /// Takes note that `x` holds what private slot `ss` does.
+    fn note_slot(&mut self, ss: StackSlot, x: Xmm) {
+        self.xmm_slot[usize::from(x.0 - 8)] = ss.index() as u32;
+        self.slot_xmms |= 1 << (x.0 - 8);
+    }
+
+    /// Slot `ss` is written: no register is known to hold the same any more.
+    fn forget_slot(&mut self, ss: StackSlot) {
+        while let Some(x) = self.xmm_of_slot(ss) {
+            self.forget_xmm(x);
+        }
+    }
+
+    /// Whether the bool `r` of the comparison being emitted is read only by
+    /// the branch that starts the `next` block, which the jump after the
+    /// comparison falls through to: that jump. No other edge may reach the
+    /// branch with different flags.
+    #[inline(always)]
+    fn branch_past_jump(&self, f: &Function, r: Value, next: Option<Block>) -> Option<Inst> {
+        if self.span[r.index()].home != SHARED || self.uses[r.index()] != 1 {
+            return None;
+        }
+        self.jump_to_branch(f, r, next)
+    }
+
+    /// `branch_past_jump`, for a bool used once, in another block.
+    #[inline(never)]
+    fn jump_to_branch(&self, f: &Function, r: Value, next: Option<Block>) -> Option<Inst> {
+        if let Some((jump, _)) = self.next_code(f)
+            && let InstData::Jump { dest } = f.inst(jump)
+            && dest.args.is_empty()
+            && Some(dest.block) == next
+            && self.entered[dest.block.index()].count == 1
+            && let Some(&first) = f.block_insts(dest.block).first()
+            && matches!(f.inst(first), InstData::Brif { cond, .. } if *cond == r)
+        {
+            return Some(jump);
+        }
+        None
+    }
+
+    /// Jumps to `l` if `test` holds.
+    fn jump_if(&mut self, test: Test, l: Label) {
+        match test {
+            Test::One(c) => self.asm.jcc(c, l),
+            Test::Unequal(true) => {
+                self.asm.jcc(Cond::NE, l);
+                self.asm.jcc(Cond::P, l);
+            }
+            Test::Unequal(false) => {
+                let unordered = self.asm.new_label();
+                self.asm.jcc(Cond::P, unordered);
+                self.asm.jcc(Cond::E, l);
+                self.asm.bind(unordered);
+            }
+        }
+    }
+
     /// The next instruction in the block that makes code, and its place.
     fn next_code(&self, f: &Function) -> Option<(Inst, usize)> {
         let insts = f.block_insts(self.block.expect("in a block"));
@@ -2857,7 +3019,8 @@ impl Codegen {
             return Ok(());
         }
         let a = &mut self.asm;
-        let result = || f.inst_results(inst)[0];
+        let results = f.inst_results(inst);
+        let result = || results[0];
         match *f.inst(inst) {
             InstData::Iconst { ty, imm } => {
                 let (d, unread) = self.target(f, result());
@@ -3034,36 +3197,44 @@ impl Codegen {
                     self.int_compare(f, cc, x, y);
                     int_cond(cc)
                 });
-                self.flags = Some((result(), c));
-                // Carry the flags through a fall-through jump to a branch.
-                // No other edge may reach it with different flags.
-                if self.span[result().index()].home == SHARED
-                    && self.uses[result().index()] == 1
-                    && let Some((jump, _)) = self.next_code(f)
-                    && let InstData::Jump { dest } = f.inst(jump)
-                    && dest.args.is_empty()
-                    && Some(dest.block) == next
-                    && self.entered[dest.block.index()].count == 1
-                    && let Some(&first) = f.block_insts(dest.block).first()
-                    && matches!(f.inst(first), InstData::Brif { cond, .. } if *cond == result())
-                {
+                let r = result();
+                self.flags = Some((r, c));
+                if let Some(jump) = self.branch_past_jump(f, r, next) {
                     self.skip = Some(jump);
                     return Ok(());
                 }
-                if self.unread(f, result(), true) {
+                if self.unread(f, r, true) {
                     self.avail = None;
                     return Ok(());
                 }
-                let (d, unread) = self.target(f, result());
+                let (d, unread) = self.target(f, r);
                 self.asm.setcc(c, d);
-                self.done(result(), d, unread);
+                self.done(r, d, unread);
             }
             InstData::Fcmp { cc, args: [x, y] } => {
-                self.float_compare(cc, x, y);
+                let r = result();
+                self.float_flags(cc, x, y);
+                let jump = self.branch_past_jump(f, r, next);
+                if jump.is_some() || self.unread(f, r, true) {
+                    let branch = jump.is_some()
+                        || self.next_code(f).is_some_and(
+                            |(i, _)| matches!(*f.inst(i), InstData::Brif { cond, .. } if cond == r),
+                        );
+                    if let Some(c) = float_cond(cc) {
+                        self.flags = Some((r, c));
+                        (self.skip, self.avail) = (jump, None);
+                        return Ok(());
+                    } else if branch {
+                        self.unequal = Some((r, cc == FloatCC::Ne));
+                        (self.skip, self.avail) = (jump, None);
+                        return Ok(());
+                    }
+                }
+                self.float_bool(cc);
                 // `eq` and `ne` combine two flags into the bool, then the flags
                 // are those of the combining `and` or `or`.
-                self.flags = float_cond(cc).map(|c| (result(), c));
-                self.put(f, result());
+                self.flags = float_cond(cc).map(|c| (r, c));
+                self.put(f, r);
             }
             InstData::Select { cond, args: [x, y] } => {
                 let (d, unread) = self.target(f, result());
@@ -3305,7 +3476,15 @@ impl Codegen {
                 }
                 let at = frame_at!(self, self.slot_disp[ss.index()] + offset);
                 if let Some(x) = self.xreg_of(result()) {
-                    self.asm.movsd_load(x, at);
+                    let held = self.xmm_of_slot(ss);
+                    match held {
+                        Some(h) if h == x => {}
+                        Some(h) => self.asm.movaps(x, h),
+                        None => self.asm.movsd_load(x, at),
+                    }
+                    if self.slot_uses[ss.index()] != u32::MAX {
+                        self.note_slot(ss, x);
+                    }
                     self.rax = self.avail;
                     return Ok(());
                 }
@@ -3332,16 +3511,36 @@ impl Codegen {
                     return Ok(());
                 }
                 if self.var_xreg[ss.index()] != NO_REG {
-                    self.fload(Xmm(self.var_xreg[ss.index()]), value);
+                    let x = Xmm(self.var_xreg[ss.index()]);
+                    self.fload(x, value);
+                    self.forget_xmm(x);
+                    self.rax = self.avail;
+                    return Ok(());
+                }
+                let private = self.slot_uses[ss.index()] != u32::MAX;
+                if private
+                    && let Some((i, _)) = self.next_code(f)
+                    && matches!(*f.inst(i), InstData::StackStore { slot, .. } if slot == ss)
+                {
+                    // Written again right away.
                     self.rax = self.avail;
                     return Ok(());
                 }
                 let at = frame_at!(self, self.slot_disp[ss.index()] + offset);
                 if let Some(x) = self.xreg_of(value) {
-                    self.asm.movsd_store(at, x);
+                    let held = self.slot_xmms & (1 << (x.0 - 8)) != 0
+                        && self.xmm_slot[usize::from(x.0 - 8)] == ss.index() as u32;
+                    if !held {
+                        self.asm.movsd_store(at, x);
+                        self.forget_slot(ss);
+                        if private {
+                            self.note_slot(ss, x);
+                        }
+                    }
                     self.rax = self.avail;
                     return Ok(());
                 }
+                self.forget_slot(ss);
                 let size = size_of(f.value_type(value));
                 if let Some(c) = self.konst[value.index()] {
                     self.asm.mov_imm_sized(size, at, c);
@@ -3506,13 +3705,17 @@ impl Codegen {
                 else_dest,
             } => {
                 // The condition under which `cond` is true, in the flags.
-                let c = match flags {
-                    Some((v, c)) if v == cond => c,
+                let test = match (flags, self.unequal.take()) {
+                    (Some((v, c)), _) if v == cond => Test::One(c),
+                    (_, Some((v, ne))) => {
+                        debug_assert_eq!(v, cond);
+                        Test::Unequal(ne)
+                    }
                     _ => {
                         let size = size_of(f.value_type(cond));
                         let c = self.reg_for(cond, RAX);
                         self.asm.test(size, c, c);
-                        Cond::NE
+                        Test::One(Cond::NE)
                     }
                 };
                 let to_then = Some(self.goto[then_dest.block.index()]) == next;
@@ -3520,7 +3723,7 @@ impl Codegen {
                 // Branch directly to a then block needing no moves. Otherwise
                 // an else edge with arguments would force a jump to a jump.
                 if then_dest.args.is_empty() && (to_next || !else_dest.args.is_empty()) {
-                    self.asm.jcc(c, self.labels[then_dest.block.index()]);
+                    self.jump_if(test, self.labels[then_dest.block.index()]);
                     self.block_args(f, else_dest);
                     if !to_next {
                         self.asm.jmp(self.labels[else_dest.block.index()]);
@@ -3532,7 +3735,7 @@ impl Codegen {
                 } else {
                     self.asm.new_label()
                 };
-                self.asm.jcc(c.invert(), to_else);
+                self.jump_if(test.invert(), to_else);
                 self.block_args(f, then_dest);
                 if !to_then || !else_dest.args.is_empty() {
                     self.asm.jmp(self.labels[then_dest.block.index()]);
@@ -4215,9 +4418,10 @@ impl Codegen {
         self.asm.ucomisd(a, b);
     }
 
-    /// Leaves `x cc y` in `al` (0 or 1, the rest of `rax` unspecified).
-    fn float_compare(&mut self, cc: FloatCC, x: Value, y: Value) {
-        self.float_flags(cc, x, y);
+    /// After `float_flags`, leaves `x cc y` in `al` (0 or 1, the rest of `rax`
+    /// unspecified).
+    #[inline(never)]
+    fn float_bool(&mut self, cc: FloatCC) {
         let a = &mut self.asm;
         match cc {
             FloatCC::Eq => {

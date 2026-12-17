@@ -471,7 +471,12 @@ pub fn generate_in(
     });
     let helper = helper.map(|id| b.import_function(id, helper_signature()));
     let slot = b.create_stack_slot(64);
-    let vars = VAR_TYPES.map(|t| (b.declare_var(t), t));
+    let mut vars = VAR_TYPES.map(|t| (b.declare_var(t), t)).to_vec();
+    // In a third of the functions more doubles than there are registers for
+    // variables.
+    if rng.below(3) == 0 {
+        vars.extend((0..6).map(|_| (b.declare_var(Type::F64), Type::F64)));
+    }
     let mut g = Gen {
         rng: &mut *rng,
         slot,
@@ -806,7 +811,7 @@ struct Gen<'r> {
     others: Option<[thinjit::FuncRef; 2]>,
     /// Variables, set and read in any block: they start at zero, so every read
     /// is defined.
-    vars: [(Variable, Type); 4],
+    vars: Vec<(Variable, Type)>,
     /// The values the current block may use.
     pool: Vec<Value>,
 }
@@ -965,8 +970,17 @@ impl Gen<'_> {
             return o;
         }
         if self.rng.below(3) == 0 {
-            let (x, y) = (self.value(b, Type::F64), self.value(b, Type::F64));
+            // Often equal, or unordered.
+            let x = self.value(b, Type::F64);
+            let y = match self.rng.below(6) {
+                0 => x,
+                1 => b.ins().f64const(f64::NAN),
+                2 => b.ins().f64const(0.0),
+                _ => self.value(b, Type::F64),
+            };
             let cc = self.rng.pick(&[
+                FloatCC::Eq,
+                FloatCC::Ne,
                 FloatCC::Eq,
                 FloatCC::Ne,
                 FloatCC::Lt,
@@ -1236,10 +1250,85 @@ impl Gen<'_> {
         self.pool.extend(got);
     }
 
+    /// Doubles stored to variables and read back soon after, some of them
+    /// written again before that, some past an edge that passes doubles, which
+    /// may take the registers they came from.
+    fn doubles_in_slots(&mut self, b: &mut FunctionBuilder) {
+        let few = [0; 2].map(|_| VAR_TYPES.len() + self.rng.below(6));
+        for _ in 0..2 + self.rng.below(5) {
+            let var = self.vars[self.rng.pick(&few)].0;
+            match self.rng.below(8) {
+                0 | 1 => {
+                    let mut x = self.value(b, Type::F64);
+                    if self.rng.below(2) == 0 {
+                        // One used nowhere else: its register is free then.
+                        x = b.ins().fneg(x);
+                    }
+                    b.def_var(var, x);
+                }
+                5 => {
+                    // To one that may have a register, then another there.
+                    let hot = self.vars[3 + self.rng.below(self.vars.len() - 3)].0;
+                    let x = b.use_var(var);
+                    b.def_var(hot, x);
+                    let x = self.value(b, Type::F64);
+                    b.def_var(hot, x);
+                }
+                6 | 7 => {
+                    let on = b.create_block();
+                    for _ in 0..1 + self.rng.below(6) {
+                        b.append_block_param(on, Type::F64);
+                    }
+                    let args = self.args(b, on);
+                    if self.rng.below(2) == 0 {
+                        b.ins().jump(on, &args);
+                    } else {
+                        // Past the block the moves are not for, or into the
+                        // one they are for.
+                        let (c, after) = (self.condition(b), b.create_block());
+                        if self.rng.below(2) == 0 {
+                            b.ins().brif(c, on, &args, after, &[]);
+                        } else {
+                            b.ins().brif(c, after, &[], on, &args);
+                        }
+                        b.switch_to_block(on);
+                        let outside = self.pool.len();
+                        self.pool.extend_from_slice(b.block_params(on));
+                        for _ in 0..1 + self.rng.below(3) {
+                            let var = self.vars[self.rng.pick(&few)].0;
+                            let (x, y) = (b.use_var(var), self.value(b, Type::F64));
+                            let r = b.ins().fadd(x, y);
+                            b.def_var(var, r);
+                        }
+                        b.ins().jump(after, &[]);
+                        self.pool.truncate(outside);
+                        b.switch_to_block(after);
+                        continue;
+                    }
+                    b.switch_to_block(on);
+                    self.pool.extend_from_slice(b.block_params(on));
+                }
+                2 | 3 => {
+                    let x = b.use_var(var);
+                    self.push(x);
+                }
+                _ => {
+                    let (x, y) = (b.use_var(var), self.value(b, Type::F64));
+                    let r = b.ins().fadd(x, y);
+                    b.def_var(var, r);
+                    self.push(r);
+                }
+            }
+        }
+    }
+
     /// One random instruction, or a few that belong together.
     fn inst(&mut self, b: &mut FunctionBuilder) {
         if self.rng.below(40) == 0 {
             return self.counted_loop(b);
+        }
+        if self.vars.len() > VAR_TYPES.len() && self.rng.below(5) == 0 {
+            return self.doubles_in_slots(b);
         }
         let ty = self.rng.pick(&INTS);
         match self.rng.below(18) {

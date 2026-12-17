@@ -634,6 +634,31 @@ Compiling the 26 cases took 1.009× the cycles and 1.011× the instructions (`la
 - **Notable wins:** `pool_map` (0.887× cycles), `defaultdict_graph` (0.898×), `gcd` (0.911× cycles, 0.882× instructions), `nested_loops` (0.918×), `objects` (0.947×), `binary_tree` (0.952×), `typed_particles` (0.961× cycles, 0.928× instructions), `lcg` (0.963× cycles, 0.925× instructions) and `mandelbrot` (0.971×). `primes` and `collatz` retired 18.0% and 17.5% fewer instructions (0.994× and 1.009× cycles). The largest whole-process slowdowns in this separate-executable pair were `generator_pipeline` (+6.9%, 0.991× instructions) and `tak` (+6.8%, 0.953× instructions).
 - **Host backend compilation:** in a separate paired timed build over three alternating rounds on CPU 2 (273 definitions, 291,119 IR instructions), summing per-program medians gave **32.63 → 34.61 ms (1.061×)** (`datetime_math` 4.71 → 4.95 ms, `regex` 2.54 → 2.82 ms, `operator_methods` 2.43 → 2.55 ms), well within the 2× limit. Generated code totaled **1,351,887 → 1,320,016 bytes (−2.36%)**.
 
+### x86-64 branches on float equality, doubles kept from slots (2026-12-17)
+
+A profile of the host's benchmarks showed two small leftovers in float code:
+
+- **`fcmp eq` and `ne` before a branch.** `ucomisd` reports "equal" in two flags, as an unordered pair sets `ZF` too. The bool was made with two `setcc` and an `or` or `and`, then tested. Now, when only a branch reads the bool, there are two jumps: `jne` and `jp` to one side, or `jp` past a `je`. Other uses of the bool still make it.
+- **Doubles just stored to or loaded from a stack slot.** For `xmm8` to `xmm15`, the code generator remembers which private slot's double the register holds too (`xmm_slot`). A load of that slot takes it from the register, with no instruction if it is the same one. A store of what the slot holds already makes no code, and neither does a store followed at once by another to the same slot. The note goes when the register or the slot is written, at calls, and at blocks that are not entered only by falling through an edge without arguments.
+
+Measured on an i7-13620H, the host at a fixed commit with each version of thinjit, lowest of 15 alternating runs, whole process. Ratios are after ÷ before.
+
+| Host benchmark | Cycles | Instructions |
+|---|---:|---:|
+| leibniz | 0.954 | 0.975 |
+| newton_sqrt | 0.973 | 0.979 |
+| typed_particles | 0.992 | 0.986 |
+| builtins_mix | 1.007 | 0.987 |
+| mandelbrot | 1.004 | 0.989 |
+
+So two programs gain time, and three only run fewer instructions. Of the host's other 60 benchmarks, none changed its instruction count by more than 0.3%, apart from defaultdict_graph, whose count varies by itself from run to run. All gave the same output as before. Over all 65, instructions are 0.999×. Cycles of that run are not quoted, as the machine was busy.
+
+Of the 26 `thinjit-bench` cases, only `newton` got different code: 0.88× the cycles, 0.95× the instructions.
+
+Compiling takes 1.010× the instructions over the 26 cases, 1.017× on `large`. Cycles, over five of the cases: 1.014×, and 1.034× on `large`. Functions without floats pay most of this too.
+
+The differential test did not reach the new cases at first. The generator now makes functions with more doubles than registers for variables, stores values used nowhere else, passes doubles on edges right after such stores, and compares doubles that are equal or NaN more often. Twelve planted bugs all fail the tests. 60,000 cases pass.
+
 ### Against current Cranelift (2026-12-13)
 
 `thinjit-ref` is built against Cranelift 0.138.1, the latest release, and `compare` also runs Cranelift with `regalloc_algorithm=single_pass`, its register allocator for compile speed ("1pass" below). Cranelift `main` (0.140.0-dev, wasmtime `b3e41b6`) was built in a separate worktree; it needed no change to the translation. The differential test passes 20,000 cases against both, with Cranelift's verifier on (`THINJIT_REF_VERIFY=1`) and off.
