@@ -6,6 +6,10 @@
 //!   [FP - ...]        stack slots, value spill slots, the pinned
 //!                     parameter save slot, and callee-saved GPRs/FPRs.
 //!
+//! A function with an internal convention keeps no frame pointer: its LR is
+//! at [FP + 0] and everything is addressed from SP. If it calls nothing it
+//! does not store LR, and without slots it has no frame.
+//!
 //! `x18` is never allocated so the generated code is safe on Linux, macOS,
 //! and Windows ARM64.
 
@@ -70,6 +74,8 @@ const INT_REGS: [Gpr; 25] = [
     X25, X26, X27, X28,
 ];
 const NUM_CALLER_GPR: usize = 7;
+/// `x0` to `x7`, as bits by number.
+const ARG_MASK: u32 = 0xff;
 const NUM_GPR_BEFORE_SAVED: usize = NUM_CALLER_GPR + INT_ARGS.len();
 /// Where the pinned parameters are (`Function::pinned_params`), which
 /// `CallConv::Pinned` passes there, and their places in `INT_REGS`.
@@ -329,11 +335,49 @@ pub(crate) struct Codegen {
     fwd_stores: Vec<Inst>,
     /// Results of shifts by a constant and of products, for `fold_shifts`.
     is_shift: Vec<bool>,
+    /// The pinned parameters that the last call lost and that are not back in
+    /// their registers yet.
+    pins_stale: [bool; 2],
+    /// Which functions are called with `bl` (`Compiler::set_near_calls`).
+    near: Vec<bool>,
+    /// Where links are tested, for the module to rewrite.
+    link_tests: Vec<(u32, FuncId)>,
+    /// Whether the function keeps no frame pointer: an internal one, whose
+    /// frame pointer is where its return address is, `frame` above `sp`.
+    no_fp: bool,
+    /// Whether it keeps its return address in its frame: it calls something.
+    saves_lr: bool,
+    /// How far under its place `sp` is now, for a push.
+    pushed: i32,
+    /// Registers no value is in, as bits by number (`find_spares`).
+    spare: u32,
+    /// The registers that hold the same as a frame slot now, as bits, and per
+    /// register the slot's displacement: a spilled value is read from there.
+    kept_regs: u32,
+    kept_at: [i32; 32],
+    /// What the two above are where a later block starts, which one branch
+    /// leads to.
+    kept_for: Option<(Block, u32, [i32; 32])>,
+    /// Those the instruction being emitted has in use, and the last one
+    /// `take_spare` gave.
+    kept_busy: u32,
+    last_spare: u8,
+    /// The edges of the `try_call`s so far whose landing pads are to be
+    /// emitted, in the order of `landing_pads`.
+    pads: Vec<(TryDests, SourceLoc)>,
+    /// Ordinals of the `try_call`s of C functions: they keep the callee-saved
+    /// registers, but for what their landing pads lead to.
+    pad_calls: Vec<u32>,
+    /// Per value: whether a landing pad leads to a use of it
+    /// (`find_pad_reads`); empty if `pad_calls` is.
+    pad_reads: Vec<bool>,
     /// Per branch back: the start (`block_start`) of the block it goes to, its
     /// own position, and whether it is a jump. Sorted.
     heads: Vec<(u32, u32, bool)>,
     /// Where the block whose code is being emitted starts (`block_start`).
     block_at: u32,
+    /// The block whose code is being emitted.
+    block: Option<Block>,
     /// Where a division that must trap goes: a `brk` after the code.
     trap: Option<Label>,
     /// The function is too large for `tbz`, which reaches 32 KiB.
@@ -402,8 +446,10 @@ impl Codegen {
         Codegen::default()
     }
 
-    /// Calls are never near here: `bl` reaches only 128 MiB.
-    pub(crate) fn set_near(&mut self, _: &[bool]) {}
+    pub(crate) fn set_near(&mut self, near: &[bool]) {
+        self.near.clear();
+        self.near.extend_from_slice(near);
+    }
 
     pub fn compile(&mut self, func: &Function, out: &mut CompiledFunction) -> Result<(), Error> {
         self.far = func.num_insts() > 5000;
@@ -474,7 +520,9 @@ impl Codegen {
         self.labels.clear();
         self.relocs.clear();
         self.landing_pads.clear();
+        self.pads.clear();
         self.internal_calls.clear();
+        self.link_tests.clear();
         self.starts.clear();
         self.data_ranges.clear();
         self.starts.push((0, SourceLoc::default()));
@@ -493,6 +541,7 @@ impl Codegen {
         self.thread_jumps(func);
         self.choose_vars(func);
         self.join_params(func);
+        self.find_pad_reads(func);
         self.place_values(func);
         self.alias_vars(func);
         self.compute_into_vars(func);
@@ -503,14 +552,22 @@ impl Codegen {
         }
 
         // ---- Prologue ----
-        // Always `stp x29, x30, [sp, #-16]!; mov x29, sp` then `sub sp, sp, #frame`.
         let frame = self.frame;
-        self.asm.stp_pre(FP, LR, SP, -16);
-        self.asm.mov_sp(FP, SP);
-        if cfg!(windows) && frame >= 4096 {
-            self.probe_stack(frame as u32);
-        } else if frame > 0 {
-            self.asm.add_offset(SP, SP, -(frame as i64), SCRATCH0);
+        if self.no_fp {
+            // The return address is at `[sp + frame]`.
+            if frame == 8 && self.saves_lr {
+                self.asm.stp_pre(FP, LR, SP, -16);
+            } else {
+                self.make_frame(frame + 8);
+                if self.saves_lr {
+                    self.asm.str_off(Size::S64, LR, SP, frame, SCRATCH0);
+                }
+            }
+        } else {
+            // `stp x29, x30, [sp, #-16]!; mov x29, sp`, then `sub sp, sp, #frame`.
+            self.asm.stp_pre(FP, LR, SP, -16);
+            self.asm.mov_sp(FP, SP);
+            self.make_frame(frame);
         }
 
         // Save callee-saved GPRs in pairs.
@@ -558,11 +615,11 @@ impl Codegen {
                 }
                 continue;
             }
-            let base = self.slot_disp[ss.index()];
+            let (base, at) = self.frame_at(self.slot_disp[ss.index()]);
             let size = func.stack_slot_size(ss) as i32;
             let mut off = 0;
             while off < size {
-                self.asm.str_off(Size::S64, XZR, FP, base + off, SCRATCH0);
+                self.asm.str_off(Size::S64, XZR, base, at + off, SCRATCH0);
                 off += 8;
             }
         }
@@ -597,8 +654,8 @@ impl Codegen {
         if self.pinned_saved {
             for (k, r) in PINS.into_iter().enumerate() {
                 if self.pinned[k].is_some() {
-                    self.asm
-                        .str_off(Size::S64, r, FP, self.pinned_disp[k], SCRATCH0);
+                    let (base, off) = self.frame_at(self.pinned_disp[k]);
+                    self.asm.str_off(Size::S64, r, base, off, SCRATCH0);
                 }
             }
         }
@@ -631,7 +688,9 @@ impl Codegen {
                 out.loops_aligned = true;
             }
             self.asm.bind(self.labels[block.index()]);
+            self.pins_stale = [false; 2];
             self.block_at = self.block_start[block.index()];
+            self.block = Some(block);
             // The flags hold on into a block only the one before falls
             // through to.
             if !(self.fell_through && self.preds[block.index()] == 1) {
@@ -647,9 +706,26 @@ impl Codegen {
                     self.starts.push((self.asm.pos(), loc));
                 }
                 self.emit_inst(func, inst, next_block)?;
+                self.forget_results(func, inst);
+            }
+            // What the registers keep holds on into the next block if only
+            // this one leads there, and at one place.
+            if !next_block.is_some_and(|n| self.only_from_here(func, n)) {
+                self.kept_regs = 0;
+                // It may be the one that a branch before goes to.
+                if let Some((to, regs, at)) = self.kept_for
+                    && next_block == Some(to)
+                {
+                    (self.kept_regs, self.kept_at) = (regs, at);
+                }
             }
         }
+        self.kept_regs = 0;
 
+        if !self.pads.is_empty() {
+            out.cold_start.get_or_insert(self.asm.pos());
+            self.emit_pads(func);
+        }
         if let Some(l) = self.trap {
             self.starts.push((self.asm.pos(), SourceLoc::default()));
             self.asm.bind(l);
@@ -679,6 +755,7 @@ impl Codegen {
 
         out.relocs.extend_from_slice(&self.relocs);
         out.landing_pads.extend_from_slice(&self.landing_pads);
+        out.link_tests.extend_from_slice(&self.link_tests);
         out.internal_calls.extend_from_slice(&self.internal_calls);
         out.data.extend_from_slice(&self.data_ranges);
         for i in 0..func.num_func_refs() {
@@ -687,8 +764,10 @@ impl Codegen {
                 out.callees.push((fref.id, fref.sig.clone()));
             }
         }
-        out.frame.return_at = 8;
-        out.frame.size = 16 + self.frame as u32;
+        (out.frame.return_at, out.frame.size) = match self.no_fp {
+            true => (0, (self.frame + 8) as u32),
+            false => (8, 16 + self.frame as u32),
+        };
         Ok(())
     }
 
@@ -713,6 +792,7 @@ impl Codegen {
         self.bad_call = false;
         self.plain_calls.clear();
         self.try_calls.clear();
+        self.pad_calls.clear();
         self.has_internal_calls = false;
         (self.loses_pins, self.sets_pins) = (false, false);
         self.uses.clear();
@@ -953,23 +1033,12 @@ impl Codegen {
                 ) {
                     self.clobbers.push(ord);
                 }
-                if matches!(
-                    func.inst(inst),
-                    InstData::Call { .. } | InstData::CallIndirect { .. }
-                ) {
+                if let Some((sig, args)) = call_of(func, inst) {
                     for &r in func.inst_results(inst) {
                         self.call_result[r.index()] = true;
                     }
                     self.plain_calls.push(ord);
-                    let (args, sig) = match *func.inst(inst) {
-                        InstData::Call { func: f, args } => {
-                            (func.list(args), &func.func_ref(f).sig)
-                        }
-                        InstData::CallIndirect { sig, args, .. } => {
-                            (func.list(args), func.sig_ref(sig))
-                        }
-                        _ => unreachable!(),
-                    };
+                    let args = func.list(args);
                     let (mut gi, mut fi) = (0, 0);
                     let pins = pins_of(sig.call_conv);
                     for (&a, &t) in args.iter().zip(&sig.params).skip(pins) {
@@ -1005,26 +1074,28 @@ impl Codegen {
                     InstData::TryCall { func: f, dests, .. } => {
                         self.calls.push(ord);
                         self.call_insts.push(inst);
-                        self.try_calls.push(ord);
                         self.bad_call |= unsupported_call(&func.func_ref(f).sig);
                         if func.func_ref(f).sig.call_conv.is_internal() {
                             self.has_internal_calls = true;
+                            self.try_calls.push(ord);
+                        } else {
+                            self.pad_calls.push(ord);
                         }
-                        let d = func.try_dests(dests);
-                        self.touch_edge_params(func, d.normal.block, d.normal.args, ord, true);
-                        self.touch_edge_params(func, d.pad.block, d.pad.args, ord, false);
+                        pos += 1;
+                        self.touch_try_edges(func, dests, ord + 1, b);
                     }
                     InstData::TryCallIndirect { sig, dests, .. } => {
                         self.calls.push(ord);
                         self.call_insts.push(inst);
-                        self.try_calls.push(ord);
                         self.bad_call |= unsupported_call(func.sig_ref(sig));
                         if func.sig_ref(sig).call_conv.is_internal() {
                             self.has_internal_calls = true;
+                            self.try_calls.push(ord);
+                        } else {
+                            self.pad_calls.push(ord);
                         }
-                        let d = func.try_dests(dests);
-                        self.touch_edge_params(func, d.normal.block, d.normal.args, ord, true);
-                        self.touch_edge_params(func, d.pad.block, d.pad.args, ord, false);
+                        pos += 1;
+                        self.touch_try_edges(func, dests, ord + 1, b);
                     }
                     InstData::Jump { dest } => {
                         self.touch_edge_params(func, dest.block, dest.args, ord, false);
@@ -2183,14 +2254,14 @@ impl Codegen {
             }
             let ss = self.var_slots[k];
             let r = self.var_reg[ss.index()];
-            let off = self.slot_disp[ss.index()];
+            let (base, off) = self.frame_at(self.slot_disp[ss.index()]);
             match (self.slot_ty[ss.index()] == Some(Type::F64), store) {
-                (false, true) => self.asm.str_off(Size::S64, Gpr(r), FP, off, SCRATCH0),
+                (false, true) => self.asm.str_off(Size::S64, Gpr(r), base, off, SCRATCH0),
                 (false, false) => self
                     .asm
-                    .ldr_off(Size::S64, false, Gpr(r), FP, off, SCRATCH0),
-                (true, true) => self.asm.fstr_off(Fpr(r), FP, off, SCRATCH0),
-                (true, false) => self.asm.fldr_off(Fpr(r), FP, off, SCRATCH0),
+                    .ldr_off(Size::S64, false, Gpr(r), base, off, SCRATCH0),
+                (true, true) => self.asm.fstr_off(Fpr(r), base, off, SCRATCH0),
+                (true, false) => self.asm.fldr_off(Fpr(r), base, off, SCRATCH0),
             }
         }
     }
@@ -2251,6 +2322,57 @@ impl Codegen {
         }
     }
 
+    /// Notes what the edges of a `try_call` read and write, at `ord`, which is
+    /// after its call.
+    fn touch_try_edges(&mut self, func: &Function, dests: TryDests, ord: u32, b: Block) {
+        let d = func.try_dests(dests);
+        for args in [d.normal.args, d.pad.args] {
+            for &v in func.list(args) {
+                self.touch(v, ord, b.index() as u32);
+            }
+        }
+        self.touch_edge_params(func, d.normal.block, d.normal.args, ord, true);
+        self.touch_edge_params(func, d.pad.block, d.pad.args, ord, false);
+    }
+
+    /// Marks in `pad_reads` the values that code reached from a landing pad
+    /// reads. A `try_call` of a C function keeps the callee-saved registers
+    /// when it returns, but not when the unwinder goes to the pad: the values
+    /// read there must be in the frame, the others need not.
+    fn find_pad_reads(&mut self, func: &Function) {
+        self.pad_reads.clear();
+        if self.pad_calls.is_empty() {
+            return;
+        }
+        self.pad_reads.resize(func.num_values(), false);
+        let mut seen = vec![false; func.num_blocks()];
+        let mut to_visit: Vec<Block> = Vec::new();
+        for &b in func.layout() {
+            if let Some(&last) = func.block_insts(b).last()
+                && let InstData::TryCall { dests, .. } | InstData::TryCallIndirect { dests, .. } =
+                    *func.inst(last)
+            {
+                let pad = func.try_dests(dests).pad.block;
+                if !std::mem::replace(&mut seen[pad.index()], true) {
+                    to_visit.push(pad);
+                }
+            }
+        }
+        while let Some(b) = to_visit.pop() {
+            for &inst in func.block_insts(b) {
+                for_each_operand(func, inst, |v| self.pad_reads[v.index()] = true);
+                self.fold[inst.index()].for_each(|v| self.pad_reads[v.index()] = true);
+            }
+            if let Some(&last) = func.block_insts(b).last() {
+                for_each_target_block(func, last, |t| {
+                    if !std::mem::replace(&mut seen[t.index()], true) {
+                        to_visit.push(t);
+                    }
+                });
+            }
+        }
+    }
+
     fn place_values(&mut self, func: &Function) {
         let nv = func.num_values();
         self.reg.clear();
@@ -2275,8 +2397,10 @@ impl Codegen {
                 }
                 _ => continue,
             };
-            for &v in func.list(dests.normal.args) {
-                must_spill[v.index()] = true;
+            if call_of(func, last).is_some_and(|(sig, _)| sig.call_conv.is_internal()) {
+                for &v in func.list(dests.normal.args) {
+                    must_spill[v.index()] = true;
+                }
             }
             for &v in func.list(dests.pad.args) {
                 must_spill[v.index()] = true;
@@ -2348,7 +2472,7 @@ impl Codegen {
         // The values come in order of `lo`, so the first call, try_call and
         // clobber after `lo` only move forward. `expire_at` is at most the
         // earliest end among the active intervals: before it, none ends.
-        let (mut ci, mut ti, mut ki) = (0, 0, 0);
+        let (mut ci, mut ti, mut ki, mut pi) = (0, 0, 0, 0);
         let mut expire_at = 0u32;
         for i in 0..self.early.len() {
             let v = self.early[i];
@@ -2396,6 +2520,9 @@ impl Codegen {
             while self.try_calls.get(ti).is_some_and(|&c| c <= lo) {
                 ti += 1;
             }
+            while self.pad_calls.get(pi).is_some_and(|&c| c <= lo) {
+                pi += 1;
+            }
             while self.clobbers.get(ki).is_some_and(|&c| c < lo) {
                 ki += 1;
             }
@@ -2404,7 +2531,10 @@ impl Codegen {
 
             // Calls matter up to `use_hi`, where the value is still read.
             let use_hi = sp.use_hi;
-            if must_spill[v.index()] || self.try_calls.get(ti).is_some_and(|&c| c < use_hi) {
+            if must_spill[v.index()]
+                || self.try_calls.get(ti).is_some_and(|&c| c < use_hi)
+                || self.pad_calls.get(pi).is_some_and(|&c| c < use_hi) && self.pad_reads[v.index()]
+            {
                 self.spilled.push(v);
                 continue;
             }
@@ -2417,6 +2547,12 @@ impl Codegen {
                 (NUM_CALLER_FPR, NUM_FPR_BEFORE_SAVED, fpr_all, fpr_args)
             };
             let is_param = self.param_reg[v.index()] != NO_REG;
+            // An instruction's result may take over the register of an
+            // operand that ends there (see `join_params`).
+            let result = matches!(func.value_def(v), ValueDef::Result(..));
+            let spans = &self.spans;
+            let ends_here =
+                |(end, x): (u32, Value)| result && end == lo && spans[x.index()].first < lo;
             // The registers `v` may have.
             let allowed = if crosses_call {
                 all & !((1u64 << before_saved) - 1)
@@ -2473,7 +2609,8 @@ impl Codegen {
             let take = want < 64
                 && allowed & (1 << want) != 0
                 && *busy & (1 << want) != 0
-                && self.hint[v.index()].is_some_and(|a| active[want] == (lo, a));
+                && (self.hint[v.index()].is_some_and(|a| active[want] == (lo, a))
+                    || ends_here(active[want]));
             let idx = if want < 64 && (free & (1 << want) != 0 || take) {
                 Some(want)
             } else if others != 0 {
@@ -2483,22 +2620,29 @@ impl Codegen {
                 // ends furthest, if after `v`.
                 let mut best: Option<(usize, u32, Value)> = None;
                 let mut m = *busy & allowed & if is_param { !args } else { !0 };
+                let mut over = None;
                 while m != 0 {
                     let k = m.trailing_zeros() as usize;
                     m &= m - 1;
                     let (end, ov) = active[k];
+                    if ends_here((end, ov)) {
+                        over = Some(k);
+                        break;
+                    }
                     if end > hi && best.is_none_or(|(_, be, _)| end > be) {
                         best = Some((k, end, ov));
                     }
                 }
-                best.map(|(k, _, ov)| {
-                    if int {
-                        self.reg[ov.index()] = NO_REG;
-                    } else {
-                        self.freg[ov.index()] = NO_REG;
-                    }
-                    self.spilled.push(ov);
-                    k
+                over.or_else(|| {
+                    best.map(|(k, _, ov)| {
+                        if int {
+                            self.reg[ov.index()] = NO_REG;
+                        } else {
+                            self.freg[ov.index()] = NO_REG;
+                        }
+                        self.spilled.push(ov);
+                        k
+                    })
                 })
             };
             match idx {
@@ -2530,9 +2674,36 @@ impl Codegen {
                 self.saved_gpr.push(r);
             }
         }
+        self.find_spares(func, gpr_used_mask);
         for (i, &d) in CALLEE_SAVED_FPR.iter().enumerate() {
             if (fpr_used_mask & (1 << (NUM_FPR_BEFORE_SAVED + i))) != 0 {
                 self.saved_fpr.push(d);
+            }
+        }
+    }
+
+    /// Finds the registers no value has (`used` is those that one does, over
+    /// `INT_REGS`), if some value is in the frame: code from one branch to the
+    /// next keeps such values in them too (`keep`), once loaded or stored. The
+    /// callee-saved ones only if using them costs nothing.
+    fn find_spares(&mut self, func: &Function, used: u64) {
+        (self.spare, self.kept_regs, self.last_spare) = (0, 0, 0);
+        self.kept_for = None;
+        if self.spilled.is_empty() {
+            return;
+        }
+        let saved = func.signature.call_conv.is_internal()
+            || self.has_internal_calls
+            || !self.pad_calls.is_empty();
+        for (k, r) in INT_REGS.into_iter().enumerate() {
+            let free = match k {
+                _ if used & (1 << k) != 0 => false,
+                0..NUM_CALLER_GPR => true,
+                NUM_CALLER_GPR..NUM_GPR_BEFORE_SAVED => false,
+                _ => saved && !PINS.contains(&r),
+            };
+            if free {
+                self.spare |= 1 << r.0;
             }
         }
     }
@@ -2662,6 +2833,31 @@ impl Codegen {
         }
 
         // Round frame size up to 16 bytes (SP must stay 16-byte aligned).
+        self.no_fp = func.signature.call_conv.is_internal();
+        self.saves_lr = true;
+        if self.no_fp {
+            // A function that calls nothing keeps its return address in
+            // `x30`, and needs no frame if it keeps nothing there. (Unless it
+            // asks where its frame is.)
+            let leaf = self.calls.is_empty() && func.frame_slot.is_none() && {
+                let asks = |i: &Inst| {
+                    matches!(
+                        func.inst(*i),
+                        InstData::GetFramePointer | InstData::GetStackPointer
+                    )
+                };
+                !(func.layout().iter()).any(|&b| func.block_insts(b).iter().any(asks))
+            };
+            self.saves_lr = !leaf;
+            // With the return address, a multiple of 16.
+            let all = match leaf && size == 0 {
+                true => 0,
+                false => (size + 8 + 15) & !15,
+            };
+            check(all)?;
+            self.frame = all as i32 - 8;
+            return Ok(());
+        }
         size = (size + 15) & !15;
         check(size)?;
         self.frame = size as i32;
@@ -2671,6 +2867,15 @@ impl Codegen {
     // =========================================================================
     // Value load / store helpers
     // =========================================================================
+
+    /// Where what is at `disp` from the frame pointer is: the register to go
+    /// by, and the displacement from it.
+    fn frame_at(&self, disp: i32) -> (Gpr, i32) {
+        match self.no_fp {
+            true => (SP, self.frame + self.pushed + disp),
+            false => (FP, disp),
+        }
+    }
 
     fn gpr_of(&self, v: Value) -> Option<Gpr> {
         if let Some(k) = self.pinned.iter().position(|&p| p == Some(v)) {
@@ -2695,9 +2900,78 @@ impl Codegen {
         if let Some(r) = self.gpr_of(v) {
             return r;
         }
-        self.asm
-            .ldr_off(Size::S64, false, scratch, FP, self.disp[v.index()], scratch);
-        scratch
+        let d = self.disp[v.index()];
+        if let Some(r) = self.kept(d) {
+            self.kept_busy |= 1 << r.0;
+            return r;
+        }
+        let r = self.take_spare().unwrap_or(scratch);
+        let (base, off) = self.frame_at(d);
+        self.asm.ldr_off(Size::S64, false, r, base, off, r);
+        self.keep(d, r);
+        r
+    }
+
+    /// The register that holds the same as the frame slot at `disp`, if one
+    /// does (`kept_at`).
+    fn kept(&self, disp: i32) -> Option<Gpr> {
+        let mut m = self.kept_regs;
+        while m != 0 {
+            let r = m.trailing_zeros();
+            if self.kept_at[r as usize] == disp {
+                return Some(Gpr(r as u8));
+            }
+            m &= m - 1;
+        }
+        None
+    }
+
+    /// Notes that the frame slot at `disp`, just read or written, holds the
+    /// same as `r`, and no other register does; if `r` is one that keeps
+    /// what is put there: a spare one, or an argument register, until
+    /// something is written to it (`forget`).
+    fn keep(&mut self, disp: i32, r: Gpr) {
+        if let Some(old) = self.kept(disp) {
+            self.kept_regs &= !(1 << old.0);
+        }
+        if (self.spare | ARG_MASK) & (1 << r.0) != 0 {
+            self.kept_at[r.0 as usize] = disp;
+            self.kept_regs |= 1 << r.0;
+        }
+    }
+
+    /// A spare register to put a value in, if one is not in use by the same
+    /// instruction: one that holds nothing yet, if there is, or else the
+    /// next in turn.
+    fn take_spare(&mut self) -> Option<Gpr> {
+        let free = self.spare & !self.kept_busy;
+        let m = match free & !self.kept_regs {
+            0 => match free & !((2u32 << self.last_spare) - 1) {
+                0 => free,
+                after => after,
+            },
+            empty => empty,
+        };
+        if m == 0 {
+            return None;
+        }
+        let r = m.trailing_zeros();
+        self.last_spare = r as u8;
+        self.kept_regs &= !(1 << r);
+        self.kept_busy |= 1 << r;
+        Some(Gpr(r as u8))
+    }
+
+    /// Forgets what the registers that `inst` wrote its results to held.
+    fn forget_results(&mut self, func: &Function, inst: Inst) {
+        if self.kept_regs & ARG_MASK != 0 {
+            for &v in func.inst_results(inst) {
+                let r = self.reg[v.index()];
+                if r != NO_REG {
+                    self.kept_regs &= !(1 << r);
+                }
+            }
+        }
     }
 
     /// Loads `v` into `dst` (even if `v` is already in a different register).
@@ -2706,11 +2980,12 @@ impl Codegen {
             self.asm.mov_imm64(dst, imm as u64);
             return;
         }
-        if let Some(r) = self.gpr_of(v) {
+        let d = self.disp[v.index()];
+        if let Some(r) = self.gpr_of(v).or_else(|| self.kept(d)) {
             self.asm.mov_reg(true, dst, r);
         } else {
-            self.asm
-                .ldr_off(Size::S64, false, dst, FP, self.disp[v.index()], dst);
+            let (base, off) = self.frame_at(d);
+            self.asm.ldr_off(Size::S64, false, dst, base, off, dst);
         }
     }
 
@@ -2719,23 +2994,30 @@ impl Codegen {
         if let Some(r) = self.gpr_of(v) {
             self.asm.mov_reg(true, r, src);
         } else {
-            let tmp = if src == SCRATCH0 { SCRATCH1 } else { SCRATCH0 };
-            self.asm
-                .str_off(Size::S64, src, FP, self.disp[v.index()], tmp);
+            self.spill_gpr(v, src);
         }
     }
 
-    /// Returns the destination GPR to compute `v` into (`v`'s register or `SCRATCH0`).
-    fn dst_gpr(&self, v: Value) -> Gpr {
-        self.gpr_of(v).unwrap_or(SCRATCH0)
+    fn spill_gpr(&mut self, v: Value, src: Gpr) {
+        let tmp = if src == SCRATCH0 { SCRATCH1 } else { SCRATCH0 };
+        let d = self.disp[v.index()];
+        let (base, off) = self.frame_at(d);
+        self.asm.str_off(Size::S64, src, base, off, tmp);
+        self.keep(d, src);
+    }
+
+    /// Returns the destination GPR to compute `v` into (`v`'s register, or
+    /// a spare one or `SCRATCH0`).
+    fn dst_gpr(&mut self, v: Value) -> Gpr {
+        (self.gpr_of(v))
+            .or_else(|| self.take_spare())
+            .unwrap_or(SCRATCH0)
     }
 
     /// Finishes defining `v` after computing into `d = self.dst_gpr(v)`.
     fn finish_gpr(&mut self, v: Value, d: Gpr) {
         if self.gpr_of(v).is_none() {
-            let tmp = if d == SCRATCH0 { SCRATCH1 } else { SCRATCH0 };
-            self.asm
-                .str_off(Size::S64, d, FP, self.disp[v.index()], tmp);
+            self.spill_gpr(v, d);
         }
     }
 
@@ -2743,8 +3025,8 @@ impl Codegen {
         if let Some(r) = self.fpr_of(v) {
             return r;
         }
-        self.asm
-            .fldr_off(scratch, FP, self.disp[v.index()], SCRATCH0);
+        let (base, off) = self.frame_at(self.disp[v.index()]);
+        self.asm.fldr_off(scratch, base, off, SCRATCH0);
         scratch
     }
 
@@ -2752,7 +3034,8 @@ impl Codegen {
         if let Some(r) = self.fpr_of(v) {
             self.asm.fmov_reg(dst, r);
         } else {
-            self.asm.fldr_off(dst, FP, self.disp[v.index()], SCRATCH0);
+            let (base, off) = self.frame_at(self.disp[v.index()]);
+            self.asm.fldr_off(dst, base, off, SCRATCH0);
         }
     }
 
@@ -2760,7 +3043,8 @@ impl Codegen {
         if let Some(r) = self.fpr_of(v) {
             self.asm.fmov_reg(r, src);
         } else {
-            self.asm.fstr_off(src, FP, self.disp[v.index()], SCRATCH0);
+            let (base, off) = self.frame_at(self.disp[v.index()]);
+            self.asm.fstr_off(src, base, off, SCRATCH0);
         }
     }
 
@@ -2770,7 +3054,8 @@ impl Codegen {
 
     fn finish_fpr(&mut self, v: Value, d: Fpr) {
         if self.fpr_of(v).is_none() {
-            self.asm.fstr_off(d, FP, self.disp[v.index()], SCRATCH0);
+            let (base, off) = self.frame_at(self.disp[v.index()]);
+            self.asm.fstr_off(d, base, off, SCRATCH0);
         }
     }
 
@@ -2795,7 +3080,10 @@ impl Codegen {
         scratch: Gpr,
     ) -> (Gpr, Option<(Gpr, bool)>, i32) {
         match self.fold[inst.index()] {
-            Fold::Slot(ss, o) => (FP, None, self.slot_disp[ss.index()] + o),
+            Fold::Slot(ss, o) => {
+                let (base, off) = self.frame_at(self.slot_disp[ss.index()] + o);
+                (base, None, off)
+            }
             Fold::Reg(x, off) => (self.load_gpr(x, SCRATCH0), None, off),
             Fold::Index(x, y, scaled) => {
                 let base = self.load_gpr(x, SCRATCH0);
@@ -3033,6 +3321,10 @@ impl Codegen {
         next_block: Option<Block>,
     ) -> Result<(), Error> {
         let res = func.inst_results(inst);
+        self.kept_busy = 0;
+        if self.pins_stale != [false; 2] {
+            self.restore_pins(func, inst);
+        }
         // Flags a fused compare left for a later instruction survive those
         // that keep them.
         let flags = if keeps_flags(func.inst(inst)) {
@@ -3229,14 +3521,14 @@ impl Codegen {
             InstData::StackAddr { slot, offset } => {
                 let v = res[0];
                 let d = self.dst_gpr(v);
-                let off = self.slot_disp[slot.index()] as i64 + offset as i64;
-                self.asm.add_offset(d, FP, off, SCRATCH1);
+                let (base, off) = self.frame_at(self.slot_disp[slot.index()] + offset);
+                self.asm.add_offset(d, base, i64::from(off), SCRATCH1);
                 self.finish_gpr(v, d);
             }
             InstData::StackLoad { slot, offset, .. } => {
                 let v = res[0];
                 let ty = func.value_type(v);
-                let off = self.slot_disp[slot.index()] + offset;
+                let (base, off) = self.frame_at(self.slot_disp[slot.index()] + offset);
                 let r = self.var_reg[slot.index()];
                 if let Fold::Fwd(x) = self.fold[inst.index()] {
                     if ty.is_int() {
@@ -3258,11 +3550,12 @@ impl Codegen {
                     self.finish_fpr(v, d);
                 } else if ty.is_int() {
                     let d = self.dst_gpr(v);
-                    self.asm.ldr_off(type_size(ty), false, d, FP, off, SCRATCH1);
+                    self.asm
+                        .ldr_off(type_size(ty), false, d, base, off, SCRATCH1);
                     self.finish_gpr(v, d);
                 } else {
                     let d = self.dst_fpr(v);
-                    self.asm.fldr_off(d, FP, off, SCRATCH1);
+                    self.asm.fldr_off(d, base, off, SCRATCH1);
                     self.finish_fpr(v, d);
                 }
             }
@@ -3272,7 +3565,7 @@ impl Codegen {
                 offset,
             } => {
                 let ty = func.value_type(value);
-                let off = self.slot_disp[slot.index()] + offset;
+                let (base, off) = self.frame_at(self.slot_disp[slot.index()] + offset);
                 let r = self.var_reg[slot.index()];
                 if r != NO_REG && ty.is_int() {
                     self.load_gpr_into(value, Gpr(r));
@@ -3280,20 +3573,44 @@ impl Codegen {
                     self.load_fpr_into(value, Fpr(r));
                 } else if ty.is_int() {
                     let rv = self.src_gpr(value, SCRATCH0);
-                    self.asm.str_off(type_size(ty), rv, FP, off, SCRATCH1);
+                    self.asm.str_off(type_size(ty), rv, base, off, SCRATCH1);
                 } else {
                     let fv = self.load_fpr(value, FSCRATCH0);
-                    self.asm.fstr_off(fv, FP, off, SCRATCH0);
+                    self.asm.fstr_off(fv, base, off, SCRATCH0);
                 }
             }
             InstData::IsLinked { func: fref } => {
-                self.emit_address(func.func_ref(fref).id);
+                let id = func.func_ref(fref).id;
+                // Right before a branch on it, a jump that the module makes a
+                // `nop` while the link is set.
+                if self.near.get(id.index()).copied().unwrap_or(false)
+                    && self.uses[res[0].index()] == 1
+                    && let Some(brif) = self.branch_after(func, inst)
+                    && let InstData::Brif {
+                        cond,
+                        then_dest,
+                        else_dest,
+                    } = *func.inst(brif)
+                    && cond == res[0]
+                    && then_dest.args.is_empty()
+                    && else_dest.args.is_empty()
+                {
+                    self.link_tests.push((self.asm.pos(), id));
+                    self.asm.b(self.goto[else_dest.block.index()]);
+                    if next_block != Some(self.goto_block[then_dest.block.index()]) {
+                        self.asm.b(self.goto[then_dest.block.index()]);
+                    }
+                    self.no_code[brif.index()] = true;
+                    return Ok(());
+                }
+                self.emit_address(id);
                 self.store_gpr(res[0], X16);
             }
             InstData::GetFramePointer => {
                 let v = res[0];
                 let d = self.dst_gpr(v);
-                self.asm.mov_reg(true, d, FP);
+                let (base, off) = self.frame_at(0);
+                self.asm.add_offset(d, base, i64::from(off), SCRATCH1);
                 self.finish_gpr(v, d);
             }
             InstData::GetStackPointer => {
@@ -3329,6 +3646,7 @@ impl Codegen {
                 } else {
                     ra
                 };
+                self.kept_regs &= !ARG_MASK;
                 self.emit_atomic_rmw(op, sz, w64, v, addr_r, rv);
             }
             InstData::AtomicCas {
@@ -3352,6 +3670,7 @@ impl Codegen {
                 }
                 self.emit_call_args(func, args, &f.sig);
                 self.emit_call_direct(f.id);
+                self.kept_after_call(is_internal);
                 if is_internal {
                     self.note_internal_call();
                     self.after_internal_call(live);
@@ -3368,6 +3687,7 @@ impl Codegen {
                 let target = self.call_target(callee, s.call_conv);
                 self.emit_call_args(func, args, s);
                 self.asm.blr(target);
+                self.kept_after_call(is_internal);
                 if is_internal {
                     self.note_internal_call();
                     self.after_internal_call(live);
@@ -3387,6 +3707,7 @@ impl Codegen {
                 self.sync_vars(true, keep);
                 self.emit_call_args(func, args, &f.sig);
                 self.emit_call_direct(f.id);
+                self.kept_after_call(is_internal);
                 let ret_addr = self.asm.pos();
                 if is_internal {
                     self.note_internal_call();
@@ -3416,6 +3737,7 @@ impl Codegen {
                 let target = self.call_target(callee, s.call_conv);
                 self.emit_call_args(func, args, s);
                 self.asm.blr(target);
+                self.kept_after_call(is_internal);
                 let ret_addr = self.asm.pos();
                 if is_internal {
                     self.note_internal_call();
@@ -3440,6 +3762,7 @@ impl Codegen {
                     for &i in func.block_insts(head) {
                         if !self.no_code[i.index()] {
                             self.emit_inst(func, i, next_block)?;
+                            self.forget_results(func, i);
                         }
                     }
                     return Ok(());
@@ -3477,23 +3800,49 @@ impl Codegen {
                         self.branch(test, true, self.goto[then_dest.block.index()]);
                         self.asm.b(self.goto[else_dest.block.index()]);
                     }
-                } else if else_empty {
-                    self.branch(test, false, self.goto[else_dest.block.index()]);
-                    self.emit_edge(func, then_dest.block, then_dest.args, next_block);
-                } else if then_empty {
-                    self.branch(test, true, self.goto[then_dest.block.index()]);
-                    self.emit_edge(func, else_dest.block, else_dest.args, next_block);
                 } else {
-                    let else_stub = self.asm.new_label();
-                    self.branch(test, false, else_stub);
-                    self.emit_edge(func, then_dest.block, then_dest.args, None);
-                    self.asm.bind(else_stub);
-                    self.emit_edge(func, else_dest.block, else_dest.args, next_block);
+                    // What the registers keep at the branch they also do
+                    // where it goes, whatever the moves after it change.
+                    let kept = (self.kept_regs, self.kept_at);
+                    let taken = if else_empty {
+                        self.branch(test, false, self.goto[else_dest.block.index()]);
+                        self.emit_edge(func, then_dest.block, then_dest.args, next_block);
+                        else_dest.block
+                    } else if then_empty {
+                        self.branch(test, true, self.goto[then_dest.block.index()]);
+                        self.emit_edge(func, else_dest.block, else_dest.args, next_block);
+                        then_dest.block
+                    } else {
+                        let else_stub = self.asm.new_label();
+                        self.branch(test, false, else_stub);
+                        self.emit_edge(func, then_dest.block, then_dest.args, None);
+                        self.asm.bind(else_stub);
+                        (self.kept_regs, self.kept_at) = kept;
+                        self.emit_edge(func, else_dest.block, else_dest.args, next_block);
+                        if next_block == Some(then_dest.block) {
+                            self.kept_regs = 0;
+                        }
+                        return Ok(());
+                    };
+                    if next_block == Some(taken) {
+                        (self.kept_regs, self.kept_at) = kept;
+                    }
+                    return Ok(());
+                }
+                // Also where the one not laid out next starts, later.
+                if self.kept_regs != 0 {
+                    for to in [then_dest.block, else_dest.block] {
+                        if next_block != Some(to) && self.only_from_here(func, to) {
+                            self.kept_for = Some((to, self.kept_regs, self.kept_at));
+                        }
+                    }
                 }
             }
             InstData::BrTable { index, table } => {
                 let ity = func.value_type(index);
                 let ri = self.load_gpr(index, SCRATCH0);
+                // (Its edges' moves follow each other in the code only.)
+                self.kept_regs = 0;
                 let ri = match ity {
                     Type::I8 => {
                         self.asm.uxtb(SCRATCH0, ri);
@@ -3609,6 +3958,15 @@ impl Codegen {
         Ok(())
     }
 
+    /// The last instruction of the block being emitted, if `inst` is the one
+    /// before it that makes code.
+    fn branch_after(&self, func: &Function, inst: Inst) -> Option<Inst> {
+        let mut code =
+            (func.block_insts(self.block?).iter().rev()).filter(|i| !self.no_code[i.index()]);
+        let last = *code.next()?;
+        (code.next() == Some(&inst)).then_some(last)
+    }
+
     /// The block that a jump to `to` goes back to, if that is the head of a
     /// loop that does little but test whether to go on: its code then goes
     /// here again in place of the jump, so that a round of the loop takes one
@@ -3619,7 +3977,27 @@ impl Codegen {
         if self.block_start[head.index()] > self.block_at {
             return None;
         }
-        self.small(func, head).then_some(head)
+        self.copied(func, head).then_some(head)
+    }
+
+    /// Whether only the block being emitted leads to `to`, from one place.
+    fn only_from_here(&self, func: &Function, to: Block) -> bool {
+        let from = func.layout()[self.pred_pos[to.index()] as usize];
+        self.preds[to.index()] == 1
+            && self.block_start[from.index()] == self.block_at
+            && !self.copied(func, from)
+    }
+
+    /// Whether the code of `block` goes in place of jumps back to it: so what
+    /// follows it is reached from there too.
+    fn copied(&self, func: &Function, block: Block) -> bool {
+        let start = self.block_start[block.index()];
+        let from = self.heads.partition_point(|e| e.0 < start);
+        self.heads[from..]
+            .iter()
+            .take_while(|e| e.0 == start)
+            .any(|e| e.2)
+            && self.small(func, block)
     }
 
     /// Whether `block` does little but test which way to go on.
@@ -3682,10 +4060,22 @@ impl Codegen {
                 i += 1;
             }
         }
-        if self.frame > 0 {
-            self.asm.mov_sp(SP, FP);
+        if self.no_fp {
+            let frame = self.frame;
+            if frame == 8 && self.saves_lr {
+                self.asm.ldp_post(XZR, LR, SP, 16);
+            } else {
+                if self.saves_lr {
+                    self.asm.ldr_off(Size::S64, false, LR, SP, frame, SCRATCH0);
+                }
+                self.asm.add_offset(SP, SP, i64::from(frame + 8), SCRATCH0);
+            }
+        } else {
+            if self.frame > 0 {
+                self.asm.mov_sp(SP, FP);
+            }
+            self.asm.ldp_post(FP, LR, SP, 16);
         }
-        self.asm.ldp_post(FP, LR, SP, 16);
         self.asm.ret();
     }
 
@@ -4176,7 +4566,9 @@ impl Codegen {
         let d = if self.uses[val.index()] == 0 {
             SCRATCH2
         } else {
-            self.gpr_of(val).unwrap_or(SCRATCH2)
+            (self.gpr_of(val))
+                .or_else(|| self.take_spare())
+                .unwrap_or(SCRATCH2)
         };
         let cc = match op {
             OverflowOp::Sadd | OverflowOp::Ssub => {
@@ -4392,13 +4784,16 @@ impl Codegen {
     ) {
         let sz = type_size(ty);
         let w64 = ty == Type::I64;
+        self.kept_regs &= !ARG_MASK;
         // Save X0, X1, X2, X3? Only X0, X1, X2 (2 pairs = 32 bytes, 16-byte aligned)
         // so `addr`, `expected`, `desired` can never alias `old`/`status`.
         self.asm.stp_pre(X0, X1, SP, -32);
         self.asm.stp_off(X2, X3, SP, 16);
+        self.pushed = 32;
         self.load_gpr_into(addr, X0);
         self.load_gpr_into(expected, X1);
         self.load_gpr_into(desired, X2);
+        self.pushed = 0;
         match ty {
             Type::I8 => self.asm.uxtb(X1, X1),
             Type::I16 => self.asm.uxth(X1, X1),
@@ -4448,6 +4843,7 @@ impl Codegen {
     /// second pinned parameter plus a constant, which is added last.
     fn emit_call_args(&mut self, func: &Function, args: ValueList, sig: &Signature) {
         let conv = sig.call_conv;
+        self.kept_regs &= !ARG_MASK;
         let step = match conv {
             CallConv::Pinned => func.pinned_step(args),
             _ => None,
@@ -4557,6 +4953,15 @@ impl Codegen {
 
     /// Calls function `id`.
     fn emit_call_direct(&mut self, id: FuncId) {
+        if self.near.get(id.index()).copied().unwrap_or(false) {
+            self.relocs.push(Reloc {
+                offset: self.asm.pos(),
+                func: id,
+                near: true,
+            });
+            self.asm.bl();
+            return;
+        }
         self.emit_address(id);
         self.asm.blr(X16);
     }
@@ -4574,6 +4979,15 @@ impl Codegen {
         // `ldr x16, [x16]` (through a function's cell) or `nop`.
         self.asm.ldr_lit(X16.0, false, 0, false);
         self.asm.ldr_off(Size::S64, false, X16, X16, 0, X17);
+    }
+
+    /// `sub sp, sp, #frame`.
+    fn make_frame(&mut self, frame: i32) {
+        if cfg!(windows) && frame >= 4096 {
+            self.probe_stack(frame as u32);
+        } else if frame > 0 {
+            self.asm.add_offset(SP, SP, -i64::from(frame), SCRATCH0);
+        }
     }
 
     /// `sub sp, sp, #frame` on Windows, which maps a thread's stack a page
@@ -4598,6 +5012,12 @@ impl Codegen {
         }
     }
 
+    /// Of what the registers keep, a call leaves what is in the callee-saved
+    /// ones if it is of a C function.
+    fn kept_after_call(&mut self, is_internal: bool) {
+        self.kept_regs &= if is_internal { 0 } else { !((1 << X19.0) - 1) };
+    }
+
     /// Notes the internal call just made, which returns here.
     fn note_internal_call(&mut self) {
         let &(_, loc) = self.starts.last().expect("the call's own");
@@ -4608,20 +5028,48 @@ impl Codegen {
     /// parameters it lost and the variables in registers come back.
     fn after_internal_call(&mut self, live: u16) {
         let (lost, step) = self.lost;
+        if !self.no_fp {
+            // It may have come back with another: a landing pad in it does.
+            self.asm.add_offset(FP, SP, i64::from(self.frame), SCRATCH0);
+        }
         if step != 0 {
             let back = -i64::from(step);
             self.asm.add_offset(PINS[1], PINS[1], back, SCRATCH0);
         }
-        self.load_pins(lost);
+        // Not yet read back if they may not be needed (`emit_inst`).
+        self.pins_stale = match self.pinned_kept {
+            true => [false; 2],
+            false => lost,
+        };
+        if self.pinned_kept {
+            self.load_pins(lost);
+        }
         self.sync_vars(false, live);
+    }
+
+    /// Reads back the pinned parameters that a call lost (`pins_stale`)
+    /// before `inst` if it reads one, or is a call or leads to another block:
+    /// so not if the function returns without them.
+    fn restore_pins(&mut self, func: &Function, inst: Inst) {
+        let mut needed = matches!(
+            func.inst(inst),
+            InstData::Jump { .. } | InstData::Brif { .. } | InstData::BrTable { .. }
+        ) || call_of(func, inst).is_some();
+        let pinned = self.pinned;
+        for_each_operand(func, inst, |v| needed |= pinned.contains(&Some(v)));
+        self.fold[inst.index()].for_each(|v| needed |= pinned.contains(&Some(v)));
+        if needed {
+            let lost = std::mem::take(&mut self.pins_stale);
+            self.load_pins(lost);
+        }
     }
 
     /// Reads back those of the pinned parameters in `which` from their slots.
     fn load_pins(&mut self, which: [bool; 2]) {
         for (k, r) in PINS.into_iter().enumerate() {
             if which[k] && self.pinned[k].is_some() {
-                self.asm
-                    .ldr_off(Size::S64, false, r, FP, self.pinned_disp[k], SCRATCH0);
+                let (base, off) = self.frame_at(self.pinned_disp[k]);
+                self.asm.ldr_off(Size::S64, false, r, base, off, SCRATCH0);
             }
         }
     }
@@ -4663,8 +5111,6 @@ impl Codegen {
         let d = func.try_dests(dests);
         let normal_block = d.normal.block;
         let normal_args = d.normal.args;
-        let pad_block = d.pad.block;
-        let pad_args = d.pad.args;
 
         // Normal return path.
         if is_internal {
@@ -4674,24 +5120,27 @@ impl Codegen {
                 .copied()
                 .unwrap_or(0);
             self.after_internal_call(live);
+            let lost = std::mem::take(&mut self.pins_stale);
+            self.load_pins(lost);
         }
         let normal_params = func.block_params(normal_block);
         let extra = func.list(normal_args);
         if has_ret && !extra.is_empty() {
+            let (base, off) = self.frame_at(self.ret_disp);
             // Save return value to `ret_disp` while parallel-moving extra args.
             if ret_ty.unwrap().is_int() {
-                self.asm.str_off(Size::S64, X0, FP, self.ret_disp, SCRATCH0);
+                self.asm.str_off(Size::S64, X0, base, off, SCRATCH0);
             } else {
-                self.asm.fstr_off(D0, FP, self.ret_disp, SCRATCH0);
+                self.asm.fstr_off(D0, base, off, SCRATCH0);
             }
             self.emit_parallel_move(func, extra, &normal_params[1..]);
             let rparam = normal_params[0];
             if ret_ty.unwrap().is_int() {
                 self.asm
-                    .ldr_off(Size::S64, false, SCRATCH0, FP, self.ret_disp, SCRATCH0);
+                    .ldr_off(Size::S64, false, SCRATCH0, base, off, SCRATCH0);
                 self.store_gpr(rparam, SCRATCH0);
             } else {
-                self.asm.fldr_off(FSCRATCH0, FP, self.ret_disp, SCRATCH0);
+                self.asm.fldr_off(FSCRATCH0, base, off, SCRATCH0);
                 self.store_fpr(rparam, FSCRATCH0);
             }
         } else if has_ret {
@@ -4705,37 +5154,37 @@ impl Codegen {
             self.emit_parallel_move(func, extra, normal_params);
         }
 
-        // Jump to normal block (skip if pad is emitted right after and normal isn't next).
-        let skip_pad = self.asm.new_label();
-        self.asm.b(self.goto[normal_block.index()]);
+        if next_block != Some(self.goto_block[normal_block.index()]) {
+            self.asm.b(self.goto[normal_block.index()]);
+        }
+        // The pad's code comes after the function's (`emit_pads`).
+        self.landing_pads.push((ret_addr, 0));
+        let &(_, loc) = self.starts.last().expect("the call's own");
+        self.pads.push((dests, loc));
+    }
 
-        // Landing pad stub: unwinder jumps here with FP restored, SP unknown,
-        // and all other registers clobbered.
-        let pad_offset = self.asm.pos();
-        self.landing_pads.push((ret_addr, pad_offset));
-        if self.frame > 0 {
-            self.asm.add_offset(SP, FP, -(self.frame as i64), SCRATCH0);
-        } else {
-            self.asm.mov_sp(SP, FP);
+    /// The landing pads: the unwinder jumps to one with FP restored, SP
+    /// unknown, and all other registers clobbered.
+    fn emit_pads(&mut self, func: &Function) {
+        for k in 0..self.pads.len() {
+            let (dests, loc) = self.pads[k];
+            let pad = func.try_dests(dests).pad;
+            let at = self.asm.pos();
+            self.starts.push((at, loc));
+            self.landing_pads[k].1 = at;
+            if self.frame > 0 {
+                self.asm.add_offset(SP, FP, -(self.frame as i64), SCRATCH0);
+            } else {
+                self.asm.mov_sp(SP, FP);
+            }
+            if self.pinned_saved {
+                self.load_pins([true; 2]);
+            }
+            let live = (self.var_live_in.get(pad.block.index()).copied()).unwrap_or(0);
+            self.sync_vars(false, live);
+            self.emit_edge(func, pad.block, pad.args, None);
         }
-        if self.pinned_saved {
-            self.load_pins([true; 2]);
-        }
-        let live = self
-            .var_live_in
-            .get(pad_block.index())
-            .copied()
-            .unwrap_or(0);
-        self.sync_vars(false, live);
-        let pad_params = func.block_params(pad_block);
-        let pargs = func.list(pad_args);
-        if !pargs.is_empty() {
-            self.emit_parallel_move(func, pargs, pad_params);
-        }
-        if next_block != Some(self.goto_block[pad_block.index()]) {
-            self.asm.b(self.goto[pad_block.index()]);
-        }
-        self.asm.bind(skip_pad);
+        self.pads.clear();
     }
 
     /// Whether every argument of an edge to `target` is already in its
@@ -4779,8 +5228,13 @@ impl Codegen {
             self.pm_src.push(a);
             self.pm_dst.push(p);
             self.pm_tmp.push(false);
+            let r = self.reg[p.index()];
+            if r != NO_REG {
+                self.kept_regs &= !(1 << r);
+            }
         }
         while !self.pm_dst.is_empty() {
+            self.kept_busy = 0;
             let n = self.pm_dst.len();
             let ready = (0..n).find(|&i| {
                 let d = self.pm_dst[i];

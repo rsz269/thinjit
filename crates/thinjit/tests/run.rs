@@ -2555,7 +2555,7 @@ mod listing {
     }
 
     /// An internal function's frame holds its return address and its slots,
-    /// the calls from it at a multiple of 16; on x86-64, nothing else.
+    /// the calls from it at a multiple of 16, and nothing else.
     #[test]
     fn internal_frames_are_no_larger_than_needed() {
         let size = |slot: u32| {
@@ -2574,6 +2574,8 @@ mod listing {
         // (With 8 bytes for what it returns.)
         #[cfg(target_arch = "x86_64")]
         assert_eq!([0, 8, 16, 24, 32].map(|s| size(s).0), [16, 32, 32, 48, 48]);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!([0, 8, 16, 24, 32].map(|s| size(s).0), [16, 16, 32, 32, 48]);
         assert_eq!([0, 8, 16, 24, 32].map(|s| size(s).1), [0; 5]);
     }
 
@@ -4176,15 +4178,20 @@ fn calls_of_addresses_and_float_bits() {
     assert_eq!(g([3.0, 5.0].as_ptr()), 18.0);
 }
 
-#[cfg(target_arch = "x86_64")]
 extern "C" fn triple(x: i64) -> i64 {
     x * 3
 }
 
-/// Code of a module made with `with_code_near` goes within 1 GiB of the
-/// anchor, and calls the external functions near it with `call rel32`; others
-/// still through their address.
-#[cfg(target_arch = "x86_64")]
+/// How far from its anchor a module made with `with_code_near` puts code.
+const WINDOW: usize = if cfg!(target_arch = "x86_64") {
+    1 << 30
+} else {
+    64 << 20
+};
+
+/// Code of a module made with `with_code_near` goes near the anchor, and calls
+/// the external functions near it with `call rel32` or `bl`; others still
+/// through their address.
 #[test]
 fn near_calls() {
     let anchor = triple as *const u8;
@@ -4214,10 +4221,13 @@ fn near_calls() {
     let code = m.define_function(id, &calls(near)).unwrap().clone();
     let r = code.relocs()[0];
     assert_eq!((r.func, r.near), (near, true));
-    assert_eq!(code.code()[r.offset as usize - 1], 0xe8);
+    match cfg!(target_arch = "x86_64") {
+        true => assert_eq!(code.code()[r.offset as usize - 1], 0xe8),
+        false => assert_eq!(code.code()[r.offset as usize + 3], 0x94),
+    }
     m.finalize().unwrap();
     let at = m.get_function(id).unwrap();
-    assert!((at as usize).abs_diff(anchor as usize) < 1 << 30);
+    assert!((at as usize).abs_diff(anchor as usize) < WINDOW);
     // SAFETY: the code is mapped readable and executable, and as long as `m`.
     let installed = unsafe { std::slice::from_raw_parts(at, code.size()) };
     assert_eq!(m.relocated(&code, at as usize), installed);
@@ -4234,7 +4244,6 @@ fn near_calls() {
 
 /// Code with near calls cannot go in a module that does not put its code near
 /// their targets; code without them can go in either.
-#[cfg(target_arch = "x86_64")]
 #[test]
 fn near_calls_need_a_module_near_their_targets() {
     let sig = Signature::new(&[I64], &[I64]);
@@ -4299,6 +4308,71 @@ fn near_code_past_the_first_reservation() {
     // SAFETY: `f`, finalized with this signature; `m` outlives the call.
     let g: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(last) };
     assert_eq!(g(7), 21);
+}
+
+/// When no room is left near the anchor, which is sooner on AArch64, code goes
+/// elsewhere and still calls what it called directly, and links.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn near_code_past_all_that_is_near() {
+    let anchor = triple as *const u8;
+    let mut m = Module::with_code_near(anchor);
+    m.set_verify(false);
+    let sig = Signature::new(&[I64], &[I64]);
+    let ext = m.declare_extern("triple", sig.clone(), anchor);
+    let link = m.declare_link("link", sig.clone());
+    let (plus, f) = build(&mut m, "plus", &[I64], &[I64], |b, p| {
+        let r = b.ins().iadd_imm(p[0], 1000);
+        b.ins().return_(&[r]);
+    });
+    m.define_function(plus, &f).unwrap();
+    // triple(x) and, if the link is set, what it gives for that.
+    let (_, f) = build(&mut m, "f", &[I64], &[I64], |b, p| {
+        let (ext, link) = (
+            b.import_function(ext, sig.clone()),
+            b.import_function(link, sig.clone()),
+        );
+        let (yes, no) = (b.create_block(), b.create_block());
+        let r = b.ins().call(ext, &[p[0]]);
+        let r = b.inst_results(r)[0];
+        let set = b.ins().is_linked(link);
+        b.ins().brif(set, yes, &[], no, &[]);
+        b.switch_to_block(yes);
+        let c = b.ins().call(link, &[r]);
+        let s = b.inst_results(c)[0];
+        b.ins().return_(&[s]);
+        b.switch_to_block(no);
+        b.ins().return_(&[r]);
+    });
+    // SAFETY: both take and give an `i64`; `m` outlives the call.
+    let call = |m: &Module, id: FuncId, x: i64| unsafe {
+        let code = m.get_function(id).unwrap();
+        std::mem::transmute::<*const u8, extern "C" fn(i64) -> i64>(code)(x)
+    };
+    let mut beyond = 0;
+    let mut n = 0;
+    while beyond < 3 {
+        // Many copies at once, or it takes long.
+        let mut last = plus;
+        for _ in 0..20_000 {
+            last = m.declare_function("f", sig.clone());
+            m.define_function(last, &f).unwrap();
+        }
+        m.finalize().unwrap();
+        let far = (m.get_function(last).unwrap() as usize).abs_diff(anchor as usize) > WINDOW;
+        beyond += usize::from(far);
+        assert_eq!(far, beyond > 0);
+        n += 1;
+        assert!(n < 1000);
+        // The link is still as it was when this code was made.
+        let was = if n > 1 && n % 2 == 1 { 1021 } else { 21 };
+        assert_eq!((n, call(&m, last, 7)), (n, was));
+        for (to, want) in [(None, 21), (Some(plus), 1021), (None, 21)] {
+            m.set_link(link, to).unwrap();
+            assert_eq!((n, to, call(&m, last, 7)), (n, to, want));
+        }
+        m.set_link(link, (n % 2 == 0).then_some(plus)).unwrap();
+    }
 }
 
 #[test]
@@ -4950,7 +5024,6 @@ fn links_stand_for_what_they_were_last_set_to() {
         (false, Module::new()),
         (true, Module::with_code_near(anchor)),
     ] {
-        let near = near && cfg!(target_arch = "x86_64");
         let link = m.declare_link("link", sig.clone());
         let relink = m.declare_extern("relink", sig.clone(), relink as *const u8);
         // plus(k)(x) = x + k
@@ -5041,7 +5114,12 @@ fn links_stand_for_what_they_were_last_set_to() {
         // A listing has the tests as `nop`s.
         let code = m.relocated(&compiled, m.get_function(f).unwrap() as usize);
         for &(at, id) in compiled.link_tests() {
-            assert_eq!((code[at as usize], id), (0x0f, link));
+            let nop = if cfg!(target_arch = "x86_64") {
+                0x0f
+            } else {
+                0x1f
+            };
+            assert_eq!((code[at as usize], id), (nop, link));
         }
         // Code that tests a link directly goes only where that works.
         let mut other = Module::new();

@@ -34,13 +34,16 @@
 //!
 //! # Near calls
 //!
-//! On x86-64 a call of an absolute address takes two instructions:
-//! `movabs rax, imm64` and `call rax`. A module made with `with_code_near`
-//! reserves address space within 1 GiB of an address in the host's code, and
-//! puts its code there, as LuaJIT does. Calls of external functions within
-//! 1 GiB of that address are then one `call rel32`, whose displacement
-//! `finalize` fills in once it knows where the code goes. If no such space can
-//! be reserved, the module works as one made with `new`.
+//! A call of an absolute address takes two instructions: on x86-64
+//! `movabs rax, imm64` and `call rax`, on AArch64 a load of the address and
+//! `blr`. A module made with `with_code_near` reserves address space within
+//! 1 GiB (AArch64: 64 MiB) of an address in the host's code, and puts its code
+//! there, as LuaJIT does. Calls of external functions that near to that
+//! address are then one `call rel32` or `bl`, whose displacement `finalize`
+//! fills in once it knows where the code goes. If no such space can be
+//! reserved, the module works as one made with `new`. If it runs out later,
+//! `finalize` fails on x86-64; on AArch64, where there is less of it, the code
+//! goes elsewhere and its calls through stubs next to it.
 //!
 //! # Links
 //!
@@ -48,9 +51,9 @@
 //! (`set_link`), as a runtime's function does whose code is compiled when it
 //! proves worth it, and anew when that code proves wrong. Code tests it
 //! (`is_linked`) and calls it as any function. In a module made with
-//! `with_code_near` the call is one `call rel32` of the function it stands for,
-//! and the test, right before a branch on it, a 5-byte `nop`, or a jump while
-//! the link is not set: `set_link` rewrites every such place. So **a module
+//! `with_code_near` the call is one `call rel32` (`bl`) of the function it
+//! stands for, and the test, right before a branch on it, a `nop`, or a jump
+//! while the link is not set: `set_link` rewrites every such place. So **a module
 //! with links may be changed only while no other thread runs its code** (the
 //! thread that changes it may have frames in it). Elsewhere both read the
 //! link's cell.
@@ -79,9 +82,10 @@ struct Decl {
 /// What `Module::set_link` rewrites in code.
 #[derive(Clone, Copy)]
 enum Site {
-    /// The displacement of a `call rel32`.
+    /// The displacement of a `call rel32`; on AArch64 a `bl`.
     Call,
-    /// A test: the displacement its `jmp rel32` has while the link is not set.
+    /// A test: the displacement its `jmp rel32` has while the link is not set;
+    /// on AArch64 the `b` itself.
     Test([u8; 4]),
 }
 
@@ -91,18 +95,45 @@ impl Site {
         match self {
             Site::Call => {
                 // Not called while it is not set: it may stay as it was.
-                let rel = (target as i64 - (at as i64 + 4)) as i32;
-                let [a, b, c, d] = rel.to_le_bytes();
+                let [a, b, c, d] = near_call(at, target);
                 ([a, b, c, d, 0], 4)
             }
-            Site::Test([a, b, c, d]) if target == 0 => ([0xe9, a, b, c, d], 5),
-            Site::Test(_) => (NOP5, 5),
+            Site::Test([a, b, c, d]) if target == 0 => match cfg!(target_arch = "x86_64") {
+                true => ([0xe9, a, b, c, d], 5),
+                false => ([a, b, c, d, 0], 4),
+            },
+            Site::Test(_) => {
+                let mut bytes = [0; 5];
+                bytes[..NOP.len()].copy_from_slice(NOP);
+                (bytes, NOP.len())
+            }
         }
+    }
+
+    /// The test in `code` at `at`, as compiled: a jump.
+    fn test(code: &[u8], at: usize) -> Site {
+        let at = at + usize::from(cfg!(target_arch = "x86_64"));
+        Site::Test(code[at..at + 4].try_into().expect("four bytes"))
     }
 }
 
-/// A `nop` of 5 bytes.
-const NOP5: [u8; 5] = [0x0f, 0x1f, 0x44, 0x00, 0x00];
+/// What a test of a link is while the link is set: a `nop` of 5 bytes, or of 4
+/// on AArch64.
+const NOP: &[u8] = if cfg!(target_arch = "x86_64") {
+    &[0x0f, 0x1f, 0x44, 0x00, 0x00]
+} else {
+    &[0x1f, 0x20, 0x03, 0xd5]
+};
+
+/// The displacement at `at` of a `call rel32` of `target`; on AArch64 the `bl`
+/// at `at`.
+fn near_call(at: usize, target: usize) -> [u8; 4] {
+    match cfg!(target_arch = "x86_64") {
+        true => (target as i64 - (at as i64 + 4)) as i32,
+        false => 0x9400_0000u32 as i32 | (target.wrapping_sub(at) as i64 >> 2) as i32 & 0x3ff_ffff,
+    }
+    .to_le_bytes()
+}
 
 #[derive(PartialEq, Eq)]
 enum Kind {
@@ -170,16 +201,13 @@ impl Module {
         }
     }
 
-    /// A module whose code goes within 1 GiB of `anchor`, an address in the
-    /// host's code, so that calls of external functions also within 1 GiB of
-    /// it are direct (`call rel32`; see "Near calls" above). On architectures
-    /// other than x86-64, or when no address space can be reserved there, the
-    /// same as `new`.
+    /// A module whose code goes within 1 GiB of `anchor` (64 MiB on AArch64),
+    /// an address in the host's code, so that calls of external functions also
+    /// that near to it are direct (`call rel32`, `bl`; see "Near calls" above).
+    /// When no address space can be reserved there, the same as `new`.
     pub fn with_code_near(anchor: *const u8) -> Module {
         let mut m = Module::new();
-        if cfg!(target_arch = "x86_64") {
-            m.near = Near::new(anchor as usize);
-        }
+        m.near = Near::new(anchor as usize);
         m
     }
 
@@ -383,9 +411,8 @@ impl Module {
         }
         for &(offset, id) in &compiled.link_tests {
             let at = start + offset as usize;
-            let jump = &self.pending[at + 1..at + 5];
-            let jump = jump.try_into().expect("four bytes");
-            self.pending_links.push((id, at, Site::Test(jump)));
+            let site = Site::test(&self.pending, at);
+            self.pending_links.push((id, at, site));
         }
         for &(ret, pad) in &compiled.landing_pads {
             self.pending_pads
@@ -416,17 +443,12 @@ impl Module {
                 commit(ptr, len, &self.pending).map_err(Error::Memory)?;
                 base
             }
-            None if self.pending_near.is_empty() && self.pending_links.is_empty() => {
+            None => {
+                self.reach_from_afar()?;
                 let region = Region::new(&self.pending).map_err(Error::Memory)?;
                 let base = region.ptr as usize;
                 self.regions.push(region);
                 base
-            }
-            None => {
-                return Err(Error::Memory(std::io::Error::other(
-                    "no address space is left within reach of the host's code \
-                     for code that calls it directly",
-                )));
             }
         };
         for &(ret, pad) in &self.pending_pads {
@@ -452,6 +474,67 @@ impl Module {
         Ok(())
     }
 
+    /// Readies pending code that calls functions directly, or tests links so,
+    /// to go where there is room, as none is left near the host's code.
+    #[cfg(target_arch = "x86_64")]
+    fn reach_from_afar(&mut self) -> Result<(), Error> {
+        if self.pending_near.is_empty() && self.pending_links.is_empty() {
+            return Ok(());
+        }
+        Err(Error::Memory(std::io::Error::other(
+            "no address space is left within reach of the host's code \
+             for code that calls it directly",
+        )))
+    }
+
+    /// Readies pending code that calls functions directly, or tests links so,
+    /// to go where there is room, as none is left near the host's code (there
+    /// is little that a `bl` reaches): its calls go to stubs added after it,
+    /// which jump on to the address they hold, or a link's cell does.
+    #[cfg(target_arch = "aarch64")]
+    fn reach_from_afar(&mut self) -> Result<(), Error> {
+        let mut stubs: Vec<((usize, bool), usize)> = Vec::new();
+        let code = &mut self.pending;
+        let mut call = |code: &mut Vec<u8>, offset: usize, to: (usize, bool)| {
+            let known = stubs.iter().find(|s| s.0 == to).map(|s| s.1);
+            let at = known.unwrap_or_else(|| {
+                code.resize(code.len().next_multiple_of(8), 0);
+                let at = code.len();
+                // `ldr x16, 1f; ldr x16, [x16] | nop; br x16; nop; 1: .quad`
+                let read = if to.1 { 0xf940_0210 } else { 0xd503_201f };
+                for word in [0x5800_0090u32, read, 0xd61f_0200, 0xd503_201f] {
+                    code.extend_from_slice(&word.to_le_bytes());
+                }
+                code.extend_from_slice(&to.0.to_le_bytes());
+                stubs.push((to, at));
+                at
+            });
+            patch_near_call(code, offset, 0, at).ok_or_else(|| {
+                Error::Memory(std::io::Error::other(
+                    "more code at once than a `bl` reaches",
+                ))
+            })
+        };
+        for &(offset, target) in &self.pending_near {
+            call(code, offset, (target, false))?;
+        }
+        for &(id, offset, site) in &self.pending_links {
+            let cell = &self.decls[id.index()].cell;
+            match site {
+                Site::Call => {
+                    let cell = &**cell as *const AtomicUsize as usize;
+                    call(code, offset, (cell, true))?;
+                }
+                Site::Test(_) => {
+                    let (bytes, n) = site.bytes(0, cell.load(Ordering::Relaxed));
+                    code[offset..offset + n].copy_from_slice(&bytes[..n]);
+                }
+            }
+        }
+        (self.pending_links).retain(|(_, _, site)| matches!(site, Site::Test(_)));
+        Ok(())
+    }
+
     /// The code of `compiled` as it runs at `base`, where it was installed
     /// (`get_function`): each call of a function of the module through its
     /// cell (`call [rax]`), each of an external function with its address
@@ -466,7 +549,7 @@ impl Module {
         });
         for &(offset, _) in &compiled.link_tests {
             let at = offset as usize;
-            code[at..at + 5].copy_from_slice(&NOP5);
+            code[at..at + NOP.len()].copy_from_slice(NOP);
         }
         for (offset, target) in near {
             // Out of reach only if `base` is not where the code was installed.
@@ -661,24 +744,31 @@ fn page_size() -> usize {
     4096
 }
 
-/// Fills in a near call (`call rel32`) whose displacement is at `offset`, in
-/// code that runs at `base`. `None` if `target` is out of its reach.
+/// Fills in a near call (`call rel32`, or `bl`) whose displacement is at
+/// `offset`, in code that runs at `base`. `None` if `target` is out of its
+/// reach.
 fn patch_near_call(code: &mut [u8], offset: usize, base: usize, target: usize) -> Option<()> {
-    let next = base as i64 + offset as i64 + 4;
-    let disp = i32::try_from(target as i64 - next).ok()?;
-    code[offset..offset + 4].copy_from_slice(&disp.to_le_bytes());
+    let at = base + offset;
+    if target.abs_diff(at) >= 2 * WINDOW - 8 {
+        return None;
+    }
+    code[offset..offset + 4].copy_from_slice(&near_call(at, target));
     Some(())
 }
 
 /// Code goes within this distance of the anchor (`Module::with_code_near`),
 /// and calls reach directly the functions within this distance of it, less a
 /// page: two such addresses are less than 2 GiB apart, the reach of a
-/// `call rel32`.
-const WINDOW: usize = 1 << 30;
+/// `call rel32`, or on AArch64 128 MiB, that of a `bl`.
+const WINDOW: usize = if cfg!(target_arch = "x86_64") {
+    1 << 30
+} else {
+    64 << 20
+};
 
 /// Address space is reserved near the anchor this much at a time, at
 /// addresses that are multiples of it.
-const CHUNK: usize = 64 << 20;
+const CHUNK: usize = WINDOW / 16;
 
 /// The alignment of a random address to reserve at: Windows reserves address
 /// space in units of 64 KiB.
@@ -698,6 +788,8 @@ struct Near {
     anchor: usize,
     /// Each reserved range: its start, length, and how much of it is used.
     chunks: Vec<(*mut u8, usize, usize)>,
+    /// No more can be reserved.
+    full: bool,
 }
 
 impl Near {
@@ -706,6 +798,7 @@ impl Near {
         let mut near = Near {
             anchor,
             chunks: Vec::new(),
+            full: false,
         };
         near.grow(CHUNK)?;
         Some(near)
@@ -719,8 +812,10 @@ impl Near {
     /// `len` bytes, a whole number of pages, of reserved memory near the
     /// anchor; `None` if no more can be reserved there.
     fn take(&mut self, len: usize) -> Option<*mut u8> {
-        if !(self.chunks.last()).is_some_and(|&(_, size, used)| size - used >= len) {
-            self.grow(len)?;
+        let room = (self.chunks.last()).is_some_and(|&(_, size, used)| size - used >= len);
+        if !room && (self.full || self.grow(len).is_none()) {
+            self.full = true;
+            return None;
         }
         let (start, _, used) = self.chunks.last_mut().expect("a chunk was reserved");
         // Within the chunk: `used + len <= size`.
@@ -768,7 +863,7 @@ impl Near {
 }
 
 // SAFETY: as for `Region`: the module owns the address space, and code in it
-// is never written once it runs.
+// is written only as `Module::set_link` says.
 unsafe impl Send for Near {}
 unsafe impl Sync for Near {}
 
@@ -854,6 +949,8 @@ fn rewrite(sites: &mut [(usize, Site)], target: usize) -> std::io::Result<()> {
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, len) };
         }
         protect(ptr, end - start, false)?;
+        #[cfg(all(target_arch = "aarch64", unix))]
+        flush_icache(ptr, end - start);
     }
     Ok(())
 }

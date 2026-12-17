@@ -193,6 +193,8 @@ std::arch::global_asm!(
     "fmov d14, x25",
     "fmov d15, x26",
     "ldp x29, x30, [sp], #16",
+    // As a callee with the internal convention may return with its own.
+    "mov x29, #0x2929",
     "ret",
     ".globl {p}",
     "{p}:",
@@ -1135,7 +1137,12 @@ impl Gen<'_> {
     /// A loop as front ends make them, of one to three rounds: a head that
     /// only tests a counter, and a body whose end goes back to it with the
     /// next round's values. The block after it goes on.
+    /// One in three has its test at the end instead, where both ways on take
+    /// values: those of the next round, and those of this one.
     fn counted_loop(&mut self, b: &mut FunctionBuilder) {
+        if self.rng.below(3) == 0 {
+            return self.loop_tested_last(b);
+        }
         let (head, body, after) = (b.create_block(), b.create_block(), b.create_block());
         let count = b.append_block_param(head, Type::I64);
         for _ in 0..self.rng.below(4) {
@@ -1156,9 +1163,7 @@ impl Gen<'_> {
         }
         b.switch_to_block(body);
         let outside = self.pool.len();
-        for _ in 0..self.rng.below(4) {
-            self.inst(b);
-        }
+        self.round(b);
         // The counter's next value before the others, which may read it, or
         // after them.
         let early = self.rng.below(2) == 0;
@@ -1168,6 +1173,67 @@ impl Gen<'_> {
         b.ins().jump(head, &again);
         self.pool.truncate(outside);
         b.switch_to_block(after);
+    }
+
+    /// What a loop does in a round: in half of them it calls the helper, over
+    /// which its values live.
+    fn round(&mut self, b: &mut FunctionBuilder) {
+        for _ in 0..self.rng.below(4) {
+            self.inst(b);
+        }
+        if let Some(h) = self.helper
+            && self.rng.below(2) == 0
+        {
+            let (x, y) = self.call_args(b);
+            let h = self.one_of(h);
+            let c = b.ins().call(h, &[x, y]);
+            let r = b.inst_results(c)[0];
+            self.push(r);
+        }
+    }
+
+    fn loop_tested_last(&mut self, b: &mut FunctionBuilder) {
+        let (body, after) = (b.create_block(), b.create_block());
+        let count = b.append_block_param(body, Type::I64);
+        for _ in 0..1 + self.rng.below(4) {
+            b.append_block_param(body, self.rng.pick(&BLOCK_PARAM_TYPES));
+        }
+        for _ in 0..self.rng.below(4) {
+            b.append_block_param(after, self.rng.pick(&BLOCK_PARAM_TYPES));
+        }
+        let mut first = self.args(b, body);
+        first[0] = b.ins().iconst(Type::I64, 0);
+        b.ins().jump(body, &first);
+        b.switch_to_block(body);
+        let params = b.block_params(body).to_vec();
+        self.pool.extend_from_slice(&params);
+        self.round(b);
+        let mut again = match self.rng.below(2) {
+            0 => self.args(b, body),
+            _ => self.rotated(b, body),
+        };
+        // This round's values leave the loop, more often than others.
+        let mut last = self.args(b, after);
+        for (x, p) in last.iter_mut().zip(b.block_params(after).to_vec()) {
+            let same: Vec<Value> = (params.iter().copied())
+                .filter(|&v| b.value_type(v) == b.value_type(p))
+                .collect();
+            if !same.is_empty() && self.rng.below(2) == 0 {
+                *x = self.rng.pick(&same);
+            }
+        }
+        again[0] = b.ins().iadd_imm(count, 1);
+        let limit = 1 + self.rng.below(3) as i64;
+        if self.rng.below(2) == 0 {
+            let more = b.ins().icmp_imm(IntCC::Slt, again[0], limit);
+            b.ins().brif(more, body, &again, after, &last);
+        } else {
+            let done = b.ins().icmp_imm(IntCC::Eq, again[0], limit);
+            b.ins().brif(done, after, &last, body, &again);
+        }
+        b.switch_to_block(after);
+        let got = b.block_params(after).to_vec();
+        self.pool.extend(got);
     }
 
     /// One random instruction, or a few that belong together.

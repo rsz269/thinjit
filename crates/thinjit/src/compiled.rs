@@ -18,7 +18,8 @@ use crate::ir::{FuncId, Function, Signature, SourceLoc};
 
 /// A call of a module's function: the offset in the code of what installing
 /// fills in, and the function. That is an 8-byte address, or for a `near` call
-/// (`Compiler::set_near_calls`) the 4-byte displacement of a `call rel32`.
+/// (`Compiler::set_near_calls`) the 4-byte displacement of a `call rel32`, or a
+/// `bl`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Reloc {
     pub offset: u32,
@@ -48,9 +49,9 @@ pub struct Frame {
     pub return_at: u32,
 }
 
-/// `Frame::return_at` of an internal function: on x86-64 its frame pointer is
-/// where its return address is.
-pub const RETURN_ADDRESS_AT: u32 = if cfg!(target_arch = "x86_64") { 0 } else { 8 };
+/// `Frame::return_at` of an internal function: its frame pointer is where its
+/// return address is.
+pub const RETURN_ADDRESS_AT: u32 = 0;
 
 /// Where the code of an innermost loop starts: at a multiple of this, as the
 /// processor fetches and keeps decoded code in blocks of it. So does a function
@@ -97,7 +98,7 @@ impl CompiledFunction {
 
     /// Where the code of the cold blocks (`set_cold_block`, and those only
     /// they lead to) starts, after all the rest, if there is any laid out so:
-    /// for listings. Only on x86-64 so far.
+    /// for listings.
     pub fn cold_start(&self) -> Option<u32> {
         self.cold_start
     }
@@ -195,11 +196,10 @@ impl Compiler {
         }
     }
 
-    /// Which functions calls may reach directly, with a `call rel32` on x86-64
+    /// Which functions calls may reach directly, with a `call rel32` or `bl`
     /// (true at a `FuncId`'s index): those a module placing code near the host's
     /// (`Module::with_code_near`) finds within reach, as `Module::near_calls`
-    /// gives them. Calls of the others load the address first. None by default;
-    /// ignored on other architectures.
+    /// gives them. Calls of the others load the address first. None by default.
     pub fn set_near_calls(&mut self, near: &[bool]) {
         self.codegen.set_near(near);
     }

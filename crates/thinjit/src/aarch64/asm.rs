@@ -1306,6 +1306,11 @@ impl Asm {
     }
 
     #[inline]
+    /// `bl`, to where the module makes it go.
+    pub(crate) fn bl(&mut self) {
+        self.emit(0x9400_0000);
+    }
+
     pub(crate) fn blr(&mut self, rn: Gpr) {
         self.emit(0xd63f_0000 | ((rn.0 as u32) << 5));
     }
