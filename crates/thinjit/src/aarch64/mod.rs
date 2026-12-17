@@ -219,6 +219,11 @@ pub(crate) struct Codegen {
     spans: Vec<Span>,
     order: Vec<Value>,
     early: Vec<Value>,
+    /// Buffers: the keys `early` is sorted by, the place of each block in the
+    /// layout, and which values have to be in slots.
+    by_lo: Vec<u64>,
+    block_pos: Vec<u32>,
+    must_spill: Vec<bool>,
     block_start: Vec<u32>,
     loops: Vec<(u32, u32)>,
     calls: Vec<u32>,
@@ -513,7 +518,9 @@ impl Codegen {
 
         out.clear();
         out.name.push_str(&func.name);
-        out.signature = func.signature.clone();
+        out.signature.params.clone_from(&func.signature.params);
+        out.signature.returns.clone_from(&func.signature.returns);
+        out.signature.call_conv = func.signature.call_conv;
 
         self.asm.clear();
         self.trap = None;
@@ -907,7 +914,9 @@ impl Codegen {
         if let Some(&entry) = func.layout().first() {
             self.seen_from_before[entry.index()] = true;
         }
-        let mut block_pos = vec![u32::MAX; nb];
+        let mut block_pos = std::mem::take(&mut self.block_pos);
+        block_pos.clear();
+        block_pos.resize(nb, u32::MAX);
         for (idx, &b) in func.layout().iter().enumerate() {
             block_pos[b.index()] = idx as u32;
         }
@@ -1147,6 +1156,7 @@ impl Codegen {
         }
 
         self.read_first = read_first;
+        self.block_pos = block_pos;
 
         self.heads.sort_unstable();
 
@@ -2386,7 +2396,9 @@ impl Codegen {
         self.spilled.clear();
 
         // Values whose intervals must be in stack slots (e.g. try_call edge args).
-        let mut must_spill = vec![false; nv];
+        let mut must_spill = std::mem::take(&mut self.must_spill);
+        must_spill.clear();
+        must_spill.resize(nv, false);
         for &b in func.layout() {
             let Some(&last) = func.block_insts(b).last() else {
                 continue;
@@ -2418,13 +2430,20 @@ impl Codegen {
             .map(|p| p.filter(|&p| func.value_type(p).is_int() && (kept || uses[p.index()] > 0)));
 
         // Build sorted order by `span.lo` (skipping pinned params and deferred constants).
+        // Those that start together stay in the order they are in: each key is
+        // the start, then the place in `order`.
+        self.by_lo.clear();
+        for (n, &v) in self.order.iter().enumerate() {
+            let lo = self.spans[v.index()].lo;
+            if lo != UNSEEN && self.konst[v.index()].is_none() && !self.pinned.contains(&Some(v)) {
+                self.by_lo.push(u64::from(lo) << 32 | n as u64);
+            }
+        }
+        self.by_lo.sort_unstable();
         self.early.clear();
-        self.early.extend(self.order.iter().copied().filter(|&v| {
-            !self.pinned.contains(&Some(v))
-                && self.konst[v.index()].is_none()
-                && self.spans[v.index()].lo != UNSEEN
-        }));
-        self.early.sort_by_key(|&v| self.spans[v.index()].lo);
+        let order = &self.order;
+        self.early
+            .extend(self.by_lo.iter().map(|&k| order[k as u32 as usize]));
 
         // Entry-block parameters, by their argument register: one that meets
         // no call stays there.
@@ -2661,6 +2680,7 @@ impl Codegen {
                 None => self.spilled.push(v),
             }
         }
+        self.must_spill = must_spill;
 
         // The parameter may have lost its register since.
         for &(v, p) in &self.joined {
