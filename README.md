@@ -35,45 +35,122 @@ The IR is verified before it is compiled. A front end known to make correct IR c
 
 ## What it supports
 
-**x86-64 Linux**, **AArch64 Linux** (ARMv8.0-A), **macOS on Apple Silicon** and **Windows on Arm** (AArch64), with the platform C calling convention (`CallConv::SystemV`: System V on x86-64, AAPCS64 on AArch64) and an internal convention (`CallConv::Internal`) for JIT-to-JIT calls that saves no callee-saved registers. Only the host target's backend is compiled. Other Unix systems are untested; x86-64 Windows is not supported (its calling convention differs). Windows support is experimental, and not actively maintained or developed. macOS support is new: the tests pass on GitHub's macOS 26 and 27 runners (`.github/workflows/macos.yml`, started by hand), and it has had no other use yet.
+**Platforms.** Only the host target's backend is compiled.
+
+| Platform | State |
+|---|---|
+| x86-64 Linux | Supported |
+| AArch64 Linux (ARMv8.0-A) | Supported |
+| macOS on Apple Silicon | New: the tests pass on GitHub's macOS 26 and 27 runners (`.github/workflows/macos.yml`, started by hand), and it has had no other use yet |
+| Windows on Arm | Experimental, and not actively maintained or developed |
+| Other Unix systems | Untested |
+| x86-64 Windows | Not supported: its calling convention differs |
+
+**The IR**
 
 - **Types:** `i8`, `i16`, `i32`, `i64` and `f64`. Pointers are `i64`.
 - **Instructions:** integer arithmetic, also with overflow checks; float arithmetic; comparisons and conversions; memory, stack slots and atomics; direct and indirect calls; jump tables.
-- **Exceptions:** `try_call` calls a function and names a landing pad. The unwinder is the runtime's own; thinjit tells it where the landing pads are.
+- **Calling conventions:**
+  - `SystemV` is the platform's C convention: System V on x86-64, AAPCS64 on AArch64.
+  - `Internal` is for calls between compiled functions. It saves no callee-saved registers.
+  - `Pinned` is `Internal` with the first two parameters kept in the same registers in every function, such as a context and a stack pointer.
+- **Exceptions:** `try_call` calls a function and names a landing pad. The unwinder is the runtime's own; thinjit tells it where the landing pads are and how large each frame is.
+- **Cold blocks:** `set_cold_block` marks code that rarely runs. On x86-64 it is placed after the rest; AArch64 ignores the mark so far.
+- **Several entries** (x86-64 only so far): `create_entry_block` makes another way into a function, with a signature of its own.
+
+**Running the code**
+
 - **Recompiling:** a function can be defined again while other threads run it. Callers pick up the new code.
 - **Background compiling:** `Compiler` makes code without a module, on any thread; `Module::install` adds it.
+- **Links:** `declare_link` declares a function that stands for another, set or changed later, for calls to functions that are not compiled yet.
 
 Not yet: functions with more than one result, more than 6 integer (8 on AArch64) or 8 float parameters, `f32`, and vectors.
 
 ## How it compiles
 
-There is no optimizing pass over the IR. One walk over the instructions records where each value is first and last used, one walk over the values gives them registers, and one pass over the blocks emits the code. The optimizations happen along the way.
+There is no optimizing pass over the IR. A few linear walks over the function record where each value is first and last used, and which instructions can be folded into others. One walk over the values then gives them registers, and one pass over the blocks emits the code.
+
+Both backends work this way and share most techniques, though each has its own code. What only one of them does is listed under its name.
 
 ### Register allocation
 
-- **Linear scan over the whole function** (Poletto and Sarkar). A value keeps its register from its first use to its last, in layout order; one used in several blocks keeps it through any loop it may be live around. This makes some values seem to live longer than they do, but needs no dataflow analysis.
-- **When no register is free,** eviction prefers keeping heavily used and loop-carried values in registers, breaking ties by evicting the interval ending furthest away. Evicted values live in the stack frame for their whole life, sharing slots when non-overlapping.
-- **Integers** have twelve registers: `rbx` and `r12`–`r15` for values that live across a call, `r10`, `r11`, `rsi`, `rdi`, `r8` and `r9` for the rest, and `rdx` where nothing clobbers it (calls, division, `select`). Values passed to calls are hinted toward their argument registers. `rax` and `rcx` are scratch.
-- **Floats** have `xmm8`–`xmm15`. One that lives across a call is in the frame, since calls keep no `xmm` register; a bounded forward liveness check avoids spilling floats across calls in disjoint cold exits.
-- **Variables** (`declare_var`): the three integer and three float ones used most have registers for the whole function; the others are in the frame. Around a call that overwrites their registers, only those still needed after it are saved, and a value stored to one is computed in its register. Private whole-width stack slots with fewer than four uses forward stores to loads within a block and across single-predecessor edges, dropping dead stores and prologue zeroing.
-- **A pinned parameter** (`pin_param`) stays in `rbx` for the whole function. It is meant for one that is used everywhere, such as a pointer to the runtime's state.
-- **Around `try_call` and internal calls,** values that live across the call are in the frame, since a landing pad or an internal callee can overwrite all registers. The pinned parameter is read back afterwards only if it is still live.
+- **Linear scan over the whole function** (Poletto and Sarkar). A value keeps its register from its first use to its last, in layout order; one used in several blocks keeps it through any loop it may be live around. This makes some values seem to live longer than they do, but needs no full dataflow analysis.
+- **When no register is free,** one value goes to the stack frame for its whole life. Values there share slots when their lives do not overlap.
+- **Values that live across a call** get a register the callee keeps. Across a `try_call` or an internal call they are in the frame, since a landing pad or an internal callee can overwrite all registers.
+- **Fewer moves.** A block parameter prefers the register of a value passed for it, and a value passed to a call prefers its argument register. Moves on a branch are done in an order that overwrites nothing still needed, with a scratch register to break a cycle.
+- **Variables** (`declare_var`): the ones used most, at least four times, have registers for the whole function. A value stored to one is computed in its register. Around a call that overwrites their registers, only those still needed after it are saved.
+- **Store forwarding.** A stack slot used fewer than four times passes the stored value straight to later loads, within a block and into blocks with one predecessor. A store that no load needs any more is dropped.
+- **Pinned parameters** (`pin_param`, `CallConv::Pinned`) stay in one register for the whole function. They are meant for what is used everywhere, such as a pointer to the runtime's state.
 
-### Instruction selection
+The registers differ:
 
-- **Fewer moves.** A result takes over the register of an operand no longer needed, so `t = x | y` is one `or`. Three-operand `lea` and `imul` avoid moves when both operands stay live. Call results stay in `rax` into commutative integer consumers, single-use return values compute directly in `rax`, and overlapping block-argument copies resolve in registers (breaking cycles with `rcx` or `xmm0`) instead of staging through frame scratch.
-- **Constants** that fit in 32 bits go into the instructions that use them. Operations on two constants are computed while compiling, and identities such as `x + 0`, `x * 1` and `x ^ x` are simplified.
-- **Address and load folding.** Stack-slot addresses, constant offsets, and scaled-index sums (`base + index * scale + offset`) fold directly into `load` and `store` memory operands. A `base + constant` used only as an address folds into every access that uses it. Adjacent single-use 32- and 64-bit loads fold directly into comparisons (`cmp reg, [m]`), integer ALU/`imul`, and scalar `f64` arithmetic memory operands; unsigned byte loads feeding a branch fold into `cmp byte ptr [m], 0`.
+| | x86-64 | AArch64 |
+|---|---|---|
+| Integers that live across a call | `rbx`, `r12`–`r15` | `x19`–`x28` |
+| Other integers | `r10`, `r11`, `rsi`, `rdi`, `r8`, `r9`, `rdx` | `x9`–`x15`, `x0`–`x7` |
+| Floats that live across a call | none: they are in the frame | `d8`–`d15` |
+| Other floats | `xmm8`–`xmm15` | `d18`–`d31`, `d0`–`d7` |
+| Variables, at most | 3 integers, 3 floats | 5 integers, 6 floats |
+| Pinned parameter; the second one of `CallConv::Pinned` | `rbx`; `r15` | `x19`; `x20` |
+| Scratch | `rax`, `rcx`, `xmm0`–`xmm7` | `x8`, `x16`, `x17`, `d16`, `d17` |
+
+A value that lives across no call can have a register from either row. AArch64 never uses `x18`, which macOS and Windows reserve.
+
+### Code generation on both
+
+- **Constants** go into the instructions that use them where they fit. Operations on two constants are computed while compiling, and operations such as `x + 0` and `x * 1` need no arithmetic.
+- **Addresses.** Stack-slot addresses, constant offsets and scaled indexes fold into the loads and stores that use them.
+- **Flags.** A branch or `select` after a comparison or an overflow check uses its flags, also into a block that the code falls through to. `x & y` compared with zero is a single test instruction where it can be.
+- **Division by a constant** is a shift or a multiplication.
+- **Multiplication** by some constants is a shift or an addition.
+- **Jumps.** A block that only jumps on has no code; branches to it go straight to its target.
 - **Unused results** are not computed.
-- **Flags** are reused: a branch or `select` after a comparison or an overflow check needs no second test, comparisons carry flags across an empty fall-through jump, and zero comparisons reuse live flags from `and`/`or`/`xor` (and `add`/`sub` for `== 0`/`!= 0`).
-- **Division** divides directly by a 32- or 64-bit register or stack-slot divisor (`idiv r/m`), tests an unpaired remainder directly in `rdx` when only compared with zero, turns division by a constant into a shift or multiplication, and shares one division for paired quotient and remainder.
-- **Short forms:** narrow byte `test` for `x & c` with `0..=255` on registers, `test reg, reg` for zero comparisons, `lea` for adding or multiplying by a small constant, direct 8- and 16-bit `cmp` for narrow comparisons, 2-byte `rel8` backward jumps and branches, and `xmm` memory operands and sign-bit masks for `f64` loads, stores, `fneg` and `fabs`.
+
+### Only on x86-64
+
+Register allocation:
+
+- **The value to evict** is the one used least, counting uses in loops more. A tie goes to the one that ends last.
+- **Calls on rare paths.** A short forward search checks whether a value is really needed after a call inside its range. One that is not can keep any register, so a call on a cold exit does not force a float into the frame.
+- **Two-operand instructions.** A result takes over the register of an operand no longer needed, so `t = x | y` is one `or`. When both stay live, `lea` and three-operand `imul` avoid a move.
+- **`rax`** carries a result straight into the next instruction, or to the `return`, without a move through another register.
+
+Instruction selection:
+
+- **Memory operands.** A 32- or 64-bit load used once, by the next instruction, folds into a comparison, an integer operation or an `imul`; an `f64` load into float arithmetic. A byte load that only feeds a branch becomes `cmp byte ptr [m], 0`.
+- **Flags of arithmetic.** A comparison with zero uses the flags that `and`, `or`, `xor`, `add` or `sub` already set.
+- **Division.** The quotient and the remainder of the same operands share one `div`, and a remainder only compared with zero is tested in `rdx`.
+- **Short forms:** `test` for comparisons with zero, 8- and 16-bit `cmp` for narrow integers, and 2-byte backward branches.
+
+Calls and layout:
+
+- **No frame pointer** in functions with an internal convention. Their frame is addressed from `rsp`, which saves three instructions a call.
+- **Near calls.** `Module::with_code_near` places code within reach of the host's own, so that its functions are called with one 5-byte `call`. Links are then called directly too, and rewritten in place when they change.
+- **Cold blocks** are placed after the rest of the code.
+- **Innermost loops** start at a multiple of 64 bytes.
+
+### Only on AArch64
+
+Register allocation:
+
+- **The value to evict** is the one that ends last.
+- **Argument registers.** A parameter stays in the register it arrives in if no call comes before its last use. A call's arguments move as one parallel move, so a value may stay in an argument register up to the call that reads it last.
+- **Loop parameters.** Each jump back to a loop writes its parameters again, so a call after a parameter's last read does not count as one it lives across.
+
+Instruction selection:
+
+- **Shifted operands.** A shift by a constant folds into the `add`, `sub`, `and`, `orr` or `eor` that uses it. Two opposite shifts of one value become a rotation, and a shift right with a mask becomes `ubfx`.
+- **Constants.** A 64-bit constant that would take more than two instructions is loaded from a literal pool after the code, as are float constants `fmov` cannot make and the addresses of called functions.
+- **Zero** comes from `xzr` without loading a constant, and a branch on a comparison with zero is one `cbz` or `cbnz`.
+- **`select`** is `csel`, `cset` or `csinc`, depending on its constants.
+- **Small jump tables,** up to four targets, are a chain of comparisons, which is easier to predict than an indirect branch.
 
 ### Not done
 
-- **Optimizations across blocks,** beyond register allocation: no common subexpressions, loop optimizations or inlining. Some were tried and rejected, no near term plans to investigate more.
-- **Splitting a value's life** between registers and the frame - rejected. In the VM's benchmarks only 1.3% of instructions touch the frame, so it would gain little.
-- **Exact liveness,** and **placing cold blocks last.** - rejected. Both were tried and made nothing faster.
+- **Optimizations across blocks,** beyond those above: no common subexpressions, loop optimizations or inlining. Some were tried and rejected, and there are no near-term plans for more.
+- **Splitting a value's life** between registers and the frame: rejected. In the VM's benchmarks only 1.3% of instructions touch the frame, so it would gain little.
+- **Exact liveness:** tried and rejected. The cheaper analysis gave code as fast, for less compile time.
+- **Functions without a frame** on paths that make no call: tried on x86-64 and rejected. It saved instructions but no time.
 
 ## Layout
 
