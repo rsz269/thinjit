@@ -686,7 +686,12 @@ On `thinjit-bench`, an i7-13620H, lowest of 51 alternating runs, after ÷ before
 | collatz | 1.083 | 0.845 |
 | All 27 | 0.926 | 0.843 |
 
-`flags` and `collatz` are slower though they run fewer instructions. For `flags`, branches are not mispredicted more; its loop is the old one with instructions left out. Why is open.
+`flags` and `collatz` run fewer instructions and gain nothing. Looked into on 2026-12-18, with separate launches on a core whose other thread was idle:
+
+- **`collatz`** takes about the same time: the median is 1.005× the cycles over 353 launches of 100 calls each, and 1.015× over about 200 launches of 800. The table compares the lowest runs. Those are 6–8% apart because the old code's times vary more between launches, so its luckiest ones are lower. The cause of that spread was not found.
+- **`flags`** is slower, by 10% at the median. Both versions take two jumps a round, and fetching code is the limit, so fewer instructions save nothing. The same two loops were assembled by hand and moved a byte at a time. Where a loop touches two 64-byte lines, a round takes 3.0 to 3.7 cycles. One byte on, where it touches a third, it takes 4.8. Both versions are in the good range. The old one starts at one of its best places, and the new one would have to start 4 to 10 bytes later. No general rule for that was found, so the alignment stays at 64.
+
+Open: a `cmov` in place of the inner branch of `flags` took 2.0 to 2.2 cycles a round, by hand. It can lose where the branch is predicted well and its operands are slow to compute. Not evaluated further.
 
 **Compiling** takes 1.114 times the cycles and 1.097 times the instructions, geometric mean over the cases. Most of them are one small loop, which pays the most. `large`, which has almost no loops, takes 1.03 times as long.
 
