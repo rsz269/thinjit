@@ -683,7 +683,7 @@ impl Codegen {
                 .find(|b| !self.left_out[b.index()]);
             // An innermost loop starts where its rounds do: at its head, or
             // after it if its code goes in place of the jumps back to it
-            // (`small_head`).
+            // (`small_head`). A round must not run into the padding.
             let hot = out.cold_start.is_none();
             let mut align = std::mem::take(&mut top) && hot;
             if hot && let Some(jump) = self.heads_innermost_loop(block) {
@@ -1839,6 +1839,12 @@ impl Codegen {
         for &b in func.layout() {
             let t = self.goto_block[b.index()];
             self.left_out[t.index()] = false;
+        }
+        // The jump of such a block is not made: what goes back by it is a
+        // branch, perhaps a conditional one.
+        for e in &mut self.heads {
+            let after = (func.layout()).partition_point(|b| self.block_start[b.index()] <= e.1);
+            e.2 &= !self.left_out[func.layout()[after - 1].index()];
         }
     }
 
@@ -4043,13 +4049,14 @@ impl Codegen {
     }
 
     /// Whether a loop with no other loop in it starts at `block`, by the
-    /// layout, and whether a jump goes back to it.
+    /// layout, and whether all that go back to it are jumps.
     fn heads_innermost_loop(&self, block: Block) -> Option<bool> {
         let start = self.block_start[block.index()];
         let after = self.heads.partition_point(|e| e.0 <= start);
-        let (s, end, jump) = self.heads[after.checked_sub(1)?];
+        let (s, end, _) = self.heads[after.checked_sub(1)?];
         let inner = self.heads.get(after).is_none_or(|next| next.0 > end);
-        (s == start && inner).then_some(jump)
+        let mut back = self.heads[..after].iter().rev();
+        (s == start && inner).then(|| back.by_ref().take_while(|e| e.0 == s).all(|e| e.2))
     }
 
     fn emit_epilogue(&mut self) {

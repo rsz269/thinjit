@@ -1,6 +1,6 @@
 # Standalone benchmarks for a bytecode VM
 
-2026-12-15. `thinjit-bench` generates 26 deterministic SSA functions with the public builder. It depends only on thinjit. No VM, saved traces, Cranelift or external input files are needed. This is the primary development benchmark. Compare execution first and check compilation against the 2× limit. Use the [whole-program measurements](x86-64-optimization-review.md) to check how well improvements transfer to the host.
+2026-12-15. `thinjit-bench` generates 27 deterministic SSA functions with the public builder. It depends only on thinjit. No VM, saved traces, Cranelift or external input files are needed. This is the primary development benchmark. Compare execution first and check compilation against the 2× limit. Use the [whole-program measurements](x86-64-optimization-review.md) to check how well improvements transfer to the host.
 
 ## Development loop
 
@@ -82,6 +82,7 @@ All bodies use the internal convention. A pinned context holds a pointer to a co
 | Cases | What they exercise | Host examples |
 |---|---|---|
 | `poll`, `tagged`, `flags` | A byte flag, low-bit guards, checked addition, a compare separated from its branch by an empty edge | Loop back edges, integer arithmetic, conditional jumps |
+| `poll-last` | Loop state in memory, a conditional branch back to the head, and a jump back from a cold path only (added 2026-12-18) | Most of the host's own loops |
 | `gcd`, `collatz`, `newton` | Nested loops with dependent remainders, tagged parity branches and collection polls, floating-point convergence | gcd, collatz, newton_sqrt |
 | `remainder`, `divisible`, `constant` | Signed floor correction with a positive divisor, a zero-only consumer, quotient and remainder by seven | gcd, primes, fizzbuzz |
 | `indexed`, `fields` | Bounds and shape guards, scaled addressing, tagged object offsets and observable writes | sieve, matrix, binary_tree |

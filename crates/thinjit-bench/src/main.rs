@@ -96,7 +96,9 @@ impl Workload {
                 bad[10] = 0;
                 self.check(7, bad, 0, 128)
             }
-            Mixed | Collatz | Poll | FloatExit | FloatMiddle => self.check(7, bad, 1, 128),
+            Mixed | Collatz | Poll | PollLast | FloatExit | FloatMiddle => {
+                self.check(7, bad, 1, 128)
+            }
             Tagged | Region | Large => {
                 bad[10] = 1;
                 self.check(7, bad, 0, 128);

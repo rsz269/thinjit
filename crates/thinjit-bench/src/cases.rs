@@ -15,6 +15,7 @@ pub enum Case {
     Newton,
     Collatz,
     Poll,
+    PollLast,
     Tagged,
     Flags,
     Indexed,
@@ -57,6 +58,11 @@ pub const CASES: &[(Case, &str, &str)] = &[
         "tagged branch, multiply or shift, and a loop poll",
     ),
     (Poll, "poll", "loop back edge with a byte collection check"),
+    (
+        PollLast,
+        "poll-last",
+        "registers in memory, a branch back to the head and a rare jump to it",
+    ),
     (
         Tagged,
         "tagged",
@@ -239,6 +245,15 @@ impl Case {
                 }
                 sum ^ a ^ b ^ c
             }
+            PollLast => {
+                (r[136], r[137], r[138]) = (0, 0, 0);
+                for i in 0..n {
+                    r[136] = i + 1;
+                    r[137] += i;
+                    r[138] += i64::from(poll != 0);
+                }
+                r[137]
+            }
             Pressure => {
                 let mut a = [0; 16];
                 a.copy_from_slice(&r[8..24]);
@@ -403,6 +418,7 @@ impl Case {
             Mixed => mixed(&mut b, ctx, n, regs, helper),
             Particles => particles(&mut b, n, regs),
             Recursive => recursive(&mut b, ctx, n, regs),
+            PollLast => poll_last(&mut b, ctx, n, regs),
             Pressure | Rotate => copies(&mut b, self, n, regs),
             FloatSlots | FloatExit | FloatMiddle | FloatRejoin => {
                 floats(&mut b, self, ctx, n, regs, helper)
@@ -682,6 +698,39 @@ fn integer(b: &mut Builder, case: Case, ctx: Value, n: Value, regs: Value, helpe
     b.switch_to_block(slow);
     let fail = b.ins().iconst(I64, -1);
     b.ins().return_(&[fail]);
+}
+
+/// The VM's registers stay in memory, so no branch passes anything. The loop
+/// ends in a branch to its head; only the rare path jumps there.
+fn poll_last(b: &mut Builder, ctx: Value, n: Value, regs: Value) {
+    let [head, body, rare, end] = [(); 4].map(|()| b.create_block());
+    let zero = b.ins().iconst(I64, 0);
+    for k in 136..139 {
+        b.ins().store(zero, regs, k * 8);
+    }
+    b.ins().jump(head, &[]);
+    b.switch_to_block(head);
+    let i = b.ins().load(I64, regs, 136 * 8);
+    let more = b.ins().icmp(Slt, i, n);
+    b.ins().brif(more, body, &[], end, &[]);
+    b.switch_to_block(body);
+    let acc = b.ins().load(I64, regs, 137 * 8);
+    let acc = b.ins().iadd(acc, i);
+    b.ins().store(acc, regs, 137 * 8);
+    let next = b.ins().iadd_imm(i, 1);
+    b.ins().store(next, regs, 136 * 8);
+    let flag = b.ins().load(I64, ctx, POLL_PTR);
+    let pending = b.ins().uload8(I64, flag, 0);
+    b.ins().brif(pending, rare, &[], head, &[]);
+    b.switch_to_block(end);
+    let acc = b.ins().load(I64, regs, 137 * 8);
+    b.ins().return_(&[acc]);
+    b.set_cold_block(rare);
+    b.switch_to_block(rare);
+    let seen = b.ins().load(I64, regs, 138 * 8);
+    let seen = b.ins().iadd_imm(seen, 1);
+    b.ins().store(seen, regs, 138 * 8);
+    b.ins().jump(head, &[]);
 }
 
 fn recursive(b: &mut Builder, ctx: Value, n: Value, regs: Value) {
