@@ -860,12 +860,33 @@ impl Gen<'_> {
                 if !seen.is_empty() && self.rng.below(2) == 0 {
                     v = self.rng.pick(&seen);
                 }
-                match (self.rng.below(3), t) {
-                    (0, Type::F64) => {
+                match (self.rng.below(6), t) {
+                    (0 | 1, Type::F64) => {
                         let one = b.ins().f64const(1.0);
                         b.ins().fadd(v, one)
                     }
-                    (0, _) => b.ins().iadd_imm(v, 1),
+                    (0 | 1, _) => b.ins().iadd_imm(v, 1),
+                    // As an operand that may not give up its register.
+                    (2, Type::F64) => {
+                        let x = self.value(b, t);
+                        b.ins().fsub(x, v)
+                    }
+                    (2, _) => {
+                        let x = self.value(b, t);
+                        match self.rng.below(3) {
+                            0 => b.ins().isub(x, v),
+                            1 => b.ins().ishl(x, v),
+                            _ => {
+                                let c = self.condition(b);
+                                b.ins().select(c, x, v)
+                            }
+                        }
+                    }
+                    // A variable, which may have a register of its own.
+                    (3, _) if self.rng.below(2) == 0 => match self.vars.iter().find(|x| x.1 == t) {
+                        Some(x) => b.use_var(x.0),
+                        None => v,
+                    },
                     _ => v,
                 }
             })
@@ -1181,9 +1202,12 @@ impl Gen<'_> {
         // The counter's next value before the others, which may read it, or
         // after them.
         let early = self.rng.below(2) == 0;
-        let mut next = early.then(|| b.ins().iadd_imm(count, 1));
+        let next = early.then(|| self.next_count(b, count));
         let mut again = self.args(b, head);
-        again[0] = *next.get_or_insert_with(|| b.ins().iadd_imm(count, 1));
+        again[0] = match next {
+            Some(next) => next,
+            None => self.next_count(b, count),
+        };
         b.ins().jump(head, &again);
         self.pool.truncate(outside);
         b.switch_to_block(after);
@@ -1236,7 +1260,7 @@ impl Gen<'_> {
                 *x = self.rng.pick(&same);
             }
         }
-        again[0] = b.ins().iadd_imm(count, 1);
+        again[0] = self.next_count(b, count);
         let limit = 1 + self.rng.below(3) as i64;
         if self.rng.below(2) == 0 {
             let more = b.ins().icmp_imm(IntCC::Slt, again[0], limit);
@@ -1248,6 +1272,34 @@ impl Gen<'_> {
         b.switch_to_block(after);
         let got = b.block_params(after).to_vec();
         self.pool.extend(got);
+    }
+
+    /// The next value of a loop's counter, which is below 8; sometimes the
+    /// counter is still read after it is made, as part of an address or
+    /// through a stack slot.
+    fn next_count(&mut self, b: &mut FunctionBuilder, count: Value) -> Value {
+        let form = self.rng.below(6);
+        if form == 2 {
+            let slot = b.create_stack_slot(8);
+            b.ins().stack_store(count, slot, 0);
+            let next = b.ins().iadd_imm(count, 1);
+            let x = b.ins().stack_load(Type::I64, slot, 0);
+            b.ins().stack_store(x, self.slot, 8);
+            return next;
+        }
+        if form > 2 {
+            return b.ins().iadd_imm(count, 1);
+        }
+        let base = b.ins().stack_addr(self.slot, 0);
+        let i = match form {
+            0 => b.ins().ishl_imm(count, 3),
+            _ => count,
+        };
+        let a = b.ins().iadd(base, i);
+        let next = b.ins().iadd_imm(count, 1);
+        let x = self.value(b, Type::I64);
+        b.ins().store(x, a, 0);
+        next
     }
 
     /// Doubles stored to variables and read back soon after, some of them

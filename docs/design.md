@@ -343,7 +343,9 @@ Compiling first took 1.19 times as long. Keeping the buffers of the analysis bet
 
 `flags` runs 2.2 times as long as before on the A76. Its branch is mispredicted more or less depending on where it is in memory, as a sweep over positions showed (36,000 to 107,000 cycles). No general rule came out of that.
 
-x86-64 does not have the loop changes or the registers that keep slots' values. Whether they pay there is open.
+x86-64 has had the loop changes since 2026-12-18 ("x86-64: values for the next round, loops with one branch"), and keeps slots' values for doubles only.
+
+Corrected on 2026-12-18: a loop was aligned after its head whenever some jump went back to it. Where another branch went to the head itself, each round ran through the padding. Now that is done only if every way back is a jump. This was seen in the code for the new case `poll-last`. It is not measured yet, as no AArch64 machine was at hand; the tests and 1,500 differential cases passed under qemu.
 
 Tests: `values_passed_on_to_the_next_round`, `products_added_and_remainders_of_quotients`, `branches_on_bits`, `divisions_that_trap`, `near_code_past_all_that_is_near`, and the tests of near calls, links and frame sizes, which now run on both. The generator of the differential test makes counted loops, loops with their test at the end, calls in loops, products in sums and conditions on single bits. 20,000 cases pass on both machines. Bugs planted in the new code were caught, but for one that only weakened a check that other code makes unneeded. The new loops also found an old bug on x86-64: a cycle of moves through an xmm register and stack slots lost a value.
 
@@ -658,6 +660,41 @@ Of the 26 `thinjit-bench` cases, only `newton` got different code: 0.88× the cy
 Compiling takes 1.010× the instructions over the 26 cases, 1.017× on `large`. Cycles, over five of the cases: 1.014×, and 1.034× on `large`. Functions without floats pay most of this too.
 
 The differential test did not reach the new cases at first. The generator now makes functions with more doubles than registers for variables, stores values used nowhere else, passes doubles on edges right after such stores, and compares doubles that are equal or NaN more often. Twelve planted bugs all fail the tests. 60,000 cases pass.
+
+### x86-64: values for the next round, loops with one branch (2026-12-18)
+
+The loop changes AArch64 got on 2026-12-17, brought over:
+
+- **Values computed where they go** (`join_params`). The `i + 1` of a loop is computed in the register of `i`, if `i` is not read after it. An x86-64 instruction often writes its destination before it has read its second operand, so the parameter may be an operand only where a result could take its register over (`dying`), or of a division. A value stays out of it if a call comes between it and the branch, or if the parameter has no register.
+- **A conditional branch goes straight to its target** when its arguments are all in place already (`no_moves`).
+- **One branch a round** (`small_head`). A loop's head of up to three instructions and a branch is emitted again in place of a jump back to it, but not from cold blocks.
+- **Alignment.** A loop whose ways back are all such jumps is aligned after its head. Any other is aligned at its head.
+- `x + c` in the register of `x` is `add`, not `lea`.
+
+On `thinjit-bench`, an i7-13620H, lowest of 51 alternating runs, after ÷ before:
+
+| Case | Cycles | Instructions |
+|---|---:|---:|
+| poll | 0.684 | 0.708 |
+| rotate | 0.738 | 0.733 |
+| pressure | 0.773 | 0.751 |
+| helper | 0.801 | 0.754 |
+| dispatch | 0.814 | 0.816 |
+| tagged | 0.828 | 0.850 |
+| fields | 0.836 | 0.804 |
+| flags | 1.072 | 0.790 |
+| collatz | 1.083 | 0.845 |
+| All 27 | 0.926 | 0.843 |
+
+`flags` and `collatz` are slower though they run fewer instructions. For `flags`, branches are not mispredicted more; its loop is the old one with instructions left out. Why is open.
+
+**Compiling** takes 1.114 times the cycles and 1.097 times the instructions, geometric mean over the cases. Most of them are one small loop, which pays the most. `large`, which has almost no loops, takes 1.03 times as long.
+
+**The host gains next to nothing**, as expected: it keeps loop state in memory, and most of its loops already end in a conditional branch. Over its 65 benchmarks, cycles are 0.998× and instructions 0.999×, with the same output. closures (0.974×) and boxed_ints (0.986×) run fewer instructions. generator_pipeline took 1.10 times the cycles with the same number of instructions. The added time is in the host's own code, not in compiled code.
+
+The first version ran 1.6% *more* instructions on the host, up to 20% on tuple_unpack. The host's loops end in a branch to the head, and jump there only from a cold path. That jump was enough to have them aligned after the head, so each round ran through the padding. The suite had no such loop. It has one now, `poll-last`.
+
+Tests: `next_values_from_either_operand`, `counters_read_after_the_next_is_made`. The generator makes next values with the parameter as either operand, reads counters after the next one is made, and passes variables on. Of 16 planted bugs, 14 fail the tests. The other two each drop a check that is kept for safety or to save time: whether blocks come after their dominators, and whether the parameter has its place yet.
 
 ### Against current Cranelift (2026-12-13)
 

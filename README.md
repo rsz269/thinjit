@@ -78,6 +78,7 @@ Both backends work this way and share most techniques, though each has its own c
 - **When no register is free,** one value goes to the stack frame for its whole life. Values there share slots when their lives do not overlap.
 - **Values that live across a call** get a register the callee keeps. Across a `try_call` or an internal call they are in the frame, since a landing pad or an internal callee can overwrite all registers.
 - **Fewer moves.** A block parameter prefers the register of a value passed for it, and a value passed to a call prefers its argument register. Moves on a branch are done in an order that overwrites nothing still needed, with a scratch register to break a cycle.
+- **Values for the next round.** The `i + 1` of a loop is computed in the register of `i`, when `i` is not read after it, so the jump back has nothing to move. The same holds for other values passed to a block at the end of the one they are computed in.
 - **Variables** (`declare_var`): the ones used most, at least four times, have registers for the whole function. A value stored to one is computed in its register. Around a call that overwrites their registers, only those still needed after it are saved.
 - **Store forwarding.** A stack slot used fewer than four times passes the stored value straight to later loads, within a block and into blocks with one predecessor. A store that no load needs any more is dropped.
 - **Pinned parameters** (`pin_param`, `CallConv::Pinned`) stay in one register for the whole function. They are meant for what is used everywhere, such as a pointer to the runtime's state.
@@ -109,6 +110,7 @@ A value that lives across no call can have a register from either row. AArch64 n
 - **No frame pointer** in functions with an internal convention. Their frame is addressed from the stack pointer, which saves instructions in each call.
 - **Near calls.** `Module::with_code_near` places code within reach of the host's own (1 GiB on x86-64, 64 MiB on AArch64), so that its functions are called with one `call` or `bl`. Links are then called directly too, and rewritten in place when they change.
 - **Cold blocks** are placed after the rest of the code.
+- **Loops with one branch.** A short test at the head of a loop is repeated at its end, so a round takes one branch and not two.
 - **Innermost loops** start at a multiple of 64 bytes on x86-64, 32 on AArch64.
 
 ### Only on x86-64
@@ -136,7 +138,6 @@ Register allocation:
 - **The value to evict** is the one that ends last.
 - **Argument registers.** A parameter stays in the register it arrives in if no call comes before its last use. A call's arguments move as one parallel move, so a value may stay in an argument register up to the call that reads it last.
 - **Loop parameters.** Each jump back to a loop writes its parameters again, so a call after a parameter's last read does not count as one it lives across.
-- **Values for the next round.** The `i + 1` of a loop is computed in the register of `i`, when `i` is not read after it, so the jump back has nothing to move. The same holds for other values passed to a block at the end of the one they are computed in.
 - **Registers left over** keep what was last read from or written to the frame, so it is not read again.
 - **Landing pads.** A value that no landing pad leads to may stay in a register across a `try_call` of a C function.
 
@@ -152,7 +153,6 @@ Instruction selection:
 
 Layout:
 
-- **Loops with one branch.** A short test at the head of a loop is repeated at its end, so a round takes one branch and not two.
 - **Landing pads and division traps** are placed after the code that normally runs.
 
 ### Not done
@@ -176,7 +176,7 @@ Layout:
 ```sh
 cargo test                                              # all tests, including 400 random functions against Cranelift
 THINJIT_DIFF_CASES=20000 cargo test --release -p thinjit-ref   # a longer differential run
-cargo run --release -p thinjit-bench                    # compile and run 26 VM workloads
+cargo run --release -p thinjit-bench                    # compile and run 27 VM workloads
 cargo run --release -p thinjit-ref --bin compare        # compile time, code size and run time against Cranelift
 ```
 

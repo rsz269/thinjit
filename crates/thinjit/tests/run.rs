@@ -5720,3 +5720,217 @@ fn slots_outlive_the_registers_that_held_the_same() {
         assert_eq!((shape, f(1, x, y)), (shape, want));
     }
 }
+
+/// A loop's next values made from its parameters in every operand position, in
+/// a loop tested first and one tested last.
+#[test]
+fn next_values_from_either_operand() {
+    type Make = fn(&mut FunctionBuilder, Value, Value) -> Value;
+    type Same = fn(i64, i64) -> i64;
+    let all: [(&str, Make, Same); 12] = [
+        (
+            "x - k",
+            |b, x, k| b.ins().isub(x, k),
+            |x, k| x.wrapping_sub(k),
+        ),
+        (
+            "k - x",
+            |b, x, k| b.ins().isub(k, x),
+            |x, k| k.wrapping_sub(x),
+        ),
+        (
+            "k + x",
+            |b, x, k| b.ins().iadd(k, x),
+            |x, k| k.wrapping_add(x),
+        ),
+        (
+            "k * x",
+            |b, x, k| b.ins().imul(k, x),
+            |x, k| k.wrapping_mul(x),
+        ),
+        ("x - x", |b, x, _| b.ins().isub(x, x), |_, _| 0),
+        (
+            "x + x",
+            |b, x, _| b.ins().iadd(x, x),
+            |x, _| x.wrapping_add(x),
+        ),
+        (
+            "k << x",
+            |b, x, k| b.ins().ishl(k, x),
+            |x, k| k.wrapping_shl(x as u32),
+        ),
+        (
+            "x << k",
+            |b, x, k| b.ins().ishl(x, k),
+            |x, k| x.wrapping_shl(k as u32),
+        ),
+        (
+            "x < k ? k : x",
+            |b, x, k| {
+                let c = b.ins().icmp(IntCC::Slt, x, k);
+                b.ins().select(c, k, x)
+            },
+            |x, k| x.max(k),
+        ),
+        (
+            "x ? k : 5",
+            |b, x, k| {
+                let five = b.ins().iconst(I64, 5);
+                b.ins().select(x, k, five)
+            },
+            |x, k| if x != 0 { k } else { 5 },
+        ),
+        (
+            "k / (x | 1)",
+            |b, x, k| {
+                let d = b.ins().bor_imm(x, 1);
+                b.ins().udiv(k, d)
+            },
+            |x, k| (k as u64 / (x | 1) as u64) as i64,
+        ),
+        (
+            "x % 7",
+            |b, x, _| {
+                let seven = b.ins().iconst(I64, 7);
+                b.ins().srem(x, seven)
+            },
+            |x, _| x % 7,
+        ),
+    ];
+    let mut m = Module::new();
+    for (name, make, rust) in all {
+        for last in [false, true] {
+            let f = jit!(
+                &mut m,
+                fn(i64, i64, i64) -> i64,
+                &[I64, I64, I64],
+                &[I64],
+                |b, p| {
+                    let [head, body, exit] = [(); 3].map(|()| b.create_block());
+                    let [i, x] = [(); 2].map(|()| b.append_block_param(head, I64));
+                    let r = b.append_block_param(exit, I64);
+                    let zero = b.ins().iconst(I64, 0);
+                    b.ins().jump(head, &[zero, p[1]]);
+                    b.switch_to_block(head);
+                    if last {
+                        let x2 = make(b, x, p[2]);
+                        let i2 = b.ins().iadd_imm(i, 1);
+                        let more = b.ins().icmp(IntCC::Slt, i2, p[0]);
+                        b.ins().brif(more, head, &[i2, x2], exit, &[x2]);
+                        b.switch_to_block(body);
+                        b.ins().trap();
+                    } else {
+                        let more = b.ins().icmp(IntCC::Slt, i, p[0]);
+                        b.ins().brif(more, body, &[], exit, &[x]);
+                        b.switch_to_block(body);
+                        let x2 = make(b, x, p[2]);
+                        let i2 = b.ins().iadd_imm(i, 1);
+                        b.ins().jump(head, &[i2, x2]);
+                    }
+                    b.switch_to_block(exit);
+                    b.ins().return_(&[r]);
+                }
+            );
+            for n in [0, 1, 2, 5] {
+                for x in [0, 1, -3, 1000] {
+                    for k in [2, -1, 12345] {
+                        let rounds = if last { n.max(1) } else { n };
+                        let want = (0..rounds).fold(x, |x, _| rust(x, k));
+                        assert_eq!(
+                            (name, last, n, x, k, f(n, x, k)),
+                            (name, last, n, x, k, want)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A loop's counter read after the next one is made, through an address or a
+/// stack slot, and a variable passed on as it is.
+#[test]
+fn counters_read_after_the_next_is_made() {
+    let mut m = Module::new();
+    for form in 0..4 {
+        for last in [false, true] {
+            let f = jit!(
+                &mut m,
+                fn(*const i64, i64) -> i64,
+                &[I64, I64],
+                &[I64],
+                |b, p| {
+                    let [head, body, exit] = [(); 3].map(|()| b.create_block());
+                    let [i, sum] = [(); 2].map(|()| b.append_block_param(head, I64));
+                    let r = b.append_block_param(exit, I64);
+                    let var = b.declare_var(I64);
+                    b.def_var(var, p[1]);
+                    let zero = b.ins().iconst(I64, 0);
+                    b.ins().jump(head, &[zero, zero]);
+                    b.switch_to_block(head);
+                    if !last {
+                        let more = b.ins().icmp(IntCC::Slt, i, p[1]);
+                        b.ins().brif(more, body, &[], exit, &[sum]);
+                        b.switch_to_block(body);
+                    }
+                    let slot = b.create_stack_slot(8);
+                    let a = match form {
+                        0 => {
+                            let t = b.ins().ishl_imm(i, 3);
+                            b.ins().iadd(p[0], t)
+                        }
+                        1 => b.ins().iadd(i, p[0]),
+                        _ => {
+                            b.ins().stack_store(i, slot, 0);
+                            p[0]
+                        }
+                    };
+                    let i2 = b.ins().iadd_imm(i, 1);
+                    let x = match form {
+                        0 => b.ins().load(I64, a, 0),
+                        1 => b.ins().uload8(I64, a, 0),
+                        2 => b.ins().stack_load(I64, slot, 0),
+                        _ => b.use_var(var),
+                    };
+                    let sum2 = match form {
+                        3 => x,
+                        _ => b.ins().iadd(sum, x),
+                    };
+                    if last {
+                        let more = b.ins().icmp(IntCC::Slt, i2, p[1]);
+                        b.ins().brif(more, head, &[i2, sum2], exit, &[sum2]);
+                        b.switch_to_block(body);
+                        b.ins().trap();
+                    } else {
+                        b.ins().jump(head, &[i2, sum2]);
+                    }
+                    b.switch_to_block(exit);
+                    // Enough uses for the variable to have a register.
+                    let mut r = r;
+                    for _ in 0..4 {
+                        let x = b.use_var(var);
+                        r = b.ins().iadd(r, x);
+                    }
+                    b.ins().return_(&[r]);
+                }
+            );
+            let xs: [i64; 4] = [0x0102_0304_0506_0708, -5, 77, 1 << 40];
+            for n in 1..=4i64 {
+                let each = |i: i64| match form {
+                    0 => xs[i as usize],
+                    1 => i64::from(xs[0].to_le_bytes()[i as usize]),
+                    _ => i,
+                };
+                let sum = if form == 3 {
+                    n
+                } else {
+                    (0..n).map(each).sum::<i64>()
+                };
+                assert_eq!(
+                    (form, last, n, f(xs.as_ptr(), n)),
+                    (form, last, n, sum + 4 * n)
+                );
+            }
+        }
+    }
+}

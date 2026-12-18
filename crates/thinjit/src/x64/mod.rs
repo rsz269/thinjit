@@ -250,6 +250,8 @@ pub struct Codegen {
     /// function as `last` counts, its block and its place there.
     ord: u32,
     block: Option<Block>,
+    /// Whether the block is a cold one.
+    cold: bool,
     /// The value the function returns right after the block's other code
     /// (`returned`).
     returned: Option<Value>,
@@ -342,6 +344,17 @@ pub struct Codegen {
     /// For each block parameter, the argument a branch to its block passes
     /// (the first branch, in layout order), or `UNSEEN`.
     hint: Vec<u32>,
+    /// The values computed in the place of the block parameter they are passed
+    /// for at the end of their block, and that parameter (`join_params`).
+    joined: Vec<(Value, Value)>,
+    /// The blocks with a branch to one whose parameters have been met before;
+    /// twice if they have two.
+    join_blocks: Vec<Block>,
+    /// Per value: its index in `joined` plus 1, or 0. Not filled if `joined`
+    /// is empty.
+    join_of: Vec<u32>,
+    /// Scratch for `drop_joins`.
+    joins_bad: Vec<usize>,
     /// For a value passed as integer argument 0, 1, 4, or 5 of a call: the
     /// index in `REGS` (`rdi`/`rsi`/`r8`/`r9`) and the call's position.
     arg_hint: Vec<(u8, u32)>,
@@ -582,6 +595,7 @@ impl Codegen {
         // block's positions are the layout's, as `analyze` counts them.
         let order = func.code_order();
         let mut before = None;
+        let mut top = false;
         (self.unequal, self.slot_xmms) = (None, 0);
         for (i, &block) in order.iter().enumerate() {
             if self.goto[block.index()] != block {
@@ -594,7 +608,18 @@ impl Codegen {
                 .iter()
                 .copied()
                 .find(|b| self.goto[b.index()] == *b);
-            if (1..func.hot_blocks()).contains(&i) && self.heads_innermost_loop(block) {
+            // An innermost loop starts where its rounds do: at its head, or
+            // after it if its code goes in place of every branch back to it. (A
+            // round must not run into the padding.)
+            self.cold = i >= func.hot_blocks();
+            let hot = i > 0 && !self.cold;
+            let mut align = std::mem::take(&mut top) && hot;
+            if hot && self.heads_innermost_loop(block) {
+                let back = &self.entered[block.index()];
+                top = !back.back_branch && self.copied(func, block);
+                align |= !top;
+            }
+            if align {
                 self.asm.align_code(LOOP_ALIGN);
                 out.loops_aligned = true;
             }
@@ -619,38 +644,8 @@ impl Codegen {
                 self.prologue(func, block, sig)?;
             }
             let insts = func.block_insts(block);
-            self.block = Some(block);
             self.returned = self.returned(func, insts, next);
-            self.ord = self.block_start[block.index()] + 1; // the block's start
-            for (k, &inst) in insts.iter().enumerate() {
-                self.pos = k;
-                // A new span where the source location changes: neighbours
-                // with the same one would be merged anyway.
-                let loc = func.srcloc(inst);
-                if self.starts.last().is_none_or(|s| s.1 != loc) {
-                    self.starts.push((self.asm.pos() as u32, loc));
-                }
-                if self.skip == Some(inst) {
-                    self.skip = None;
-                } else {
-                    let flags = self.flags;
-                    let zero_flags = self.zero_flags;
-                    self.inst(func, inst, next, out)?;
-                    // Moves leave the flags alone.
-                    if let InstData::Store { .. }
-                    | InstData::StackLoad { .. }
-                    | InstData::StackStore { .. }
-                    | InstData::Iconst { .. } = func.inst(inst)
-                    {
-                        self.flags = flags;
-                        self.zero_flags = zero_flags;
-                    }
-                }
-                if self.slot_xmms != 0 {
-                    self.forget_written(func, inst);
-                }
-                self.ord += 1;
-            }
+            self.block_code(func, block, next, out)?;
         }
         // Landing stubs: an unwinder resumes here with this frame's `rbp`.
         for n in 0..self.pad_stubs.len() {
@@ -770,6 +765,8 @@ impl Codegen {
         self.entered.resize(f.num_blocks(), Incoming::default());
         let entered = &mut self.entered[..];
         self.order.clear();
+        self.join_blocks.clear();
+        let join_blocks = &mut self.join_blocks;
         let order = &mut self.order;
         let clobbers = &mut self.clobbers;
         let rdx_clobbers = &mut self.rdx_clobbers;
@@ -786,11 +783,18 @@ impl Codegen {
         // Positions only grow, so `order` lists values by their first one.
         // It leaves out constants met first at their definition (`konst`):
         // they get neither a register nor a slot. `here` is the block, or
-        // `SHARED` for a block parameter.
-        let mut at = |v: Value, ord: u32, here: u32, konst: bool| {
+        // `SHARED` for a block parameter. Gives whether it was met before.
+        let mut at = |v: Value, ord: u32, here: u32, konst: bool, write: bool| {
             let k = v.index();
             let s = &mut span[k];
-            if s.first == UNSEEN {
+            if write {
+                if s.last != s.wrote {
+                    s.read = s.last;
+                }
+                s.wrote = ord;
+            }
+            let met = s.first != UNSEEN;
+            if !met {
                 s.first = ord;
                 if !konst {
                     order.push(k as u32);
@@ -802,6 +806,7 @@ impl Codegen {
             } else if s.home != here {
                 s.home = SHARED;
             }
+            met
         };
         self.slot_uses.clear();
         self.slot_uses.resize(f.num_stack_slots(), 0);
@@ -845,7 +850,7 @@ impl Codegen {
             // Block parameters are written by the branches to the block, and
             // live from the start of the block.
             for &p in f.block_params(b) {
-                at(p, ord, SHARED, false);
+                at(p, ord, SHARED, false, false);
             }
             ord += 1;
             for (inst_pos, &inst) in f.block_insts(b).iter().enumerate() {
@@ -961,7 +966,7 @@ impl Codegen {
                             // Folded directly into `[rbp + disp]` at emission;
                             // `addr` is not read by this load.
                             for &r in f.inst_results(inst) {
-                                at(r, ord, here, konst[r.index()].is_some());
+                                at(r, ord, here, konst[r.index()].is_some(), false);
                             }
                             ord += 1;
                             continue;
@@ -978,7 +983,7 @@ impl Codegen {
                         ..
                     } => {
                         if stack_addr_fold(f, addr, offset).is_some() {
-                            at(value, ord, here, false);
+                            at(value, ord, here, false, false);
                             uses[value.index()] += 1;
                             ord += 1;
                             continue;
@@ -991,7 +996,7 @@ impl Codegen {
                     _ => {}
                 }
                 for_each_operand(f, inst, |v| {
-                    at(v, ord, here, false);
+                    at(v, ord, here, false, false);
                     uses[v.index()] += 1;
                 });
                 // Made in its register by the call (`Function::pinned_step`).
@@ -1001,7 +1006,7 @@ impl Codegen {
                     uses[f.list(args)[1].index()] -= 1;
                 }
                 for &r in f.inst_results(inst) {
-                    at(r, ord, here, konst[r.index()].is_some());
+                    at(r, ord, here, konst[r.index()].is_some(), false);
                 }
                 ord += 1;
             }
@@ -1026,7 +1031,9 @@ impl Codegen {
                 let reached = f.is_entry(b) || entered[b.index()].reach & 1 != 0;
                 for_each_target(f, inst, |c| {
                     for (n, &p) in f.block_params(c.block).iter().enumerate() {
-                        at(p, ord, SHARED, false);
+                        if at(p, ord, SHARED, false, true) && n == 0 {
+                            join_blocks.push(b);
+                        }
                         if hints && hint[p.index()] == UNSEEN {
                             hint[p.index()] = f.list(c.args)[n].index() as u32;
                         }
@@ -1038,6 +1045,10 @@ impl Codegen {
                     // from one at or after it.
                     if start != UNSEEN {
                         loops.push((start, ord));
+                        match f.inst(inst) {
+                            InstData::Jump { .. } => edges.back_jump = true,
+                            _ => edges.back_branch = true,
+                        }
                         if reached {
                             edges.reach |= 2;
                         }
@@ -1082,6 +1093,88 @@ impl Codegen {
         self.forward_loads(f);
     }
 
+    /// Emits the instructions of `block`, where the `next` block follows.
+    fn block_code(
+        &mut self,
+        func: &Function,
+        block: Block,
+        next: Option<Block>,
+        out: &mut CompiledFunction,
+    ) -> Result<(), Error> {
+        self.block = Some(block);
+        self.ord = self.block_start[block.index()] + 1; // the block's start
+        for (k, &inst) in func.block_insts(block).iter().enumerate() {
+            self.pos = k;
+            // A new span where the source location changes: neighbours
+            // with the same one would be merged anyway.
+            let loc = func.srcloc(inst);
+            if self.starts.last().is_none_or(|s| s.1 != loc) {
+                self.starts.push((self.asm.pos() as u32, loc));
+            }
+            if self.skip == Some(inst) {
+                self.skip = None;
+            } else {
+                let flags = self.flags;
+                let zero_flags = self.zero_flags;
+                self.inst(func, inst, next, out)?;
+                // Moves leave the flags alone.
+                if let InstData::Store { .. }
+                | InstData::StackLoad { .. }
+                | InstData::StackStore { .. }
+                | InstData::Iconst { .. } = func.inst(inst)
+                {
+                    self.flags = flags;
+                    self.zero_flags = zero_flags;
+                }
+            }
+            if self.slot_xmms != 0 {
+                self.forget_written(func, inst);
+            }
+            self.ord += 1;
+        }
+        Ok(())
+    }
+
+    /// The block that a jump to `to` goes back to, if that is the head of a
+    /// loop that does little but test whether to go on: its code then goes
+    /// here again in place of the jump, so that a round of the loop takes one
+    /// branch, not two. (The registers are as they are at the head, so the
+    /// same code does the same.) Not from a cold block, as that is rare.
+    fn small_head(&self, f: &Function, to: Block) -> Option<Block> {
+        let head = self.goto[to.index()];
+        let here = self.block_start[self.block.expect("in a block").index()];
+        (!self.cold && self.block_start[head.index()] <= here && self.copied(f, head))
+            .then_some(head)
+    }
+
+    /// Whether the code of `block` may go in place of jumps back to it: what
+    /// follows it is then reached from there too.
+    fn copied(&self, f: &Function, block: Block) -> bool {
+        self.entered[block.index()].back_jump && self.small(f, block)
+    }
+
+    /// Whether `block` does little but test which way to go on.
+    fn small(&self, f: &Function, block: Block) -> bool {
+        let mut n = 0;
+        for &i in f.block_insts(block) {
+            if self.no_code[i.index()] {
+                continue;
+            }
+            n += 1;
+            match f.inst(i) {
+                InstData::Brif { .. } => return true,
+                InstData::Icmp { .. }
+                | InstData::Fcmp { .. }
+                | InstData::Binary { .. }
+                | InstData::Load { .. }
+                | InstData::StackLoad { .. }
+                    if n < 4 => {}
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Fills `goto`: a branch to a block whose only code is a `jump` to
     /// another, with no parameters or arguments, goes to that one, whose label
     /// the block gets. Nothing then goes to the block, which is left out.
@@ -1110,6 +1203,9 @@ impl Codegen {
                 match forward(self, to) {
                     Some(on) => to = on,
                     None => {
+                        if to != b && self.block_start[to.index()] < self.block_start[b.index()] {
+                            self.entered[to.index()].back_branch = true;
+                        }
                         self.goto[b.index()] = to;
                         self.labels[b.index()] = self.labels[to.index()];
                         break;
@@ -1181,7 +1277,7 @@ impl Codegen {
                             self.fwd_load[inst.index()] = v.index() as u32;
                             self.slot_fwd[k] += 1;
                             self.uses[v.index()] += 1;
-                            self.span[v.index()].last = self.span[v.index()].last.max(ord);
+                            self.span[v.index()].reach(ord);
                             if self.span[v.index()].home != b.index() as u32 {
                                 self.span[v.index()].home = SHARED;
                             }
@@ -1277,7 +1373,7 @@ impl Codegen {
                 if left == 0 {
                     self.no_code[ai.index()] = true;
                     self.uses[addr.index()] = 0;
-                    self.span[base.index()].last = self.span[base.index()].last.max(last);
+                    self.span[base.index()].reach(last);
                 }
                 continue;
             }
@@ -1317,8 +1413,8 @@ impl Codegen {
                 self.no_code[si.index()] = true;
                 self.uses[sv.index()] = 0;
             }
-            self.span[base.index()].last = self.span[base.index()].last.max(mem_ord);
-            self.span[idx.index()].last = self.span[idx.index()].last.max(mem_ord);
+            self.span[base.index()].reach(mem_ord);
+            self.span[idx.index()].reach(mem_ord);
         }
     }
 
@@ -1514,6 +1610,182 @@ impl Codegen {
         }
     }
 
+    /// Finds the values to compute in the place of a block parameter: those
+    /// whose last use is to be passed for it at the end of the block they are
+    /// in, as `i + 1` is for a loop's `i`. The branch then has no move to
+    /// make, and the two take one register. From the value's definition on
+    /// the parameter must not be read any more: either nowhere, or, when the
+    /// block ends in a jump, which writes the parameter, not in the block.
+    /// The instruction that makes the value may read the parameter where it
+    /// could take over its register (`dying`).
+    fn join_params(&mut self, f: &Function) {
+        self.joined.clear();
+        if !self.dom_order || self.join_blocks.is_empty() {
+            return;
+        }
+        self.join_of.clear();
+        self.join_of.resize(f.num_values(), 0);
+        for n in 0..self.join_blocks.len() {
+            let b = self.join_blocks[n];
+            if n > 0 && self.join_blocks[n - 1] == b {
+                continue;
+            }
+            let Some(&term) = f.block_insts(b).last() else {
+                continue;
+            };
+            let (edges, always) = match *f.inst(term) {
+                InstData::Jump { dest } => ([Some(dest), None], true),
+                InstData::Brif {
+                    then_dest,
+                    else_dest,
+                    ..
+                } if then_dest.block != else_dest.block => {
+                    ([Some(then_dest), Some(else_dest)], false)
+                }
+                _ => continue,
+            };
+            let from = self.joined.len();
+            // Where the first value is made whose parameter is read after.
+            let mut first = u32::MAX;
+            for dest in edges.into_iter().flatten() {
+                if f.is_entry(dest.block) {
+                    continue;
+                }
+                let params = f.block_params(dest.block);
+                for (&v, &p) in f.list(dest.args).iter().zip(params) {
+                    let sv = &self.span[v.index()];
+                    if sv.home != b.index() as u32 || self.konst[v.index()].is_some() {
+                        continue;
+                    }
+                    let ValueDef::Result(def, _) = f.value_def(v) else {
+                        continue;
+                    };
+                    let sp = &self.span[p.index()];
+                    // (Without code: a load that is in its variable's register.)
+                    if self.no_code[def.index()]
+                        || self.join_of[v.index()] != 0
+                        || self.uses[p.index()] == 0
+                        // The parameter has its place to itself all along.
+                        || sp.lo >= sv.first
+                        || sp.hi < sv.last
+                        || !self.may_join(f, def, v, p)
+                    {
+                        continue;
+                    }
+                    // Around the loops the parameter is live through.
+                    let mut read = sp.last_read();
+                    if read <= sv.first {
+                        let start = self.block_start[dest.block.index()];
+                        let mut j = self.back_edges.partition_point(|e| e.0 <= start);
+                        while let Some(&(start, end)) = self.back_edges.get(j)
+                            && start <= read
+                        {
+                            read = read.max(end);
+                            j += 1;
+                        }
+                    }
+                    if read > sv.first {
+                        if !always {
+                            continue;
+                        }
+                        first = first.min(sv.first);
+                    }
+                    // The parameter's register may be one a call clobbers, as
+                    // it is not live there.
+                    let call = |calls: &[u32]| {
+                        let k = calls.partition_point(|&c| c <= sv.first);
+                        calls.get(k).is_some_and(|&c| c < sv.last)
+                    };
+                    if call(&self.calls) {
+                        continue;
+                    }
+                    self.joined.push((v, p));
+                    self.join_of[v.index()] = self.joined.len() as u32;
+                }
+            }
+            if first != u32::MAX {
+                self.drop_joins(f, b, from, first);
+            }
+        }
+    }
+
+    /// Whether `def` can make `v` in the register of `p`, which no one reads
+    /// afterwards: it does not read `p`, or does so before it writes `v`.
+    fn may_join(&self, f: &Function, def: Inst, v: Value, p: Value) -> bool {
+        let mut reads = false;
+        for_each_operand(f, def, |x| reads |= x == p);
+        !reads
+            || match *f.inst(def) {
+                // Made in `rax` and `rdx`.
+                InstData::Binary {
+                    op: BinaryOp::Sdiv | BinaryOp::Srem | BinaryOp::Udiv | BinaryOp::Urem,
+                    ..
+                } => true,
+                _ => self.dying(f, v, |x| (x == p).then_some(())).is_some(),
+            }
+    }
+
+    /// Drops from `joined[from..]` those of block `b` whose parameter is read
+    /// in it after the value's definition; none is before `first`.
+    fn drop_joins(&mut self, f: &Function, b: Block, from: usize, first: u32) {
+        // For the reads, the parameters have their joins too.
+        for (k, &(_, p)) in self.joined.iter().enumerate().skip(from) {
+            self.join_of[p.index()] = k as u32 + 1;
+        }
+        let mut bad = std::mem::take(&mut self.joins_bad);
+        bad.clear();
+        let start = self.block_start[b.index()] + 1;
+        let skip = (first + 1 - start) as usize;
+        for (k, &inst) in f.block_insts(b).iter().enumerate().skip(skip) {
+            if self.no_code[inst.index()] {
+                continue;
+            }
+            let ord = start + k as u32;
+            let mut read = |x: Value| {
+                let k = self.join_of[x.index()];
+                if k as usize > from {
+                    let (v, p) = self.joined[k as usize - 1];
+                    if p == x && ord > self.span[v.index()].first {
+                        bad.push(k as usize - 1);
+                    }
+                }
+            };
+            if let Some(&fwd) = self.fwd_load.get(inst.index())
+                && fwd != UNSEEN
+            {
+                read(Value::new(fwd as usize));
+            }
+            match f.inst(inst) {
+                InstData::Load { .. } | InstData::Store { .. } => {
+                    for_each_operand(f, inst, |x| self.each_read(f, x, 2, &mut read));
+                }
+                _ => for_each_operand(f, inst, read),
+            }
+        }
+        for &(_, p) in &self.joined[from..] {
+            self.join_of[p.index()] = 0;
+        }
+        // (A value may itself be a parameter's, but is never a parameter.)
+        for &k in &bad {
+            self.join_of[self.joined[k].0.index()] = 0;
+        }
+        self.joins_bad = bad;
+    }
+
+    /// Calls `read` for `x`, and for what is read in its place where its
+    /// instruction makes no code, being folded into the address of a load or
+    /// store (`fold_addrs`): an `iadd`, whose operand may be a shift.
+    fn each_read(&self, f: &Function, x: Value, depth: u32, read: &mut impl FnMut(Value)) {
+        read(x);
+        if depth > 0
+            && self.konst[x.index()].is_none()
+            && let ValueDef::Result(def, _) = f.value_def(x)
+            && self.no_code[def.index()]
+        {
+            for_each_operand(f, def, |y| self.each_read(f, y, depth - 1, read));
+        }
+    }
+
     /// The register `v` can take over, by `reg`, from a value whose interval
     /// ends where `v`'s starts: an operand the instruction that makes `v` reads
     /// before it writes `v`, or the argument a branch passes for `v`, a block
@@ -1655,6 +1927,7 @@ impl Codegen {
                 self.early.push(v as u32);
             }
         }
+        self.join_params(f);
         // Values by where their intervals start: the few that start before
         // they are first met, sorted, merged into the rest.
         let order = if self.early.is_empty() {
@@ -1739,6 +2012,18 @@ impl Codegen {
         let mut x_taken = [UNSEEN; 8];
         for &v in &order {
             let v = Value::new(v as usize);
+            // It goes where its parameter is, which comes before it: if that
+            // is a register. (A value in a slot would be read back from it.)
+            if !self.joined.is_empty()
+                && let join = self.join_of[v.index()]
+                && join != 0
+            {
+                let p = self.joined[join as usize - 1].1;
+                if self.reg[p.index()] != NO_REG || self.xreg[p.index()] != NO_REG {
+                    continue;
+                }
+                self.join_of[v.index()] = 0;
+            }
             // The frame pointer is in its own register throughout.
             if let ValueDef::Result(i, _) = f.value_def(v) {
                 match f.inst(i) {
@@ -1983,6 +2268,14 @@ impl Codegen {
         self.ends = ends;
         self.free = free;
         self.unplaced = unplaced;
+        // The parameter may have lost its register since.
+        for &(v, p) in &self.joined {
+            if self.join_of[v.index()] != 0 {
+                self.reg[v.index()] = self.reg[p.index()];
+                self.xreg[v.index()] = self.xreg[p.index()];
+                self.disp[v.index()] = self.disp[p.index()];
+            }
+        }
         if self.early.is_empty() {
             self.order = order;
         } else {
@@ -2357,6 +2650,8 @@ impl Codegen {
 
     /// Whether the only way into `block` is from `before`, laid out right before
     /// it, by an edge without arguments: the registers are as that left them.
+    /// (Also where the code of `before` goes a second time (`small_head`): what
+    /// is known after a loop's head is all from its own code.)
     #[inline(never)]
     fn falls_into(&self, f: &Function, before: Option<Block>, block: Block) -> bool {
         let Some(&last) = before.and_then(|b| f.block_insts(b).last()) else {
@@ -3695,6 +3990,10 @@ impl Codegen {
             InstData::Fence => a.mfence(),
             InstData::Jump { dest } => {
                 self.block_args(f, dest);
+                if let Some(head) = self.small_head(f, dest.block) {
+                    self.rax = None;
+                    return self.block_code(f, head, next, out);
+                }
                 if Some(self.goto[dest.block.index()]) != next {
                     self.asm.jmp(self.labels[dest.block.index()]);
                 }
@@ -3720,9 +4019,11 @@ impl Codegen {
                 };
                 let to_then = Some(self.goto[then_dest.block.index()]) == next;
                 let to_next = Some(self.goto[else_dest.block.index()]) == next;
+                let then_stays = self.no_moves(f, then_dest);
+                let else_stays = self.no_moves(f, else_dest);
                 // Branch directly to a then block needing no moves. Otherwise
                 // an else edge with arguments would force a jump to a jump.
-                if then_dest.args.is_empty() && (to_next || !else_dest.args.is_empty()) {
+                if then_stays && (to_next || !else_stays) {
                     self.jump_if(test, self.labels[then_dest.block.index()]);
                     self.block_args(f, else_dest);
                     if !to_next {
@@ -3730,17 +4031,17 @@ impl Codegen {
                     }
                     return Ok(());
                 }
-                let to_else = if else_dest.args.is_empty() {
+                let to_else = if else_stays {
                     self.labels[else_dest.block.index()]
                 } else {
                     self.asm.new_label()
                 };
                 self.jump_if(test.invert(), to_else);
                 self.block_args(f, then_dest);
-                if !to_then || !else_dest.args.is_empty() {
+                if !to_then || !else_stays {
                     self.asm.jmp(self.labels[then_dest.block.index()]);
                 }
-                if !else_dest.args.is_empty() {
+                if !else_stays {
                     self.avail = None;
                     self.asm.bind(to_else);
                     self.block_args(f, else_dest);
@@ -3860,7 +4161,9 @@ impl Codegen {
                         self.ld(d, x);
                     }
                     // `lea d, [x + c]`: no move first.
-                    (BinaryOp::Iadd, Some(c), Some(xr), _) if d != RAX && self.avail != Some(x) => {
+                    (BinaryOp::Iadd, Some(c), Some(xr), _)
+                        if d != RAX && d != xr && self.avail != Some(x) =>
+                    {
                         self.asm.lea(w, d, mem(xr, c));
                     }
                     // `lea d, [x + y]`: 3-operand add of two registers without a move.
@@ -4441,6 +4744,25 @@ impl Codegen {
         }
     }
 
+    /// Whether parameter `p` has what is passed for it, `x`, where it is.
+    fn same_place(&self, x: Value, p: Value) -> bool {
+        !self.joined.is_empty()
+            && self.join_of[x.index()] != 0
+            && self.joined[self.join_of[x.index()] as usize - 1].1 == p
+            && self.only_rax != Some(x)
+    }
+
+    /// Whether the edge `call` needs no move, as far as is cheap to tell.
+    #[inline(always)]
+    fn no_moves(&self, f: &Function, call: BlockCall) -> bool {
+        call.args.is_empty() || !self.joined.is_empty() && self.all_in_place(f, call)
+    }
+
+    fn all_in_place(&self, f: &Function, call: BlockCall) -> bool {
+        (f.list(call.args).iter().zip(f.block_params(call.block)))
+            .all(|(&x, &p)| x == p || self.uses[p.index()] == 0 || self.same_place(x, p))
+    }
+
     /// Copies a branch's arguments to its destination's parameters, as a parallel
     /// move: through the scratch area when an argument is itself one of those
     /// parameters.
@@ -4456,7 +4778,7 @@ impl Codegen {
             .any(|(&x, &p)| x != p && params.contains(&x));
         if !overlap {
             for (&x, &p) in args.iter().zip(params) {
-                if x != p {
+                if x != p && !self.same_place(x, p) {
                     match (self.reg_of(p), self.xreg_of(p)) {
                         (Some(g), _) => self.ld(g, x),
                         (_, Some(r)) => self.fload(r, x),
@@ -4937,6 +5259,11 @@ struct Incoming {
     // Reached in layout order from before (1) or at or after the block (2).
     reach: u8,
     count: u8,
+    /// Whether a `jump` from after it, or from itself, goes to it.
+    back_jump: bool,
+    /// Whether any other branch from after it, or from itself, does; or one to
+    /// a block that only jumps there (`thread_jumps`).
+    back_branch: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -4949,9 +5276,31 @@ struct Span {
     /// (`SHARED`). Values of one block only share slots with those of other
     /// blocks: they are never live at the same time.
     home: u32,
+    /// The last branch that writes it, a block parameter, and the last use
+    /// before that (`last_read`).
+    wrote: u32,
+    read: u32,
     /// Its interval (`place_values`): `first` and `last` widened over loops.
     lo: u32,
     hi: u32,
+}
+
+impl Span {
+    /// The last position that reads it, or its block's start, as opposed to a
+    /// branch that writes it.
+    fn last_read(&self) -> u32 {
+        if self.last == self.wrote {
+            self.read
+        } else {
+            self.last
+        }
+    }
+
+    /// Notes a use at `ord`, not necessarily the last.
+    fn reach(&mut self, ord: u32) {
+        self.last = self.last.max(ord);
+        self.read = self.read.max(ord);
+    }
 }
 
 /// How many of the first arguments `conv` passes in `PINS`.
