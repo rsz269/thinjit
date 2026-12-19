@@ -917,6 +917,7 @@ Measured with the host changed to use both (it builds each function into the las
 
 ## Correctness
 
+- `crates/thinjit-ref/tests/pairs.rs` (2026-12-19) tries every instruction that makes a value before every one that can read it, against Cranelift. The code generators merge many such pairs, and each merge has conditions of its own; random functions seldom have a given pair with the constants that matter. The value is either operand, and the result is returned, branched on, selected by, compared with 0 or stored. Types, constants, loads, reuse and block boundaries are random. Each function also gets inputs made from its own constants. A round is about 10,000 functions. 20 rounds take 1 second and are the default; 300 take 15. It was written after a merge of a load and a bit test was pushed with a bug that 20,000 random functions had missed, and at once found another. At 300 rounds it finds all of 11 planted bugs, and both of those. 10.6 million functions pass on x86-64, 425,000 on AArch64 under qemu.
 - `crates/thinjit/tests/run.rs` compiles and runs every instruction against Rust's semantics, including the edge cases: NaN comparisons, narrow integers, overflow flags, parallel moves on branches, recursion, and redefinition. It also covers:
   - jump tables, including out-of-range and wide indexes;
   - frame-pointer chains;
