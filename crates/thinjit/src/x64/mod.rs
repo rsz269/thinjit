@@ -246,6 +246,9 @@ pub struct Codegen {
     /// set `ZF` for `== 0`/`!= 0`; `and`/`or`/`xor` also clear `OF`/`CF` for all
     /// zero comparisons, indicated by `true`).
     zero_flags: Option<(Value, bool)>,
+    /// An `x & m` whose comparison, the next instruction, is in the flags
+    /// already (`low_bits_equal`).
+    compared: Option<Value>,
     /// Each `x & c` with one bit set in `c`, too high for an immediate: its
     /// block, and its place in it.
     bit_tests: Vec<(Block, u32)>,
@@ -752,6 +755,7 @@ impl Codegen {
         self.call_insts.clear();
         self.addr_insts.clear();
         self.bit_tests.clear();
+        self.compared = None;
         let bit_tests = &mut self.bit_tests;
         let addr_insts = &mut self.addr_insts;
         self.hint.clear();
@@ -3522,6 +3526,7 @@ impl Codegen {
                 // say it already. Likewise an integer ALU result whose flags
                 // are still live, compared with 0.
                 let c = match flags {
+                    _ if self.compared.take() == Some(x) => Some(int_cond(cc)),
                     Some((v, c)) if v == x && self.konst[y.index()] == Some(0) => match cc {
                         IntCC::Eq => Some(c.invert()),
                         IntCC::Ne => Some(c),
@@ -4159,6 +4164,9 @@ impl Codegen {
                     BinaryOp::Bor => Alu::Or,
                     _ => Alu::Xor,
                 };
+                if op == BinaryOp::Band && !narrow && self.low_bits_equal(f, x, y, r) {
+                    return;
+                }
                 // `x & y` that only the next instruction reads, from the flags.
                 if op == BinaryOp::Band
                     && !narrow
@@ -4333,6 +4341,45 @@ impl Codegen {
                 self.done(r, d, unread);
             }
         }
+    }
+
+    /// `(x & m) == c`, or `!=`, where `m` is the low bits and `r` the `x & m`,
+    /// used only by the comparison, which comes next: `(x - c) & m` is 0 for
+    /// the same `x`. That is a `lea` and a `test`, where `x` is still needed
+    /// and would be copied first. Gives whether it was done.
+    fn low_bits_equal(&mut self, f: &Function, x: Value, y: Value, r: Value) -> bool {
+        let (Some(m), None) = (self.konst[y.index()], self.konst[x.index()]) else {
+            return false;
+        };
+        if m <= 0 || m & m.wrapping_add(1) != 0 || self.uses[r.index()] != 1 {
+            return false;
+        }
+        let Some((next, _)) = self.next_code(f) else {
+            return false;
+        };
+        let InstData::Icmp {
+            cc: IntCC::Eq | IntCC::Ne,
+            args: [t, c],
+        } = *f.inst(next)
+        else {
+            return false;
+        };
+        let Some(c) = self.konst[c.index()].filter(|&c| 0 < c && c <= m) else {
+            return false;
+        };
+        let at = match self.reg_of(x) {
+            _ if self.avail == Some(x) => RAX,
+            Some(g) if self.only_rax != Some(x) && self.reg_of(r) != Some(g) => g,
+            _ => return false,
+        };
+        if t != r {
+            return false;
+        }
+        self.asm.lea(false, RCX, mem(at, -c));
+        self.asm.test_imm(false, RCX.into(), m);
+        self.rax = self.avail;
+        self.compared = Some(r);
+        true
     }
 
     /// The operands of `x & y`, one that is an immediate or a `high_bit` last.

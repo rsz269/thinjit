@@ -1645,6 +1645,12 @@ impl Gen<'_> {
                     let t = b.ins().band_imm(x, mask);
                     b.ins().icmp_imm(cc, t, 0)
                 } else if self.rng.below(5) == 0 && matches!(cc, IntCC::Eq | IntCC::Ne) {
+                    // The low bits compared, as of a tagged word.
+                    let mask = self.rng.pick(&[1, 3, 5, 7, 127]);
+                    let tag = self.rng.pick(&[1, 2, 5, 7, 8, -1]);
+                    let t = b.ins().band_imm(x, mask);
+                    b.ins().icmp_imm(cc, t, tag)
+                } else if self.rng.below(5) == 0 && matches!(cc, IntCC::Eq | IntCC::Ne) {
                     // A select between two constants compared with one of
                     // them (or, rarely, a third): the condition, as flags.
                     let st = self.rng.pick(&[Type::I8, Type::I32, Type::I64]);

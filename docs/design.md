@@ -725,6 +725,14 @@ The code is 0.13% smaller. Run time does not change, as nearly all of these are 
 
 **Tried, not kept:** where neither target of a branch comes next, making the conditional jump the one that goes back to the loop, so that a round takes one jump less. In `collatz` that saved 3% of the instructions, but took 1.033× the cycles at the median of 500 launches, with 12% more mispredicted branches. The host's code has no such place.
 
+### x86-64: low bits compared (2026-12-19)
+
+The host asks `(x & 7) == 1` of nearly every object it uses: is this a pointer? `x` is needed afterwards, so that was a copy, an `and` and a `cmp`. `(x - 1) & 7` is 0 for the same `x`, and takes a `lea` and a `test` (`low_bits_equal`). It is done for any mask of the low bits and any constant within it, where `x` would have to be copied. The float check `(x & 5) == 5` has no such form, as 5 is not a mask of the low bits.
+
+The host's code has 1,200 of them. Over its 65 benchmarks: 0.995× the instructions and 0.997× the cycles, with the same output. Programs that use objects most gain most: matrix takes 0.953× the cycles, match_classes 0.968×, abstract_shapes 0.971×. The code is 0.7% smaller. Compiling takes 1.003× the instructions, 1.011× for `large`.
+
+Test: `low_bits_compared`.
+
 ### Against current Cranelift (2026-12-13)
 
 `thinjit-ref` is built against Cranelift 0.138.1, the latest release, and `compare` also runs Cranelift with `regalloc_algorithm=single_pass`, its register allocator for compile speed ("1pass" below). Cranelift `main` (0.140.0-dev, wasmtime `b3e41b6`) was built in a separate worktree; it needed no change to the translation. The differential test passes 20,000 cases against both, with Cranelift's verifier on (`THINJIT_REF_VERIFY=1`) and off.

@@ -5761,6 +5761,73 @@ fn bits_tested_of_loads() {
     }
 }
 
+/// The low bits compared with a tag: for a branch or a value, with `x` used
+/// again (so not overwritten) or not.
+#[test]
+fn low_bits_compared() {
+    let mut m = Module::new();
+    for (mask, tag) in [
+        (7, 1),
+        (7, 7),
+        (1, 1),
+        (255, 200),
+        (1023, 1000),
+        (5, 5),
+        (7, 8),
+        (7, -1),
+        (i32::MAX as i64, 3),
+    ] {
+        for (cc, again, branch) in (0..8).map(|k| {
+            (
+                if k & 1 == 0 { IntCC::Eq } else { IntCC::Ne },
+                k & 2 != 0,
+                k & 4 != 0,
+            )
+        }) {
+            let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+                let x = b.ins().iadd_imm(p[0], 1);
+                let t = b.ins().band_imm(x, mask);
+                let c = b.ins().icmp_imm(cc, t, tag);
+                let x = if again { x } else { p[0] };
+                if branch {
+                    let (one, two) = (b.create_block(), b.create_block());
+                    b.ins().brif(c, one, &[], two, &[]);
+                    b.switch_to_block(one);
+                    b.ins().return_(&[x]);
+                    b.switch_to_block(two);
+                    let r = b.ins().bnot(x);
+                    b.ins().return_(&[r]);
+                } else {
+                    let c = b.ins().uextend(I64, c);
+                    let r = b.ins().iadd(x, c);
+                    b.ins().return_(&[r]);
+                }
+            });
+            for p in (-20..1100).chain([
+                i64::MIN,
+                i64::MAX,
+                1 << 32,
+                1 << 31,
+                (1 << 31) + 2,
+                -(1 << 31),
+            ]) {
+                let x = p.wrapping_add(1);
+                let c = (x & mask == tag) == (cc == IntCC::Eq);
+                let y = if again { x } else { p };
+                let want = match (branch, c) {
+                    (true, true) => y,
+                    (true, false) => !y,
+                    (false, c) => y.wrapping_add(c as i64),
+                };
+                assert_eq!(
+                    (mask, tag, cc, again, branch, p, f(p)),
+                    (mask, tag, cc, again, branch, p, want)
+                );
+            }
+        }
+    }
+}
+
 /// A bit of a constant, where the other constant is an immediate.
 #[test]
 fn bits_tested_of_constants() {
