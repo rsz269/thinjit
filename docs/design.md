@@ -715,6 +715,8 @@ On the host, the code is 1.6% smaller (775,613 to 763,463 bytes). Run time does 
 
 Tests: `bits_tested_for_the_next_instruction`, `bits_tested_of_constants`. The generator makes such tests with the bit as either operand, and uses the constant again at times. It found a miscompile while this was written: for `5 & (1 << 40)`, the constant was dropped but still read.
 
+Fixed the same day, after the first commit: where `x` was loaded by the instruction before, the load was folded into the `and`, which then read the dropped constant. The generator hardly ever tested a bit of a word just loaded. Now it does, and finds the bug within 1,000 functions. Debug builds also check that no dropped value is read (`ld`).
+
 ### x86-64: no jump over a jump (2026-12-19)
 
 In the code the host gets, 213 conditional branches only went around a `jmp`: `jne +5; jmp X` where `je X` does. The branch had an argument that was in its parameter's register already, but only values put there by `join_params` were known to need no move. So room was made for moves, and none came. Now any argument in its parameter's register counts (`same_place`). One of the 213 is left.

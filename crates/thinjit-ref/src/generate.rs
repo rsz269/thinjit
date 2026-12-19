@@ -964,8 +964,13 @@ impl Gen<'_> {
                 // perhaps compared with 0.
                 7 => {
                     let bit = self.rng.pick(&[0, 20, 30, 31, 32, 33, 47, 62, 63]);
-                    let x = self.value(b, Type::I64);
+                    let mut x = self.value(b, Type::I64);
                     let m = b.ins().iconst(Type::I64, 1i64 << bit);
+                    // Of a word just loaded, at times.
+                    if self.rng.below(3) == 0 {
+                        let (at, off) = self.address(b, 8);
+                        x = b.ins().load(Type::I64, at, off);
+                    }
                     if self.rng.below(3) == 0 {
                         self.push(m);
                     }

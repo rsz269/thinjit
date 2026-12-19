@@ -5721,6 +5721,46 @@ fn slots_outlive_the_registers_that_held_the_same() {
     }
 }
 
+/// A bit of a word just loaded, which a load folded into the `and` must leave
+/// to the bit test.
+#[test]
+fn bits_tested_of_loads() {
+    let mut m = Module::new();
+    for bit in [3, 31, 32, 62, 63] {
+        for (swap, select) in [(false, false), (true, false), (false, true)] {
+            let f = jit!(&mut m, fn(*const i64) -> i64, &[I64], &[I64], |b, p| {
+                let k = b.ins().iconst(I64, 1i64 << bit);
+                let x = b.ins().load(I64, p[0], 8);
+                let c = if swap {
+                    b.ins().band(k, x)
+                } else {
+                    b.ins().band(x, k)
+                };
+                let (seven, nine) = (b.ins().iconst(I64, 7), b.ins().iconst(I64, 9));
+                if select {
+                    let r = b.ins().select(c, seven, nine);
+                    b.ins().return_(&[r]);
+                } else {
+                    let (one, two) = (b.create_block(), b.create_block());
+                    b.ins().brif(c, one, &[], two, &[]);
+                    for (at, r) in [(one, seven), (two, nine)] {
+                        b.switch_to_block(at);
+                        b.ins().return_(&[r]);
+                    }
+                }
+            });
+            for x in (0..64).map(|k| 1i64 << k).chain([0, -1, !(1 << bit)]) {
+                let words = [!x, x];
+                let want = if x >> bit & 1 != 0 { 7 } else { 9 };
+                assert_eq!(
+                    (bit, swap, select, x, f(words.as_ptr())),
+                    (bit, swap, select, x, want)
+                );
+            }
+        }
+    }
+}
+
 /// A bit of a constant, where the other constant is an immediate.
 #[test]
 fn bits_tested_of_constants() {

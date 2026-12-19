@@ -2841,6 +2841,7 @@ impl Codegen {
 
     /// `reg` = all 64 bits of `v` (as its slot holds them).
     fn ld(&mut self, reg: Gpr, v: Value) {
+        debug_assert!(self.uses[v.index()] > 0, "{v:?} was dropped, but is read");
         match self.konst[v.index()] {
             Some(c) => self.asm.mov_imm32(true, reg, c),
             None if self.avail == Some(v) => {
@@ -4695,7 +4696,8 @@ impl Codegen {
                 } else {
                     return false;
                 };
-                if self.konst[other.index()].is_some() {
+                // (With no use left, it is a bit that `test_bits` tests.)
+                if self.konst[other.index()].is_some() || self.uses[other.index()] == 0 {
                     return false;
                 }
                 let (saved_pos, saved_ord) = (self.pos, self.ord);
