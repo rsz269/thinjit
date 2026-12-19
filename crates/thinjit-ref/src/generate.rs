@@ -965,7 +965,9 @@ impl Gen<'_> {
                 7 => {
                     let bit = self.rng.pick(&[0, 20, 30, 31, 32, 33, 47, 62, 63]);
                     let mut x = self.value(b, Type::I64);
-                    let m = b.ins().iconst(Type::I64, 1i64 << bit);
+                    let m = 1i64 << bit;
+                    let m = if self.rng.below(4) == 0 { !m } else { m };
+                    let m = b.ins().iconst(Type::I64, m);
                     // Of a word just loaded, at times.
                     if self.rng.below(3) == 0 {
                         let (at, off) = self.address(b, 8);
@@ -1525,7 +1527,25 @@ impl Gen<'_> {
                 let op = self
                     .rng
                     .pick(&[Iadd, Isub, Imul, Band, Bor, Bxor, Ishl, Sshr, Ushr]);
-                let (x, y) = (self.value(b, ty), self.value(b, ty));
+                let (mut x, mut y) = (self.value(b, ty), self.value(b, ty));
+                // One bit set, cleared, flipped or kept, at times of a word
+                // just loaded, the constant at times used again.
+                if ty == Type::I64 && self.rng.below(4) == 0 {
+                    let bit = self.rng.pick(&[0, 30, 31, 32, 40, 62, 63]);
+                    let k = 1i64 << bit;
+                    let k = if self.rng.below(2) == 0 { k } else { !k };
+                    y = b.ins().iconst(ty, k);
+                    if self.rng.below(3) == 0 {
+                        self.push(y);
+                    }
+                    if self.rng.below(3) == 0 {
+                        let (at, off) = self.address(b, 8);
+                        x = b.ins().load(ty, at, off);
+                    }
+                    if self.rng.below(3) == 0 {
+                        (x, y) = (y, x);
+                    }
+                }
                 let i = b.ins();
                 let r = match op {
                     Iadd => i.iadd(x, y),
@@ -1646,9 +1666,12 @@ impl Gen<'_> {
                     b.ins().icmp_imm(cc, t, 0)
                 } else if self.rng.below(5) == 0 && matches!(cc, IntCC::Eq | IntCC::Ne) {
                     // The low bits compared, as of a tagged word.
-                    let mask = self.rng.pick(&[1, 3, 5, 7, 127]);
-                    let tag = self.rng.pick(&[1, 2, 5, 7, 8, -1]);
+                    let mask = self.rng.pick(&[1, 3, 5, 7, 127, -2, -8]);
+                    let tag = self.rng.pick(&[1, 2, 4, 5, 7, 8, -8]);
                     let t = b.ins().band_imm(x, mask);
+                    if self.rng.below(4) == 0 {
+                        self.push(t);
+                    }
                     b.ins().icmp_imm(cc, t, tag)
                 } else if self.rng.below(5) == 0 && matches!(cc, IntCC::Eq | IntCC::Ne) {
                     // A select between two constants compared with one of

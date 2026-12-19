@@ -5761,10 +5761,132 @@ fn bits_tested_of_loads() {
     }
 }
 
-/// The low bits compared with a tag: for a branch or a value, with `x` used
+/// One bit set, cleared or flipped, with the constant on either side, used
+/// again or not, and of a word just loaded or not.
+#[test]
+fn one_bit_changed() {
+    type Make = fn(&mut FunctionBuilder, Value, Value) -> Value;
+    type Same = fn(i64, i64) -> i64;
+    let ops: [(&str, Make, Same); 3] = [
+        ("and", |b, x, y| b.ins().band(x, y), |x, y| x & y),
+        ("or", |b, x, y| b.ins().bor(x, y), |x, y| x | y),
+        ("xor", |b, x, y| b.ins().bxor(x, y), |x, y| x ^ y),
+    ];
+    let mut m = Module::new();
+    for (name, make, rust) in ops {
+        for k in [0, 30, 31, 32, 47, 62, 63]
+            .into_iter()
+            .flat_map(|b| [1i64 << b, !(1 << b)])
+            .chain([0xffff_ffff, 0x9000_0000])
+        {
+            for (swap, again, load) in (0..8).map(|n| (n & 1 != 0, n & 2 != 0, n & 4 != 0)) {
+                let f = jit!(
+                    &mut m,
+                    fn(*const i64, i64) -> i64,
+                    &[I64, I64],
+                    &[I64],
+                    |b, p| {
+                        let c = b.ins().iconst(I64, k);
+                        let x = if load {
+                            b.ins().load(I64, p[0], 0)
+                        } else {
+                            p[1]
+                        };
+                        let r = if swap { make(b, c, x) } else { make(b, x, c) };
+                        let r = if again { b.ins().isub(r, c) } else { r };
+                        // Also read by a branch, from its register.
+                        let (one, two) = (b.create_block(), b.create_block());
+                        b.ins().brif(r, one, &[], two, &[]);
+                        b.switch_to_block(one);
+                        b.ins().return_(&[r]);
+                        b.switch_to_block(two);
+                        let r = b.ins().iadd_imm(r, 77);
+                        b.ins().return_(&[r]);
+                    }
+                );
+                for x in (0..64).map(|k| 1i64 << k).chain([0, -1, k, !k, i64::MAX]) {
+                    let r = rust(x, k).wrapping_sub(if again { k } else { 0 });
+                    let want = if r == 0 { 77 } else { r };
+                    let got = f(&x, x);
+                    assert_eq!(
+                        (name, k, swap, again, load, x, got),
+                        (name, k, swap, again, load, x, want)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The masked bits used again after they are compared; and a branch on all bits
+/// but one.
+#[test]
+fn masked_bits_used_again() {
+    let mut m = Module::new();
+    let again = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+        let t = b.ins().band_imm(p[0], 7);
+        let c = b.ins().icmp_imm(IntCC::Eq, t, 1);
+        let r = b.ins().select(c, p[0], t);
+        let r = b.ins().iadd(r, t);
+        b.ins().return_(&[r]);
+    });
+    for x in -20..40 {
+        let t = x & 7;
+        assert_eq!((x, again(x)), (x, if t == 1 { x } else { t } + t));
+    }
+    for bit in [3, 31, 40, 63] {
+        let others = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+            let k = b.ins().iconst(I64, !(1i64 << bit));
+            let x = b.ins().iadd(p[0], p[1]);
+            let c = b.ins().band(x, k);
+            let r = b.ins().select(c, p[0], p[1]);
+            b.ins().return_(&[r]);
+        });
+        for x in (0..64).map(|n| 1i64 << n).chain([0, -1]) {
+            let want = if x & !(1 << bit) != 0 { x } else { 0 };
+            assert_eq!((bit, x, others(x, 0)), (bit, x, want));
+        }
+    }
+}
+
+/// Both ways of a branch to one place, through blocks that only jump.
+#[test]
+fn branch_to_one_place() {
+    let mut m = Module::new();
+    for (far, float) in [(false, false), (true, false), (false, true), (true, true)] {
+        let f = jit!(&mut m, fn(i64, f64) -> i64, &[I64, F64], &[I64], |b, p| {
+            let [one, two, other, end] = [(); 4].map(|()| b.create_block());
+            let c = match float {
+                true => b.ins().fcmp(FloatCC::Eq, p[1], p[1]),
+                false => b.ins().icmp_imm(IntCC::Sgt, p[0], 5),
+            };
+            b.ins().brif(c, one, &[], two, &[]);
+            for at in [one, two] {
+                b.switch_to_block(at);
+                b.ins().jump(end, &[]);
+            }
+            if far {
+                b.switch_to_block(other);
+                b.ins().trap();
+            }
+            b.switch_to_block(end);
+            let r = b.ins().iadd_imm(p[0], 1);
+            b.ins().return_(&[r]);
+            if !far {
+                b.switch_to_block(other);
+                b.ins().trap();
+            }
+        });
+        for (x, y) in [(1, 1.0), (9, f64::NAN)] {
+            assert_eq!((far, float, x, f(x, y)), (far, float, x, x + 1));
+        }
+    }
+}
+
+/// Some bits compared with a tag: for a branch or a value, with `x` used
 /// again (so not overwritten) or not.
 #[test]
-fn low_bits_compared() {
+fn masked_bits_compared() {
     let mut m = Module::new();
     for (mask, tag) in [
         (7, 1),
@@ -5773,6 +5895,14 @@ fn low_bits_compared() {
         (255, 200),
         (1023, 1000),
         (5, 5),
+        (5, 1),
+        (5, 4),
+        (5, 2),
+        (6, 4),
+        (-8, 8),
+        (-8, -8),
+        (i32::MIN as i64, i32::MIN as i64),
+        (-2, 6),
         (7, 8),
         (7, -1),
         (i32::MAX as i64, 3),

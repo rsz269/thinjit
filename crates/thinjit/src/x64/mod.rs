@@ -247,10 +247,10 @@ pub struct Codegen {
     /// zero comparisons, indicated by `true`).
     zero_flags: Option<(Value, bool)>,
     /// An `x & m` whose comparison, the next instruction, is in the flags
-    /// already (`low_bits_equal`).
+    /// already (`masked_equal`).
     compared: Option<Value>,
-    /// Each `x & c` with one bit set in `c`, too high for an immediate: its
-    /// block, and its place in it.
+    /// Each `and`, `or` and `xor` with a constant with one bit set or one
+    /// clear, too high for an immediate: its block, and its place in it.
     bit_tests: Vec<(Block, u32)>,
     /// The number of the instruction being emitted, counted through the
     /// function as `last` counts, its block and its place there.
@@ -881,8 +881,8 @@ impl Codegen {
                             let r = f.inst_results(inst)[0];
                             konst[r.index()] = fold_binary(op, f.value_type(x), a, b);
                             no_code[inst.index()] = konst[r.index()].is_some();
-                        } else if op == BinaryOp::Band
-                            && (high_bit(f, y).is_some() || high_bit(f, x).is_some())
+                        } else if matches!(op, BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor)
+                            && (is_bit_const(f, y) || is_bit_const(f, x))
                         {
                             bit_tests.push((b, inst_pos as u32));
                         }
@@ -1109,20 +1109,17 @@ impl Codegen {
 
     /// Takes the use of `c` off each `x & c` that will be a `bt`
     /// (`bit_tests`): one whose result only the next instruction uses, from
-    /// the flags. A constant with no other use makes no code.
+    /// the flags. Likewise off each that sets, clears or flips one bit
+    /// (`changed_bit`). A constant with no other use makes no code.
     fn fold_bit_tests(&mut self, f: &Function) {
         for &(b, k) in &self.bit_tests {
             let insts = &f.block_insts(b)[k as usize..];
-            let InstData::Binary { args: [x, y], .. } = *f.inst(insts[0]) else {
+            let InstData::Binary { op, args: [x, y] } = *f.inst(insts[0]) else {
                 continue;
             };
             let (x, y) = self.mask_last(f, x, y);
             let r = f.inst_results(insts[0])[0];
-            if self.no_code[insts[0].index()]
-                || x == y
-                || self.konst[x.index()].is_some()
-                || self.uses[r.index()] != 1
-            {
+            if self.no_code[insts[0].index()] || x == y || self.konst[x.index()].is_some() {
                 continue;
             }
             let next = insts[1..].iter().find(|i| !self.no_code[i.index()]);
@@ -1135,7 +1132,12 @@ impl Codegen {
                 } => t == r && self.konst[z.index()] == Some(0),
                 _ => false,
             });
-            if in_flags {
+            let y = if op == BinaryOp::Band && in_flags && self.uses[r.index()] == 1 {
+                high_bit(f, y).is_some().then_some(y)
+            } else {
+                self.changed_bit(f, op, x, y).map(|(_, y, ..)| y)
+            };
+            if let Some(y) = y {
                 self.uses[y.index()] -= 1;
                 if self.uses[y.index()] == 0
                     && let ValueDef::Result(c, 0) = f.value_def(y)
@@ -3373,7 +3375,11 @@ impl Codegen {
         match *f.inst(inst) {
             InstData::Iconst { ty, imm } => {
                 let (d, unread) = self.target(f, result());
-                self.asm.movabs(d, stored_const(ty, imm) as u64);
+                let c = stored_const(ty, imm);
+                match u32::try_from(c) {
+                    Ok(c) => self.asm.mov_imm32(false, d, c as i32),
+                    Err(_) => self.asm.movabs(d, c as u64),
+                }
                 self.done(result(), d, unread);
             }
             InstData::F64const { bits } => {
@@ -4058,6 +4064,18 @@ impl Codegen {
                 then_dest,
                 else_dest,
             } => {
+                let to = self.goto[then_dest.block.index()];
+                if to == self.goto[else_dest.block.index()]
+                    && then_dest.args.is_empty()
+                    && else_dest.args.is_empty()
+                {
+                    // To one place, as blocks that only jump on make no code.
+                    self.unequal = None;
+                    if Some(to) != next {
+                        self.asm.jmp(self.labels[to.index()]);
+                    }
+                    return Ok(());
+                }
                 // The condition under which `cond` is true, in the flags.
                 let test = match (flags, self.unequal.take()) {
                     (Some((v, c)), _) if v == cond => Test::One(c),
@@ -4164,7 +4182,7 @@ impl Codegen {
                     BinaryOp::Bor => Alu::Or,
                     _ => Alu::Xor,
                 };
-                if op == BinaryOp::Band && !narrow && self.low_bits_equal(f, x, y, r) {
+                if op == BinaryOp::Band && !narrow && self.masked_equal(f, x, y, r) {
                     return;
                 }
                 // `x & y` that only the next instruction reads, from the flags.
@@ -4177,6 +4195,13 @@ impl Codegen {
                     && self.konst[x.index()].is_none()
                 {
                     self.test_bits(f, w, x, y, r);
+                    return;
+                }
+                if let Some((x, _, op, bit)) = self.changed_bit(f, op, x, y) {
+                    let (d, unread) = self.target(f, r);
+                    self.ld(d, x);
+                    self.asm.bit_op(op, d, bit);
+                    self.done(r, d, unread);
                     return;
                 }
                 debug_assert!(
@@ -4343,15 +4368,39 @@ impl Codegen {
         }
     }
 
-    /// `(x & m) == c`, or `!=`, where `m` is the low bits and `r` the `x & m`,
-    /// used only by the comparison, which comes next: `(x - c) & m` is 0 for
-    /// the same `x`. That is a `lea` and a `test`, where `x` is still needed
-    /// and would be copied first. Gives whether it was done.
-    fn low_bits_equal(&mut self, f: &Function, x: Value, y: Value, r: Value) -> bool {
+    /// `x op y` as a change of one bit of the first value given, if that is
+    /// what the second, a constant, makes of it.
+    fn changed_bit(
+        &self,
+        f: &Function,
+        op: BinaryOp,
+        x: Value,
+        y: Value,
+    ) -> Option<(Value, Value, BitOp, u8)> {
+        let bit = |y: Value| match op {
+            BinaryOp::Band => clear_bit(f, y).map(|b| (BitOp::Clear, b)),
+            BinaryOp::Bor => high_bit(f, y).map(|b| (BitOp::Set, b)),
+            BinaryOp::Bxor => high_bit(f, y).map(|b| (BitOp::Flip, b)),
+            _ => None,
+        };
+        let (x, y, (op, bit)) = match bit(y) {
+            Some(b) => (x, y, b),
+            None => (y, x, bit(x)?),
+        };
+        (x != y && self.konst[x.index()].is_none()).then_some((x, y, op, bit))
+    }
+
+    /// `(x & m) == c`, or `!=`, where `m` has all the bits of `c` and `r` is
+    /// the `x & m`, used only by the comparison, which comes next. The same
+    /// `x` have `(x - c) & m == 0`: if `x` has the bits of `c`, the subtraction
+    /// just clears them; and adding `c` to a word with no bit of `m` just sets
+    /// them. That is a `lea` and a `test`, where `x` is still needed and would
+    /// be copied first. Gives whether it was done.
+    fn masked_equal(&mut self, f: &Function, x: Value, y: Value, r: Value) -> bool {
         let (Some(m), None) = (self.konst[y.index()], self.konst[x.index()]) else {
             return false;
         };
-        if m <= 0 || m & m.wrapping_add(1) != 0 || self.uses[r.index()] != 1 {
+        if self.uses[r.index()] != 1 {
             return false;
         }
         let Some((next, _)) = self.next_code(f) else {
@@ -4364,7 +4413,8 @@ impl Codegen {
         else {
             return false;
         };
-        let Some(c) = self.konst[c.index()].filter(|&c| 0 < c && c <= m) else {
+        let Some(c) = self.konst[c.index()].filter(|&c| c != 0 && c != i32::MIN && c & !m == 0)
+        else {
             return false;
         };
         let at = match self.reg_of(x) {
@@ -5359,6 +5409,25 @@ fn high_bit(f: &Function, v: Value) -> Option<u8> {
         }
         _ => None,
     }
+}
+
+/// Which bit is clear in `v`, a constant with all others set, if it is not an
+/// immediate.
+fn clear_bit(f: &Function, v: Value) -> Option<u8> {
+    let ValueDef::Result(inst, 0) = f.value_def(v) else {
+        return None;
+    };
+    match *f.inst(inst) {
+        InstData::Iconst { ty: Type::I64, imm } if imm.count_zeros() == 1 => {
+            Some(imm.trailing_ones() as u8).filter(|&b| b >= 31)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `v` is a constant of `high_bit` or `clear_bit`.
+fn is_bit_const(f: &Function, v: Value) -> bool {
+    high_bit(f, v).is_some() || clear_bit(f, v).is_some()
 }
 
 fn is_iadd(f: &Function, v: Value) -> bool {

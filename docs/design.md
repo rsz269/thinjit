@@ -725,13 +725,22 @@ The code is 0.13% smaller. Run time does not change, as nearly all of these are 
 
 **Tried, not kept:** where neither target of a branch comes next, making the conditional jump the one that goes back to the loop, so that a round takes one jump less. In `collatz` that saved 3% of the instructions, but took 1.033× the cycles at the median of 500 launches, with 12% more mispredicted branches. The host's code has no such place.
 
-### x86-64: low bits compared (2026-12-19)
+### x86-64: masked bits compared, one bit changed (2026-12-19)
 
-The host asks `(x & 7) == 1` of nearly every object it uses: is this a pointer? `x` is needed afterwards, so that was a copy, an `and` and a `cmp`. `(x - 1) & 7` is 0 for the same `x`, and takes a `lea` and a `test` (`low_bits_equal`). It is done for any mask of the low bits and any constant within it, where `x` would have to be copied. The float check `(x & 5) == 5` has no such form, as 5 is not a mask of the low bits.
+**Masked bits compared** (`masked_equal`). The host asks `(x & 7) == 1` of nearly every object it uses: is this a pointer? `(x & 5) == 5` asks for a float. `x` is needed afterwards, so that was a copy, an `and` and a `cmp`. If the mask `m` has all the bits of `c`, then `(x & m) == c` exactly if `((x - c) & m) == 0`: a `lea` and a `test`. It is done where `x` would have to be copied. First it was only for masks of the low bits, as I took others not to work. A planted bug that let every mask through passed all tests, and turned out to be right.
 
-The host's code has 1,200 of them. Over its 65 benchmarks: 0.995× the instructions and 0.997× the cycles, with the same output. Programs that use objects most gain most: matrix takes 0.953× the cycles, match_classes 0.968×, abstract_shapes 0.971×. The code is 0.7% smaller. Compiling takes 1.003× the instructions, 1.011× for `large`.
+**One bit changed** (`changed_bit`). The host clears one high bit of a word after each call, with a 10-byte constant and an `and`. A constant with one bit set or clear, too high for an immediate, is now a `btr`, `bts` or `btc`, and makes no code itself unless something else uses it. A constant that fits 32 bits unsigned is loaded with a 5 or 6 byte `mov`.
 
-Test: `low_bits_compared`.
+**A branch with both ways to one place**, through blocks that only jump on, is no branch. The host's code had 56, each to the next instruction.
+
+On the host's 65 benchmarks, all together: 0.993× the instructions, with the same output, and the same cycles (1.001×). Programs that use objects most gain: matrix takes 0.960× the cycles and 0.956× the instructions, abstract_shapes 0.962× and 0.972×, match_classes 0.973× and 0.969×. A few take 2 to 4% more cycles for the same instructions; where the code lies changes with every build. The code is 2.1% smaller (762,694 to 746,485 bytes). Compiling takes 1.01× the instructions.
+
+**Looked at, not done:**
+
+- *`cmov` for a small if/else.* In the host's code no branch skips only plain arithmetic: each also skips a load, a store, a call or another branch. There is nothing to replace.
+- *The other large constants.* Of the 9,200 left, 4,400 are addresses of types and helpers, and 2,000 say where to go on after an exit. Loading them from memory is no faster.
+
+Tests: `masked_bits_compared`, `masked_bits_used_again`, `one_bit_changed`, `branch_to_one_place`.
 
 ### Against current Cranelift (2026-12-13)
 

@@ -95,6 +95,14 @@ pub enum Cond {
     G = 0xf,
 }
 
+/// What `bit_op` does, as the instruction's digit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BitOp {
+    Set = 5,
+    Clear = 6,
+    Flip = 7,
+}
+
 impl Cond {
     /// The condition that holds exactly when this one does not.
     pub fn invert(self) -> Cond {
@@ -775,6 +783,12 @@ impl Asm {
         self.byte(bit);
     }
 
+    /// `bts`, `btr` or `btc r64, bit`: sets, clears or flips the bit.
+    pub fn bit_op(&mut self, op: BitOp, r: Gpr, bit: u8) {
+        self.op(0, true, false, &[0x0f, 0xba], op as u8, r.into());
+        self.byte(bit);
+    }
+
     /// `mov r/m, imm` of the size, the immediate truncated to it (for 64 bits,
     /// sign-extended from 32).
     pub fn mov_imm_sized(&mut self, size: Size, dst: impl Into<Rm>, imm: i32) {
@@ -1027,6 +1041,10 @@ mod tests {
     // Expected bytes from GNU as (Intel syntax).
     #[test]
     fn encodings() {
+        assert_eq!(
+            [BitOp::Set, BitOp::Clear, BitOp::Flip].map(|op| enc(|a| a.bit_op(op, R10, 62))),
+            [0xea, 0xf2, 0xfa].map(|rm| [0x49, 0x0f, 0xba, rm, 0x3e])
+        );
         assert_eq!(
             enc(|a| a.bt_imm(R10.into(), 62)),
             [0x49, 0x0f, 0xba, 0xe2, 0x3e]
