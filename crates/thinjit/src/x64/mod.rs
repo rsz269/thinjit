@@ -4425,8 +4425,10 @@ impl Codegen {
         if t != r {
             return false;
         }
-        self.asm.lea(false, RCX, mem(at, -c));
-        self.asm.test_imm(false, RCX.into(), m);
+        // A mask below 0 has all the upper bits.
+        let w = m < 0 && f.value_type(x) == Type::I64;
+        self.asm.lea(w, RCX, mem(at, -c));
+        self.asm.test_imm(w, RCX.into(), m);
         self.rax = self.avail;
         self.compared = Some(r);
         true

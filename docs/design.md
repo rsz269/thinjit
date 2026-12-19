@@ -742,6 +742,8 @@ On the host's 65 benchmarks, all together: 0.993× the instructions, with the sa
 
 **Tried, not kept: short jumps forward.** Jumps back are already short (2 bytes, not 5 or 6) where they reach. A jump ahead was made short if its target was at most 12 instructions on, and the function compiled again with long ones if one did not reach: 5 of the host's 254 functions. The host's code got 2.0% smaller, but ran no faster (1.001× the cycles), and compiling took 1.008× the instructions. `remainder` and `divisible` took 2.7× the cycles for the same instructions: in its new place, their branch on the data was mispredicted 3,733 times a call, not 21.
 
+Fixed the same day, after the first commit: for a 64-bit `x` and a mask below 0, only the low 32 bits were tested, so `(x & -8) == -8` held for `0xffffffff`. The new test of pairs found it (`crates/thinjit-ref/tests/pairs.rs`).
+
 Tests: `masked_bits_compared`, `masked_bits_used_again`, `one_bit_changed`, `branch_to_one_place`.
 
 ### Against current Cranelift (2026-12-13)
