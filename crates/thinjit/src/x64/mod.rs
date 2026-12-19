@@ -4826,16 +4826,17 @@ impl Codegen {
 
     /// Whether parameter `p` has what is passed for it, `x`, where it is.
     fn same_place(&self, x: Value, p: Value) -> bool {
-        !self.joined.is_empty()
-            && self.join_of[x.index()] != 0
-            && self.joined[self.join_of[x.index()] as usize - 1].1 == p
-            && self.only_rax != Some(x)
+        let same = match self.reg_of(p) {
+            Some(g) => self.reg_of(x) == Some(g),
+            None => self.xreg_of(p).is_some() && self.xreg_of(p) == self.xreg_of(x),
+        };
+        same && self.only_rax != Some(x) && self.konst[x.index()].is_none()
     }
 
     /// Whether the edge `call` needs no move, as far as is cheap to tell.
     #[inline(always)]
     fn no_moves(&self, f: &Function, call: BlockCall) -> bool {
-        call.args.is_empty() || !self.joined.is_empty() && self.all_in_place(f, call)
+        call.args.is_empty() || self.all_in_place(f, call)
     }
 
     fn all_in_place(&self, f: &Function, call: BlockCall) -> bool {

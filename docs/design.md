@@ -715,6 +715,14 @@ On the host, the code is 1.6% smaller (775,613 to 763,463 bytes). Run time does 
 
 Tests: `bits_tested_for_the_next_instruction`, `bits_tested_of_constants`. The generator makes such tests with the bit as either operand, and uses the constant again at times. It found a miscompile while this was written: for `5 & (1 << 40)`, the constant was dropped but still read.
 
+### x86-64: no jump over a jump (2026-12-19)
+
+In the code the host gets, 213 conditional branches only went around a `jmp`: `jne +5; jmp X` where `je X` does. The branch had an argument that was in its parameter's register already, but only values put there by `join_params` were known to need no move. So room was made for moves, and none came. Now any argument in its parameter's register counts (`same_place`). One of the 213 is left.
+
+The code is 0.13% smaller. Run time does not change, as nearly all of these are on slow paths. Compiling takes 1.003× the instructions, and 1.02× the cycles.
+
+**Tried, not kept:** where neither target of a branch comes next, making the conditional jump the one that goes back to the loop, so that a round takes one jump less. In `collatz` that saved 3% of the instructions, but took 1.033× the cycles at the median of 500 launches, with 12% more mispredicted branches. The host's code has no such place.
+
 ### Against current Cranelift (2026-12-13)
 
 `thinjit-ref` is built against Cranelift 0.138.1, the latest release, and `compare` also runs Cranelift with `regalloc_algorithm=single_pass`, its register allocator for compile speed ("1pass" below). Cranelift `main` (0.140.0-dev, wasmtime `b3e41b6`) was built in a separate worktree; it needed no change to the translation. The differential test passes 20,000 cases against both, with Cranelift's verifier on (`THINJIT_REF_VERIFY=1`) and off.
