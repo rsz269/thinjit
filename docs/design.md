@@ -746,6 +746,22 @@ Fixed the same day, after the first commit: for a 64-bit `x` and a mask below 0,
 
 Tests: `masked_bits_compared`, `masked_bits_used_again`, `one_bit_changed`, `branch_to_one_place`.
 
+### x86-64: what the host's benchmarks run (2026-12-19)
+
+The host's 65 benchmarks, sampled precisely. Each benchmark counts alike. Compiled code is 42.5% of the cycles (47.9% of the instructions), and compiling is 3.0%. The rest is the host's own runtime.
+
+How much some ideas could save at most, in instructions of the whole run:
+
+| Idea | Share of the run |
+|---|---|
+| Addresses of types in 32 bits, so that a comparison needs no `movabs` | 0.5% |
+| A bool made and then tested | 0.4% |
+| `and`, `or` or `setcc`, then a `test` of the same, where a block starts between | 0.5% |
+| Reading a slot just written | 0.25% |
+| A test that is always true (`or x, 1`) | 0.03% |
+
+None is worth building for the average. Single benchmarks have more: the `and` before a `test` is 4.6% of `collatz`, whose hot loop written by hand without it takes 0.97× the cycles. The same loop with its variables in registers takes 0.86×, but the host tried that and gained nothing over all its benchmarks.
+
 ### Against current Cranelift (2026-12-13)
 
 `thinjit-ref` is built against Cranelift 0.138.1, the latest release, and `compare` also runs Cranelift with `regalloc_algorithm=single_pass`, its register allocator for compile speed ("1pass" below). Cranelift `main` (0.140.0-dev, wasmtime `b3e41b6`) was built in a separate worktree; it needed no change to the translation. The differential test passes 20,000 cases against both, with Cranelift's verifier on (`THINJIT_REF_VERIFY=1`) and off.
