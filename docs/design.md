@@ -740,6 +740,8 @@ On the host's 65 benchmarks, all together: 0.993× the instructions, with the sa
 - *`cmov` for a small if/else.* In the host's code no branch skips only plain arithmetic: each also skips a load, a store, a call or another branch. There is nothing to replace.
 - *The other large constants.* Of the 9,200 left, 4,400 are addresses of types and helpers, and 2,000 say where to go on after an exit. Loading them from memory is no faster.
 
+**Tried, not kept: short jumps forward.** Jumps back are already short (2 bytes, not 5 or 6) where they reach. A jump ahead was made short if its target was at most 12 instructions on, and the function compiled again with long ones if one did not reach: 5 of the host's 254 functions. The host's code got 2.0% smaller, but ran no faster (1.001× the cycles), and compiling took 1.008× the instructions. `remainder` and `divisible` took 2.7× the cycles for the same instructions: in its new place, their branch on the data was mispredicted 3,733 times a call, not 21.
+
 Tests: `masked_bits_compared`, `masked_bits_used_again`, `one_bit_changed`, `branch_to_one_place`.
 
 ### Against current Cranelift (2026-12-13)
