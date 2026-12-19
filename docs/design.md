@@ -701,6 +701,20 @@ The first version ran 1.6% *more* instructions on the host, up to 20% on tuple_u
 
 Tests: `next_values_from_either_operand`, `counters_read_after_the_next_is_made`. The generator makes next values with the parameter as either operand, reads counters after the next one is made, and passes variables on. Of 16 planted bugs, 14 fail the tests. The other two each drop a check that is kept for safety or to save time: whether blocks come after their dominators, and whether the parameter has its place yet.
 
+### x86-64: bit tests (2026-12-19)
+
+In the code the host gets for its 65 benchmarks, 993 of 149,500 instructions were a `test` of a register the instruction before had just set the flags for. Nearly all were one thing: after each call, the host tests a single high bit of the result. That took a 10-byte constant, an `and` and a `test`.
+
+- `x & y` read only by the next branch, `select` or comparison with 0 is now a `test` for two registers or a 32-bit constant, also where the branch reads it directly.
+- If `y` has one bit set, too high for a 32-bit constant, it is `bt x, bit`, and the constant makes no code unless something else uses it (`fold_bit_tests`).
+- A branch on the result of an `add`, `sub`, `or` or `xor` uses the flags that left.
+
+`thinjit-bench`, lowest of 457 alternating runs: `mixed` takes 0.859× the cycles and 0.824× the instructions, `collatz` 0.899× and 0.848×. The other cases have the same code. Compiling takes 0.989× the cycles and 0.996× the instructions.
+
+On the host, the code is 1.6% smaller (775,613 to 763,463 bytes). Run time does not change: 0.9999× the instructions, as these tests are run rarely. 13 of the 993 are left.
+
+Tests: `bits_tested_for_the_next_instruction`, `bits_tested_of_constants`. The generator makes such tests with the bit as either operand, and uses the constant again at times. It found a miscompile while this was written: for `5 & (1 << 40)`, the constant was dropped but still read.
+
 ### Against current Cranelift (2026-12-13)
 
 `thinjit-ref` is built against Cranelift 0.138.1, the latest release, and `compare` also runs Cranelift with `regalloc_algorithm=single_pass`, its register allocator for compile speed ("1pass" below). Cranelift `main` (0.140.0-dev, wasmtime `b3e41b6`) was built in a separate worktree; it needed no change to the translation. The differential test passes 20,000 cases against both, with Cranelift's verifier on (`THINJIT_REF_VERIFY=1`) and off.

@@ -101,7 +101,7 @@ A value that lives across no call can have a register from either row. AArch64 n
 
 - **Constants** go into the instructions that use them where they fit. Operations on two constants are computed while compiling, and operations such as `x + 0` and `x * 1` need no arithmetic.
 - **Addresses.** Stack-slot addresses, constant offsets and scaled indexes fold into the loads and stores that use them.
-- **Flags.** A branch or `select` after a comparison or an overflow check uses its flags, also into a block that the code falls through to. `x & y` compared with zero is a single test instruction where it can be.
+- **Flags.** A branch or `select` after a comparison or an overflow check uses its flags, also into a block that the code falls through to. `x & y` tested for zero is a single instruction where it can be, also for one bit of 64.
 - **Division by a constant** is a shift or a multiplication.
 - **Multiplication** by some constants is a shift or an addition.
 - **Jumps.** A block that only jumps on has no code; branches to it go straight to its target.

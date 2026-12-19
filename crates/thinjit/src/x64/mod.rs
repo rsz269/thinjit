@@ -246,6 +246,9 @@ pub struct Codegen {
     /// set `ZF` for `== 0`/`!= 0`; `and`/`or`/`xor` also clear `OF`/`CF` for all
     /// zero comparisons, indicated by `true`).
     zero_flags: Option<(Value, bool)>,
+    /// Each `x & c` with one bit set in `c`, too high for an immediate: its
+    /// block, and its place in it.
+    bit_tests: Vec<(Block, u32)>,
     /// The number of the instruction being emitted, counted through the
     /// function as `last` counts, its block and its place there.
     ord: u32,
@@ -748,6 +751,8 @@ impl Codegen {
         self.unread.resize(f.num_stack_slots(), 0);
         self.call_insts.clear();
         self.addr_insts.clear();
+        self.bit_tests.clear();
+        let bit_tests = &mut self.bit_tests;
         let addr_insts = &mut self.addr_insts;
         self.hint.clear();
         self.hint.resize(n, UNSEEN);
@@ -872,6 +877,10 @@ impl Codegen {
                             let r = f.inst_results(inst)[0];
                             konst[r.index()] = fold_binary(op, f.value_type(x), a, b);
                             no_code[inst.index()] = konst[r.index()].is_some();
+                        } else if op == BinaryOp::Band
+                            && (high_bit(f, y).is_some() || high_bit(f, x).is_some())
+                        {
+                            bit_tests.push((b, inst_pos as u32));
                         }
                     }
                     InstData::Select { .. } => rdx_clobbers.push(ord),
@@ -1091,6 +1100,46 @@ impl Codegen {
         self.drop_unused(f);
         self.fold_addrs(f);
         self.forward_loads(f);
+        self.fold_bit_tests(f);
+    }
+
+    /// Takes the use of `c` off each `x & c` that will be a `bt`
+    /// (`bit_tests`): one whose result only the next instruction uses, from
+    /// the flags. A constant with no other use makes no code.
+    fn fold_bit_tests(&mut self, f: &Function) {
+        for &(b, k) in &self.bit_tests {
+            let insts = &f.block_insts(b)[k as usize..];
+            let InstData::Binary { args: [x, y], .. } = *f.inst(insts[0]) else {
+                continue;
+            };
+            let (x, y) = self.mask_last(f, x, y);
+            let r = f.inst_results(insts[0])[0];
+            if self.no_code[insts[0].index()]
+                || x == y
+                || self.konst[x.index()].is_some()
+                || self.uses[r.index()] != 1
+            {
+                continue;
+            }
+            let next = insts[1..].iter().find(|i| !self.no_code[i.index()]);
+            let in_flags = next.is_some_and(|&i| match *f.inst(i) {
+                InstData::Brif { cond, .. } => cond == r,
+                InstData::Select { cond, .. } => cond == r,
+                InstData::Icmp {
+                    cc: IntCC::Eq | IntCC::Ne,
+                    args: [t, z],
+                } => t == r && self.konst[z.index()] == Some(0),
+                _ => false,
+            });
+            if in_flags {
+                self.uses[y.index()] -= 1;
+                if self.uses[y.index()] == 0
+                    && let ValueDef::Result(c, 0) = f.value_def(y)
+                {
+                    self.no_code[c.index()] = true;
+                }
+            }
+        }
     }
 
     /// Emits the instructions of `block`, where the `next` block follows.
@@ -4010,6 +4059,7 @@ impl Codegen {
                         debug_assert_eq!(v, cond);
                         Test::Unequal(ne)
                     }
+                    _ if zero_flags.is_some_and(|(v, _)| v == cond) => Test::One(Cond::NE),
                     _ => {
                         let size = size_of(f.value_type(cond));
                         let c = self.reg_for(cond, RAX);
@@ -4108,32 +4158,22 @@ impl Codegen {
                     BinaryOp::Bor => Alu::Or,
                     _ => Alu::Xor,
                 };
-                // `x & c` only compared with 0 next: `test`, which leaves the
-                // flags as the comparison would want them.
+                // `x & y` that only the next instruction reads, from the flags.
                 if op == BinaryOp::Band
                     && !narrow
-                    && let Some(c) = self.konst[y.index()]
+                    && x != y
+                    && self.unread(f, r, true)
+                    && let (x, y) = self.mask_last(f, x, y)
                     // (A constant from a block laid out later is not folded.)
                     && self.konst[x.index()].is_none()
-                    && self.unread(f, r, false)
-                    && let Some((next, _)) = self.next_code(f)
-                    && let InstData::Icmp {
-                        cc: IntCC::Eq | IntCC::Ne,
-                        args: [t, z],
-                    } = *f.inst(next)
-                    && t == r
-                    && self.konst[z.index()] == Some(0)
                 {
-                    let at: Rm = if self.avail == Some(x) {
-                        RAX.into()
-                    } else {
-                        self.place(x)
-                    };
-                    self.asm.test_imm(w, at, c);
-                    self.flags = Some((r, Cond::NE));
-                    self.rax = self.avail;
+                    self.test_bits(f, w, x, y, r);
                     return;
                 }
+                debug_assert!(
+                    [x, y].iter().all(|v| self.uses[v.index()] > 0),
+                    "{r:?} reads a constant dropped by `fold_bit_tests`"
+                );
                 let (d, unread) = self.target(f, r);
                 let (x, y) = if commutes(op) {
                     let (x, y) = self.ordered(d, x, y);
@@ -4292,6 +4332,46 @@ impl Codegen {
                 self.done(r, d, unread);
             }
         }
+    }
+
+    /// The operands of `x & y`, one that is an immediate or a `high_bit` last.
+    fn mask_last(&self, f: &Function, x: Value, y: Value) -> (Value, Value) {
+        let mask = |v: Value| self.konst[v.index()].is_some() || high_bit(f, v).is_some();
+        if mask(x) && !mask(y) { (y, x) } else { (x, y) }
+    }
+
+    /// Sets the flags for `x & y`, the bool `r`. (`fold_bit_tests` counts on
+    /// a `high_bit` not being read here.)
+    fn test_bits(&mut self, f: &Function, w: bool, x: Value, y: Value, r: Value) {
+        let at = |me: &Self, x: Value| -> Rm {
+            if me.avail == Some(x) {
+                RAX.into()
+            } else {
+                me.place(x)
+            }
+        };
+        let mut set = Cond::NE;
+        self.rax = self.avail;
+        if let Some(c) = self.konst[y.index()] {
+            self.asm.test_imm(w, at(self, x), c);
+        } else if let Some(bit) = high_bit(f, y) {
+            self.asm.bt_imm(at(self, x), bit);
+            set = Cond::B;
+        } else {
+            let (x, y) = if self.avail == Some(y) {
+                (y, x)
+            } else {
+                (x, y)
+            };
+            let size = if w { Size::S64 } else { Size::S32 };
+            let y = self.reg_for(y, RCX);
+            let x = self.reg_for(x, RAX);
+            self.asm.test(size, x, y);
+            if x == RAX {
+                self.rax = None;
+            }
+        }
+        self.flags = Some((r, set));
     }
 
     /// Computes `x / y` into `q` and `x % y` into `rem`, those wanted.
@@ -5215,6 +5295,20 @@ impl Codegen {
 enum FoldedAddr {
     Base(Value, i32),
     Sib(Value, Value, u8, i32),
+}
+
+/// Which bit is set in `v`, a constant with only that one set, if it is not an
+/// immediate (`konst`).
+fn high_bit(f: &Function, v: Value) -> Option<u8> {
+    let ValueDef::Result(inst, 0) = f.value_def(v) else {
+        return None;
+    };
+    match *f.inst(inst) {
+        InstData::Iconst { ty: Type::I64, imm } if imm.count_ones() == 1 => {
+            Some(imm.trailing_zeros() as u8).filter(|&b| b >= 31)
+        }
+        _ => None,
+    }
 }
 
 fn is_iadd(f: &Function, v: Value) -> bool {

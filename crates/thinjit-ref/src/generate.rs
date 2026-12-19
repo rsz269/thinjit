@@ -955,7 +955,31 @@ impl Gen<'_> {
             let t = self.rng.pick(&INTS);
             let x = self.value(b, t);
             // One bit of it, or a few, or its sign, in a value of its own.
-            return match self.rng.below(6) {
+            return match self.rng.below(8) {
+                6 => {
+                    let y = self.value(b, t);
+                    b.ins().band(x, y)
+                }
+                // The bit first or last, perhaps used again later, the result
+                // perhaps compared with 0.
+                7 => {
+                    let bit = self.rng.pick(&[0, 20, 30, 31, 32, 33, 47, 62, 63]);
+                    let x = self.value(b, Type::I64);
+                    let m = b.ins().iconst(Type::I64, 1i64 << bit);
+                    if self.rng.below(3) == 0 {
+                        self.push(m);
+                    }
+                    let c = if self.rng.below(2) == 0 {
+                        b.ins().band(x, m)
+                    } else {
+                        b.ins().band(m, x)
+                    };
+                    match self.rng.below(4) {
+                        0 => b.ins().icmp_imm(IntCC::Eq, c, 0),
+                        1 => b.ins().icmp_imm(IntCC::Ne, c, 0),
+                        _ => c,
+                    }
+                }
                 0 => {
                     let bit = self.rng.below(t.bits() as usize);
                     let mask = (1u64 << bit) as i64;

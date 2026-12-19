@@ -769,6 +769,12 @@ impl Asm {
         }
     }
 
+    /// `bt r/m64, bit`: CF is the bit, ZF stays as it was.
+    pub fn bt_imm(&mut self, a: Rm, bit: u8) {
+        self.op(0, true, false, &[0x0f, 0xba], 4, a);
+        self.byte(bit);
+    }
+
     /// `mov r/m, imm` of the size, the immediate truncated to it (for 64 bits,
     /// sign-extended from 32).
     pub fn mov_imm_sized(&mut self, size: Size, dst: impl Into<Rm>, imm: i32) {
@@ -1021,6 +1027,14 @@ mod tests {
     // Expected bytes from GNU as (Intel syntax).
     #[test]
     fn encodings() {
+        assert_eq!(
+            enc(|a| a.bt_imm(R10.into(), 62)),
+            [0x49, 0x0f, 0xba, 0xe2, 0x3e]
+        );
+        assert_eq!(
+            enc(|a| a.bt_imm(mem(RSP, 8).into(), 33)),
+            [0x48, 0x0f, 0xba, 0x64, 0x24, 0x08, 0x21]
+        );
         assert_eq!(
             enc(|a| a.load64(RAX, mem(RBP, -8))),
             [0x48, 0x8b, 0x45, 0xf8]

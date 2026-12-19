@@ -5721,6 +5721,100 @@ fn slots_outlive_the_registers_that_held_the_same() {
     }
 }
 
+/// A bit of a constant, where the other constant is an immediate.
+#[test]
+fn bits_tested_of_constants() {
+    let mut m = Module::new();
+    for (x, y) in [
+        (5, 1i64 << 40),
+        (-1, 1 << 40),
+        (1 << 40, 1 << 40),
+        (1 << 41, 1 << 40),
+    ] {
+        for swap in [false, true] {
+            let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+                let (kx, ky) = (b.ins().iconst(I64, x), b.ins().iconst(I64, y));
+                let c = if swap {
+                    b.ins().band(ky, kx)
+                } else {
+                    b.ins().band(kx, ky)
+                };
+                let r = b.ins().select(c, p[0], p[1]);
+                b.ins().return_(&[r]);
+            });
+            assert_eq!(
+                (x, y, swap, f(3, 4)),
+                (x, y, swap, if x & y != 0 { 3 } else { 4 })
+            );
+        }
+    }
+}
+
+/// `x & y` read by a branch, a `select` or a comparison with 0: no bool, and a
+/// single bit is no constant either, unless it is used again.
+#[test]
+fn bits_tested_for_the_next_instruction() {
+    let mut jm = Module::new();
+    for user in 0..6 {
+        for (swap, again) in [(false, false), (true, false), (false, true)] {
+            for bit in (0..65).map(|k| if k == 64 { None } else { Some(k) }) {
+                let f = jit!(&mut jm, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+                    let m = match bit {
+                        Some(k) => b.ins().iconst(I64, 1i64 << k),
+                        None => p[1],
+                    };
+                    let c = if swap {
+                        b.ins().band(m, p[0])
+                    } else {
+                        b.ins().band(p[0], m)
+                    };
+                    let c = match user {
+                        0 | 1 => c,
+                        2 | 3 => b.ins().icmp_imm(IntCC::Eq, c, 0),
+                        _ => b.ins().icmp_imm(IntCC::Ne, c, 0),
+                    };
+                    let r = if user % 2 == 0 {
+                        let (one, two) = (b.create_block(), b.create_block());
+                        let end = b.create_block();
+                        let r = b.append_block_param(end, I64);
+                        b.ins().brif(c, one, &[], two, &[]);
+                        for (at, k) in [(one, 7), (two, 9)] {
+                            b.switch_to_block(at);
+                            let k = b.ins().iconst(I64, k);
+                            b.ins().jump(end, &[k]);
+                        }
+                        b.switch_to_block(end);
+                        r
+                    } else {
+                        let (k7, k9) = (b.ins().iconst(I64, 7), b.ins().iconst(I64, 9));
+                        b.ins().select(c, k7, k9)
+                    };
+                    let r = if again { b.ins().bxor(r, m) } else { r };
+                    b.ins().return_(&[r]);
+                });
+                let mut xs = vec![0, -1, i64::MIN, i64::MAX, 0x5555_5555_5555_5555];
+                xs.extend((0..64).map(|k| 1i64 << k));
+                for x in xs {
+                    for y in [0, 1, -1, 1 << 40] {
+                        let m = bit.map_or(y, |k| 1 << k);
+                        let set = if (2..4).contains(&user) {
+                            x & m == 0
+                        } else {
+                            x & m != 0
+                        };
+                        let want = if set { 7 } else { 9 } ^ if again { m } else { 0 };
+                        let got = f(x, y);
+                        assert_eq!(
+                            (user, swap, again, bit, x, y, got),
+                            (user, swap, again, bit, x, y, want)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A loop's next values made from its parameters in every operand position, in
 /// a loop tested first and one tested last.
 #[test]
