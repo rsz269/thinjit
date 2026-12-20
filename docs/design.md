@@ -762,6 +762,29 @@ How much some ideas could save at most, in instructions of the whole run:
 
 None is worth building for the average. Single benchmarks have more: the `and` before a `test` is 4.6% of `collatz`, whose hot loop written by hand without it takes 0.97× the cycles. The same loop with its variables in registers takes 0.86×, but the host tried that and gained nothing over all its benchmarks.
 
+### x86-64: compiling the host's functions faster (2026-12-20)
+
+The benchmark for compile time compiles one function thousands of times, so caches and branch predictors know it. The host compiles each function once. All 278 functions the host compiles in its 65 benchmarks (210,884 IR instructions) were therefore captured and replayed, each compiled once per round. They cost about 400 cycles per IR instruction. They also have many more calls, blocks and variables than the benchmark's functions, and the profile showed costs the benchmark hides: 11% went to binary searches in lists of calls, and 7% to the liveness of variables.
+
+Each change against the one before it, over all the functions. The code made is the same to the byte, there and for 30,000 random functions:
+
+| Change | Cycles | Instructions | Kept |
+|---|---:|---:|---|
+| A pinned call's own step counted where the call is met, not asked of every instruction | 0.992 | 0.993 | yes |
+| Positions kept in the lists of `try_call`s and clobbers while placing values, which come in order, instead of three binary searches for each value | 0.954 | 0.948 | yes |
+| The last reader looked at first for whether a value lives on after a call; another round of variable liveness only if a block that is branched back to changed; loops looked up only for blocks that are branched back to | 0.987 | 0.988 | yes |
+| What is known of each value (uses, hints, join) in one record | 0.987 | 0.985 | yes |
+| Each value's slot and register in that record too | 1.003 | 0.997 | no |
+| Each block's successors kept in a list | 0.998 | 1.017 | no |
+| Instructions put together in a 64-bit word instead of an array of bytes | 1.009 | 1.016 | no |
+| Variable liveness checked only at the branches back, after each round | 0.998 | 1.003 | no |
+
+Together 0.922 in cycles and 0.915 in instructions. The benchmark, whose functions have few calls, shows no change (1.005).
+
+The work on loops (2026-12-18 and 2026-12-19) had cost 11–15% on the benchmark, but only 6% on the host's functions. They now compile in 0.980 of the cycles they took before it.
+
+AArch64 makes one of these binary searches too. It has not been changed: the board to measure it on was not at hand.
+
 ### Against current Cranelift (2026-12-13)
 
 `thinjit-ref` is built against Cranelift 0.138.1, the latest release, and `compare` also runs Cranelift with `regalloc_algorithm=single_pass`, its register allocator for compile speed ("1pass" below). Cranelift `main` (0.140.0-dev, wasmtime `b3e41b6`) was built in a separate worktree; it needed no change to the translation. The differential test passes 20,000 cases against both, with Cranelift's verifier on (`THINJIT_REF_VERIFY=1`) and off.

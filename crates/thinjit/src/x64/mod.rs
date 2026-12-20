@@ -173,15 +173,9 @@ pub struct Codegen {
     no_rbp: bool,
     /// Each value's slot, as an offset from `rbp`.
     disp: Vec<i32>,
-    /// Each value's positions and interval, together so that a value's are
+    /// What is known of each value, together so that a value's is
     /// in one cache line.
     span: Vec<Span>,
-    /// How many operands each value is, not counting those of instructions
-    /// that make no code because nothing uses their result (`drop_unused`).
-    /// A value with no uses has no place.
-    uses: Vec<u32>,
-    /// Values whose place must be a slot: arguments of a `try_call`'s edges.
-    slot_only: Vec<bool>,
     /// The position of each block's first instruction.
     block_start: Vec<u32>,
     /// The ranges of positions loops cover, merged where they overlap.
@@ -347,23 +341,14 @@ pub struct Codegen {
     /// Scratch for `var_liveness`: each block's reads before writes, and
     /// writes.
     var_block: Vec<(u8, u8)>,
-    /// For each block parameter, the argument a branch to its block passes
-    /// (the first branch, in layout order), or `UNSEEN`.
-    hint: Vec<u32>,
     /// The values computed in the place of the block parameter they are passed
     /// for at the end of their block, and that parameter (`join_params`).
     joined: Vec<(Value, Value)>,
     /// The blocks with a branch to one whose parameters have been met before;
     /// twice if they have two.
     join_blocks: Vec<Block>,
-    /// Per value: its index in `joined` plus 1, or 0. Not filled if `joined`
-    /// is empty.
-    join_of: Vec<u32>,
     /// Scratch for `drop_joins`.
     joins_bad: Vec<usize>,
-    /// For a value passed as integer argument 0, 1, 4, or 5 of a call: the
-    /// index in `REGS` (`rdi`/`rsi`/`r8`/`r9`) and the call's position.
-    arg_hint: Vec<(u8, u32)>,
 }
 
 /// The bits of `var_bit` for variables in `xmm` registers.
@@ -719,14 +704,11 @@ impl Codegen {
             Span {
                 home: UNSEEN,
                 first: UNSEEN,
+                hint: UNSEEN,
+                arg_hint: (NO_REG, 0),
                 ..Span::default()
             },
         );
-        self.slot_only.clear();
-        self.slot_only.resize(n, false);
-        self.uses.clear();
-        self.uses.resize(n, 0);
-        let uses = &mut self.uses[..];
         self.calls.clear();
         self.call_sites.clear();
         self.try_calls.clear();
@@ -744,6 +726,10 @@ impl Codegen {
             if f.pins_lost(conv, args).contains(&true) {
                 pin_calls.push(b);
             }
+            // Made in its register by the call (`Function::pinned_step`): the
+            // call will count it as used, which it is not.
+            let made = conv == CallConv::Pinned && f.pinned_step(args).is_some_and(|k| k != 0);
+            made.then(|| f.list(args)[1])
         };
         self.clobbers.clear();
         self.rdx_clobbers.clear();
@@ -758,14 +744,8 @@ impl Codegen {
         self.compared = None;
         let bit_tests = &mut self.bit_tests;
         let addr_insts = &mut self.addr_insts;
-        self.hint.clear();
-        self.hint.resize(n, UNSEEN);
-        self.arg_hint.clear();
-        self.arg_hint.resize(n, (NO_REG, 0));
         let (slot_loads, slot_stores) = (&mut self.slot_loads, &mut self.slot_stores);
         let call_insts = &mut self.call_insts;
-        let hint = &mut self.hint[..];
-        let arg_hint = &mut self.arg_hint[..];
         self.block_start.clear();
         self.block_start.resize(f.num_blocks(), UNSEEN);
         let (konst, span) = (&mut self.konst, &mut self.span[..]);
@@ -779,13 +759,12 @@ impl Codegen {
         let order = &mut self.order;
         let clobbers = &mut self.clobbers;
         let rdx_clobbers = &mut self.rdx_clobbers;
-        let (calls, call_sites, try_calls, loops, block_start, slot_only) = (
+        let (calls, call_sites, try_calls, loops, block_start) = (
             &mut self.calls,
             &mut self.call_sites,
             &mut self.try_calls,
             &mut self.loops,
             &mut self.block_start[..],
-            &mut self.slot_only[..],
         );
         // Where a value is met, numbering instructions in layout order: the
         // first and the last time make its interval.
@@ -793,10 +772,11 @@ impl Codegen {
         // It leaves out constants met first at their definition (`konst`):
         // they get neither a register nor a slot. `here` is the block, or
         // `SHARED` for a block parameter. Gives whether it was met before.
-        let mut at = |v: Value, ord: u32, here: u32, konst: bool, write: bool| {
+        let mut at = |span: &mut [Span], v: Value, ord: u32, here: u32, konst: bool, as_: Met| {
             let k = v.index();
             let s = &mut span[k];
-            if write {
+            s.uses = s.uses.wrapping_add(u32::from(as_ == Met::Read));
+            if as_ == Met::Written {
                 if s.last != s.wrote {
                     s.read = s.last;
                 }
@@ -859,7 +839,7 @@ impl Codegen {
             // Block parameters are written by the branches to the block, and
             // live from the start of the block.
             for &p in f.block_params(b) {
-                at(p, ord, SHARED, false, false);
+                at(span, p, ord, SHARED, false, Met::Made);
             }
             ord += 1;
             for (inst_pos, &inst) in f.block_insts(b).iter().enumerate() {
@@ -929,8 +909,11 @@ impl Codegen {
                         if conv.is_internal() {
                             try_calls.push(ord);
                         }
-                        internal_call(conv, b, args);
-                        record_arg_hints(f, (args, conv), None, ord, arg_hint);
+                        if let Some(v) = internal_call(conv, b, args) {
+                            let uses = &mut span[v.index()].uses;
+                            *uses = uses.wrapping_sub(1);
+                        }
+                        record_arg_hints(f, (args, conv), None, ord, span);
                     }
                     InstData::CallIndirect { sig, callee, args } => {
                         calls.push(ord);
@@ -941,21 +924,27 @@ impl Codegen {
                         if conv.is_internal() {
                             try_calls.push(ord);
                         }
-                        internal_call(conv, b, args);
-                        record_arg_hints(f, (args, conv), Some(callee), ord, arg_hint);
+                        if let Some(v) = internal_call(conv, b, args) {
+                            let uses = &mut span[v.index()].uses;
+                            *uses = uses.wrapping_sub(1);
+                        }
+                        record_arg_hints(f, (args, conv), Some(callee), ord, span);
                     }
                     InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } => clobbers.push(ord),
                     InstData::TryCall { func, args, dests } => {
                         try_calls.push(ord);
                         clobbers.push(ord);
                         let conv = f.func_ref(func).sig.call_conv;
-                        internal_call(conv, b, args);
-                        record_arg_hints(f, (args, conv), None, ord, arg_hint);
+                        if let Some(v) = internal_call(conv, b, args) {
+                            let uses = &mut span[v.index()].uses;
+                            *uses = uses.wrapping_sub(1);
+                        }
+                        record_arg_hints(f, (args, conv), None, ord, span);
                         let TryDestsData { normal, pad } = f.try_dests(dests);
                         // Read after the call or at the landing pad, where no
                         // register is left.
                         for &v in f.list(normal.args).iter().chain(f.list(pad.args)) {
-                            slot_only[v.index()] = true;
+                            span[v.index()].slot_only = true;
                         }
                     }
                     InstData::TryCallIndirect {
@@ -967,11 +956,14 @@ impl Codegen {
                         try_calls.push(ord);
                         clobbers.push(ord);
                         let conv = f.sig_ref(sig).call_conv;
-                        internal_call(conv, b, args);
-                        record_arg_hints(f, (args, conv), Some(callee), ord, arg_hint);
+                        if let Some(v) = internal_call(conv, b, args) {
+                            let uses = &mut span[v.index()].uses;
+                            *uses = uses.wrapping_sub(1);
+                        }
+                        record_arg_hints(f, (args, conv), Some(callee), ord, span);
                         let TryDestsData { normal, pad } = f.try_dests(dests);
                         for &v in f.list(normal.args).iter().chain(f.list(pad.args)) {
-                            slot_only[v.index()] = true;
+                            span[v.index()].slot_only = true;
                         }
                     }
                     InstData::Load { addr, offset, .. } => {
@@ -979,7 +971,7 @@ impl Codegen {
                             // Folded directly into `[rbp + disp]` at emission;
                             // `addr` is not read by this load.
                             for &r in f.inst_results(inst) {
-                                at(r, ord, here, konst[r.index()].is_some(), false);
+                                at(span, r, ord, here, konst[r.index()].is_some(), Met::Made);
                             }
                             ord += 1;
                             continue;
@@ -996,8 +988,7 @@ impl Codegen {
                         ..
                     } => {
                         if stack_addr_fold(f, addr, offset).is_some() {
-                            at(value, ord, here, false, false);
-                            uses[value.index()] += 1;
+                            at(span, value, ord, here, false, Met::Read);
                             ord += 1;
                             continue;
                         }
@@ -1009,17 +1000,10 @@ impl Codegen {
                     _ => {}
                 }
                 for_each_operand(f, inst, |v| {
-                    at(v, ord, here, false, false);
-                    uses[v.index()] += 1;
+                    at(span, v, ord, here, false, Met::Read);
                 });
-                // Made in its register by the call (`Function::pinned_step`).
-                if let Some((CallConv::Pinned, args)) = call_of(f, inst)
-                    && f.pinned_step(args).is_some_and(|k| k != 0)
-                {
-                    uses[f.list(args)[1].index()] -= 1;
-                }
                 for &r in f.inst_results(inst) {
-                    at(r, ord, here, konst[r.index()].is_some(), false);
+                    at(span, r, ord, here, konst[r.index()].is_some(), Met::Made);
                 }
                 ord += 1;
             }
@@ -1044,11 +1028,12 @@ impl Codegen {
                 let reached = f.is_entry(b) || entered[b.index()].reach & 1 != 0;
                 for_each_target(f, inst, |c| {
                     for (n, &p) in f.block_params(c.block).iter().enumerate() {
-                        if at(p, ord, SHARED, false, true) && n == 0 {
+                        if at(span, p, ord, SHARED, false, Met::Written) && n == 0 {
                             join_blocks.push(b);
                         }
-                        if hints && hint[p.index()] == UNSEEN {
-                            hint[p.index()] = f.list(c.args)[n].index() as u32;
+                        let hint = &mut span[p.index()].hint;
+                        if hints && *hint == UNSEEN {
+                            *hint = f.list(c.args)[n].index() as u32;
                         }
                     }
                     let edges = &mut entered[c.block.index()];
@@ -1132,14 +1117,14 @@ impl Codegen {
                 } => t == r && self.konst[z.index()] == Some(0),
                 _ => false,
             });
-            let y = if op == BinaryOp::Band && in_flags && self.uses[r.index()] == 1 {
+            let y = if op == BinaryOp::Band && in_flags && self.span[r.index()].uses == 1 {
                 high_bit(f, y).is_some().then_some(y)
             } else {
                 self.changed_bit(f, op, x, y).map(|(_, y, ..)| y)
             };
             if let Some(y) = y {
-                self.uses[y.index()] -= 1;
-                if self.uses[y.index()] == 0
+                self.span[y.index()].uses -= 1;
+                if self.span[y.index()].uses == 0
                     && let ValueDef::Result(c, 0) = f.value_def(y)
                 {
                     self.no_code[c.index()] = true;
@@ -1331,7 +1316,7 @@ impl Codegen {
                             let ord = bs + 1 + pos as u32;
                             self.fwd_load[inst.index()] = v.index() as u32;
                             self.slot_fwd[k] += 1;
-                            self.uses[v.index()] += 1;
+                            self.span[v.index()].uses += 1;
                             self.span[v.index()].reach(ord);
                             if self.span[v.index()].home != b.index() as u32 {
                                 self.span[v.index()].home = SHARED;
@@ -1378,7 +1363,7 @@ impl Codegen {
                 InstData::Load { addr, .. } | InstData::Store { addr, .. } => addr,
                 _ => continue,
             };
-            if self.uses[addr.index()] == 0
+            if self.span[addr.index()].uses == 0
                 || self.span[addr.index()].home >= SHARED
                 || self.span[addr.index()].first >= mem_ord
                 || self.konst[addr.index()].is_some()
@@ -1407,7 +1392,7 @@ impl Codegen {
                 _ => None,
             } {
                 let last = self.span[addr.index()].last;
-                let mut left = self.uses[addr.index()];
+                let mut left = self.span[addr.index()].uses;
                 for &(i, o) in &self.addr_insts[n..] {
                     if o > last {
                         break;
@@ -1427,12 +1412,12 @@ impl Codegen {
                 }
                 if left == 0 {
                     self.no_code[ai.index()] = true;
-                    self.uses[addr.index()] = 0;
+                    self.span[addr.index()].uses = 0;
                     self.span[base.index()].reach(last);
                 }
                 continue;
             }
-            if self.uses[addr.index()] != 1 {
+            if self.span[addr.index()].uses != 1 {
                 continue;
             }
             if self.konst[a.index()].is_some() || self.konst[b.index()].is_some() {
@@ -1440,7 +1425,7 @@ impl Codegen {
             }
             // Case 2: `base + (idx << 1|2|3)` or `base + idx` into `[base + idx*scale + offset]`.
             let scaled = |v: Value| -> Option<(Inst, Value)> {
-                if self.uses[v.index()] != 1
+                if self.span[v.index()].uses != 1
                     || self.span[v.index()].home >= SHARED
                     || self.konst[v.index()].is_some()
                 {
@@ -1463,10 +1448,10 @@ impl Codegen {
                 (a, b, None)
             };
             self.no_code[ai.index()] = true;
-            self.uses[addr.index()] = 0;
+            self.span[addr.index()].uses = 0;
             if let Some((sv, si)) = scale_inst {
                 self.no_code[si.index()] = true;
-                self.uses[sv.index()] = 0;
+                self.span[sv.index()].uses = 0;
             }
             self.span[base.index()].reach(mem_ord);
             self.span[idx.index()].reach(mem_ord);
@@ -1500,7 +1485,7 @@ impl Codegen {
         if any {
             for &(_, slot, value) in &self.slot_stores {
                 if self.unread[slot as usize] == 2 {
-                    self.uses[value.index()] -= 1;
+                    self.span[value.index()].uses -= 1;
                 }
             }
             for u in &mut self.unread {
@@ -1514,7 +1499,7 @@ impl Codegen {
     /// code where they do nothing else.
     fn drop_unused_values(&mut self, f: &Function) {
         for &v in self.order.iter().rev() {
-            if self.uses[v as usize] != 0 {
+            if self.span[v as usize].uses != 0 {
                 continue;
             }
             let ValueDef::Result(inst, 0) = f.value_def(Value::new(v as usize)) else {
@@ -1541,7 +1526,7 @@ impl Codegen {
                     op,
                     BinaryOp::Sdiv | BinaryOp::Srem | BinaryOp::Udiv | BinaryOp::Urem
                 ),
-                InstData::Overflow { .. } => self.uses[f.inst_results(inst)[1].index()] == 0,
+                InstData::Overflow { .. } => self.span[f.inst_results(inst)[1].index()].uses == 0,
                 // Memory the front end promises is there.
                 InstData::Load { notrap, .. } => notrap,
                 _ => false,
@@ -1558,8 +1543,8 @@ impl Codegen {
                 {
                     continue;
                 }
-                let uses = &mut self.uses;
-                for_each_operand(f, inst, |x| uses[x.index()] -= 1);
+                let span = &mut self.span;
+                for_each_operand(f, inst, |x| span[x.index()].uses -= 1);
             }
         }
     }
@@ -1577,7 +1562,7 @@ impl Codegen {
         for &(inst, v, slot, ord) in &self.slot_loads {
             let (g, x) = (self.var_reg[slot as usize], self.var_xreg[slot as usize]);
             let Span { last, home, .. } = self.span[v.index()];
-            if g == x || home >= SHARED || self.slot_only[v.index()] {
+            if g == x || home >= SHARED || self.span[v.index()].slot_only {
                 continue;
             }
             let after = self.slot_stores.partition_point(|&(at, ..)| at <= ord);
@@ -1611,7 +1596,7 @@ impl Codegen {
         for i in 0..self.slot_stores.len() {
             let (at, slot, v) = self.slot_stores[i];
             let (g, x) = (self.var_reg[slot as usize], self.var_xreg[slot as usize]);
-            if g == x || self.konst[v.index()].is_some() || self.slot_only[v.index()] {
+            if g == x || self.konst[v.index()].is_some() || self.span[v.index()].slot_only {
                 continue;
             }
             let Span {
@@ -1678,8 +1663,6 @@ impl Codegen {
         if !self.dom_order || self.join_blocks.is_empty() {
             return;
         }
-        self.join_of.clear();
-        self.join_of.resize(f.num_values(), 0);
         for n in 0..self.join_blocks.len() {
             let b = self.join_blocks[n];
             if n > 0 && self.join_blocks[n - 1] == b {
@@ -1718,8 +1701,8 @@ impl Codegen {
                     let sp = &self.span[p.index()];
                     // (Without code: a load that is in its variable's register.)
                     if self.no_code[def.index()]
-                        || self.join_of[v.index()] != 0
-                        || self.uses[p.index()] == 0
+                        || self.span[v.index()].join != 0
+                        || self.span[p.index()].uses == 0
                         // The parameter has its place to itself all along.
                         || sp.lo >= sv.first
                         || sp.hi < sv.last
@@ -1755,7 +1738,7 @@ impl Codegen {
                         continue;
                     }
                     self.joined.push((v, p));
-                    self.join_of[v.index()] = self.joined.len() as u32;
+                    self.span[v.index()].join = self.joined.len() as u32;
                 }
             }
             if first != u32::MAX {
@@ -1785,7 +1768,7 @@ impl Codegen {
     fn drop_joins(&mut self, f: &Function, b: Block, from: usize, first: u32) {
         // For the reads, the parameters have their joins too.
         for (k, &(_, p)) in self.joined.iter().enumerate().skip(from) {
-            self.join_of[p.index()] = k as u32 + 1;
+            self.span[p.index()].join = k as u32 + 1;
         }
         let mut bad = std::mem::take(&mut self.joins_bad);
         bad.clear();
@@ -1797,7 +1780,7 @@ impl Codegen {
             }
             let ord = start + k as u32;
             let mut read = |x: Value| {
-                let k = self.join_of[x.index()];
+                let k = self.span[x.index()].join;
                 if k as usize > from {
                     let (v, p) = self.joined[k as usize - 1];
                     if p == x && ord > self.span[v.index()].first {
@@ -1818,11 +1801,11 @@ impl Codegen {
             }
         }
         for &(_, p) in &self.joined[from..] {
-            self.join_of[p.index()] = 0;
+            self.span[p.index()].join = 0;
         }
         // (A value may itself be a parameter's, but is never a parameter.)
         for &k in &bad {
-            self.join_of[self.joined[k].0.index()] = 0;
+            self.span[self.joined[k].0.index()].join = 0;
         }
         self.joins_bad = bad;
     }
@@ -1848,7 +1831,7 @@ impl Codegen {
     fn dying<R>(&self, f: &Function, v: Value, reg: impl Fn(Value) -> Option<R>) -> Option<R> {
         let inst = match f.value_def(v) {
             ValueDef::Param(..) => {
-                let x = self.hint[v.index()];
+                let x = self.span[v.index()].hint;
                 return (x != UNSEEN).then(|| reg(Value::new(x as usize))).flatten();
             }
             ValueDef::Result(inst, 0) => inst,
@@ -2034,7 +2017,7 @@ impl Codegen {
         self.pinned_kept = f.signature.call_conv == CallConv::Pinned;
         self.pinned = f.pinned_values().map(|p| {
             p.filter(|&p| {
-                f.value_type(p).is_int() && (self.pinned_kept || self.uses[p.index()] > 0)
+                f.value_type(p).is_int() && (self.pinned_kept || self.span[p.index()].uses > 0)
             })
         });
         for (k, p) in self.pinned.into_iter().enumerate() {
@@ -2050,6 +2033,9 @@ impl Codegen {
         // The first call after the current value's start, as values come in
         // the order of their starts.
         let mut next_call = 0;
+        // Likewise the first of `try_calls` and `clobbers` after it, and the
+        // first of `rdx_clobbers` at it or after.
+        let (mut next_try, mut next_clobber, mut next_rdx) = (0, 0, 0);
         let mut unplaced = std::mem::take(&mut self.unplaced);
         unplaced.clear();
         self.evicted.clear();
@@ -2070,14 +2056,14 @@ impl Codegen {
             // It goes where its parameter is, which comes before it: if that
             // is a register. (A value in a slot would be read back from it.)
             if !self.joined.is_empty()
-                && let join = self.join_of[v.index()]
+                && let join = self.span[v.index()].join
                 && join != 0
             {
                 let p = self.joined[join as usize - 1].1;
                 if self.reg[p.index()] != NO_REG || self.xreg[p.index()] != NO_REG {
                     continue;
                 }
-                self.join_of[v.index()] = 0;
+                self.span[v.index()].join = 0;
             }
             // The frame pointer is in its own register throughout.
             if let ValueDef::Result(i, _) = f.value_def(v) {
@@ -2095,7 +2081,7 @@ impl Codegen {
             }
             // Never used, a constant, or already in a register: the pinned
             // parameter, and what `alias_variables` placed.
-            if self.uses[v.index()] == 0
+            if self.span[v.index()].uses == 0
                 || self.konst[v.index()].is_some()
                 || self.reg[v.index()] != NO_REG
                 || self.xreg[v.index()] != NO_REG
@@ -2120,18 +2106,32 @@ impl Codegen {
             while self.calls.get(next_call).is_some_and(|&c| c <= lo) {
                 next_call += 1;
             }
+            while self.try_calls.get(next_try).is_some_and(|&c| c <= lo) {
+                next_try += 1;
+            }
+            while self.clobbers.get(next_clobber).is_some_and(|&c| c <= lo) {
+                next_clobber += 1;
+            }
+            while self.rdx_clobbers.get(next_rdx).is_some_and(|&c| c < lo) {
+                next_rdx += 1;
+            }
             let mut crosses = self.calls.get(next_call).is_some_and(|&c| c < hi);
-            let mut crosses_try = !self.try_calls.is_empty() && inside(&self.try_calls, lo, hi);
+            let mut crosses_try = self.try_calls.get(next_try).is_some_and(|&c| c < hi);
+            let clobber = self.clobbers.get(next_clobber).copied().unwrap_or(UNSEEN);
+            let rdx_clobbered = self.rdx_clobbers.get(next_rdx).is_some_and(|&c| c <= hi);
             // The interval may hold calls on ways where the value is not
             // needed any more. (Not a `try_call`: it is not in `calls`.)
             if crosses
-                && !self.slot_only[v.index()]
+                && !self.span[v.index()].slot_only
                 && !self.live_across_calls(f, v, next_call, (lo, hi))
             {
                 crosses = false;
                 crosses_try = crosses_try && self.holds_try_call(lo, hi);
             }
-            if self.slot_only[v.index()] || crosses_try || f.value_type(v) == Type::F64 && crosses {
+            if self.span[v.index()].slot_only
+                || crosses_try
+                || f.value_type(v) == Type::F64 && crosses
+            {
                 unplaced.push(v.index() as u32);
                 continue;
             }
@@ -2194,9 +2194,9 @@ impl Codegen {
             // where `rdx_clobbers` meets the interval.
             let allowed: u16 = if crosses {
                 CALLEE_SAVED_BITS
-            } else if inside(&self.clobbers, lo, hi.saturating_add(1)) || entry_param(v) {
+            } else if clobber <= hi || entry_param(v) {
                 0x7f
-            } else if meets(&self.rdx_clobbers, lo, hi) {
+            } else if rdx_clobbered {
                 0x7ff
             } else {
                 0xfff
@@ -2213,12 +2213,12 @@ impl Codegen {
             } else {
                 None
             };
-            let (hint_r, hint_ord) = self.arg_hint[v.index()];
+            let (hint_r, hint_ord) = self.span[v.index()].arg_hint;
             let call_arg_reg = if hint_r != NO_REG
                 && hint_ord == hi
                 && !crosses
-                && !inside(&self.clobbers, lo, hi)
-                && (hint_r != 11 || !meets(&self.rdx_clobbers, lo, hi))
+                && clobber >= hi
+                && (hint_r != 11 || !rdx_clobbered)
                 && !entry_param(v)
                 && free & (1 << hint_r) != 0
             {
@@ -2325,7 +2325,7 @@ impl Codegen {
         self.unplaced = unplaced;
         // The parameter may have lost its register since.
         for &(v, p) in &self.joined {
-            if self.join_of[v.index()] != 0 {
+            if self.span[v.index()].join != 0 {
                 self.reg[v.index()] = self.reg[p.index()];
                 self.xreg[v.index()] = self.xreg[p.index()];
                 self.disp[v.index()] = self.disp[p.index()];
@@ -2388,6 +2388,18 @@ impl Codegen {
     ) -> bool {
         let def = f.value_def(v);
         let insts = f.block_insts(call_block);
+        // Mostly its last use, where its interval ends, is in this block.
+        let last = self.span[v.index()].last as usize;
+        let first = self.block_start[call_block.index()] as usize + 1;
+        if last > first + call_pos
+            && let Some(&inst) = insts.get(last - first)
+        {
+            let mut used = false;
+            for_each_operand(f, inst, |op| used |= op == v);
+            if used {
+                return true;
+            }
+        }
         let tail = &insts[call_pos + 1..];
         if tail.len() as u32 > *budget {
             return true;
@@ -2473,7 +2485,7 @@ impl Codegen {
     /// Spill priority weight for eviction when no register is free: higher
     /// means more valuable to keep in a register.
     fn spill_weight(&self, v: Value) -> u32 {
-        let uses = self.uses[v.index()].min(64);
+        let uses = self.span[v.index()].uses.min(64);
         if self.loops.is_empty() {
             return uses;
         }
@@ -2522,7 +2534,7 @@ impl Codegen {
         match self.xreg_of(v) {
             Some(r) if r != x => self.asm.movaps(r, x),
             Some(_) => {}
-            None if self.uses[v.index()] == 0 => {}
+            None if self.span[v.index()].uses == 0 => {}
             None => self.asm.movsd_store(slot!(self, v), x),
         }
     }
@@ -2534,7 +2546,7 @@ impl Codegen {
             Some(g) => self.asm.mov_load(Size::S64, g, src),
             None => match self.xreg_of(v) {
                 Some(x) => self.asm.movq_to_xmm(x, src),
-                None if self.uses[v.index()] == 0 => {}
+                None if self.span[v.index()].uses == 0 => {}
                 None => self.asm.store64(slot!(self, v), src),
             },
         }
@@ -2583,7 +2595,7 @@ impl Codegen {
     /// in `rax`, though it has a register: the function returns it next, or
     /// returns next what the next instruction makes of it, read from `rax`.
     fn to_return(&self, f: &Function, r: Value) -> bool {
-        if self.uses[r.index()] != 1 {
+        if self.span[r.index()].uses != 1 {
             return false;
         }
         let Some((next, _)) = self.next_code(f) else {
@@ -2794,7 +2806,7 @@ impl Codegen {
     /// branch with different flags.
     #[inline(always)]
     fn branch_past_jump(&self, f: &Function, r: Value, next: Option<Block>) -> Option<Inst> {
-        if self.span[r.index()].home != SHARED || self.uses[r.index()] != 1 {
+        if self.span[r.index()].home != SHARED || self.span[r.index()].uses != 1 {
             return None;
         }
         self.jump_to_branch(f, r, next)
@@ -2847,7 +2859,10 @@ impl Codegen {
 
     /// `reg` = all 64 bits of `v` (as its slot holds them).
     fn ld(&mut self, reg: Gpr, v: Value) {
-        debug_assert!(self.uses[v.index()] > 0, "{v:?} was dropped, but is read");
+        debug_assert!(
+            self.span[v.index()].uses > 0,
+            "{v:?} was dropped, but is read"
+        );
         match self.konst[v.index()] {
             Some(c) => self.asm.mov_imm32(true, reg, c),
             None if self.avail == Some(v) => {
@@ -3132,6 +3147,10 @@ impl Codegen {
     /// Whether a loop with no other loop in it starts at `block`, by the
     /// layout: one a later block, or itself, jumps back to.
     fn heads_innermost_loop(&self, block: Block) -> bool {
+        let edges = &self.entered[block.index()];
+        if !edges.back_jump && !edges.back_branch {
+            return false;
+        }
         let start = self.block_start[block.index()];
         // Sorted, so the last one from `start` is the longest, and the next
         // starts first of those after it.
@@ -3203,7 +3222,10 @@ impl Codegen {
                 let live = gen_ | (live & !kill);
                 if live != self.var_live_in[b.index()] {
                     self.var_live_in[b.index()] = live;
-                    changed = true;
+                    // The blocks before it are still to come, so only a branch
+                    // back to it needs another round.
+                    let edges = &self.entered[b.index()];
+                    changed |= edges.back_jump || edges.back_branch;
                 }
             }
             if !changed {
@@ -3680,7 +3702,7 @@ impl Codegen {
                 let r = result();
                 if access == Type::I8
                     && !signed
-                    && self.uses[r.index()] == 1
+                    && self.span[r.index()].uses == 1
                     && let Some((next, _)) = self.next_code(f)
                     && matches!(f.inst(next), InstData::Brif { cond, .. } if *cond == r)
                 {
@@ -3690,7 +3712,7 @@ impl Codegen {
                     self.rax = self.avail;
                     return Ok(());
                 }
-                if access == ty && self.uses[r.index()] == 1 && self.fold_load(f, ty, r, m) {
+                if access == ty && self.span[r.index()].uses == 1 && self.fold_load(f, ty, r, m) {
                     return Ok(());
                 }
                 if let Some(x) = self.xreg_of(r) {
@@ -3954,7 +3976,7 @@ impl Codegen {
                 let id = f.func_ref(func).id;
                 let near = self.near.get(id.index()).copied().unwrap_or(false);
                 if near
-                    && self.uses[r.index()] == 1
+                    && self.span[r.index()].uses == 1
                     && let Some((brif, _)) = self.next_code(f)
                     && let InstData::Brif {
                         cond,
@@ -4205,7 +4227,7 @@ impl Codegen {
                     return;
                 }
                 debug_assert!(
-                    [x, y].iter().all(|v| self.uses[v.index()] > 0),
+                    [x, y].iter().all(|v| self.span[v.index()].uses > 0),
                     "{r:?} reads a constant dropped by `fold_bit_tests`"
                 );
                 let (d, unread) = self.target(f, r);
@@ -4400,7 +4422,7 @@ impl Codegen {
         let (Some(m), None) = (self.konst[y.index()], self.konst[x.index()]) else {
             return false;
         };
-        if self.uses[r.index()] != 1 {
+        if self.span[r.index()].uses != 1 {
             return false;
         }
         let Some((next, _)) = self.next_code(f) else {
@@ -4796,7 +4818,7 @@ impl Codegen {
                     return false;
                 };
                 // (With no use left, it is a bit that `test_bits` tests.)
-                if self.konst[other.index()].is_some() || self.uses[other.index()] == 0 {
+                if self.konst[other.index()].is_some() || self.span[other.index()].uses == 0 {
                     return false;
                 }
                 let (saved_pos, saved_ord) = (self.pos, self.ord);
@@ -4942,7 +4964,7 @@ impl Codegen {
 
     fn all_in_place(&self, f: &Function, call: BlockCall) -> bool {
         (f.list(call.args).iter().zip(f.block_params(call.block)))
-            .all(|(&x, &p)| x == p || self.uses[p.index()] == 0 || self.same_place(x, p))
+            .all(|(&x, &p)| x == p || self.span[p.index()].uses == 0 || self.same_place(x, p))
     }
 
     /// Copies a branch's arguments to its destination's parameters, as a parallel
@@ -4964,7 +4986,7 @@ impl Codegen {
                     match (self.reg_of(p), self.xreg_of(p)) {
                         (Some(g), _) => self.ld(g, x),
                         (_, Some(r)) => self.fload(r, x),
-                        _ if self.uses[p.index()] == 0 => {}
+                        _ if self.span[p.index()].uses == 0 => {}
                         _ => self.move_to(slot!(self, p), x),
                     }
                 }
@@ -4982,12 +5004,12 @@ impl Codegen {
         }
         if args.len() > 16 {
             for (n, (&x, &p)) in args.iter().zip(params).enumerate() {
-                if self.uses[p.index()] != 0 {
+                if self.span[p.index()].uses != 0 {
                     self.move_to(frame_at!(self, self.scratch_disp + 8 * n as i32), x);
                 }
             }
             for (n, &p) in params.iter().enumerate() {
-                if self.uses[p.index()] != 0 {
+                if self.span[p.index()].uses != 0 {
                     self.asm
                         .load64(RAX, frame_at!(self, self.scratch_disp + 8 * n as i32));
                     self.avail = None;
@@ -4999,7 +5021,7 @@ impl Codegen {
         let mut pending = [(Loc::Imm(0), Loc::Imm(0)); 16];
         let mut len = 0usize;
         for (&x, &p) in args.iter().zip(params) {
-            if x == p || self.uses[p.index()] == 0 {
+            if x == p || self.span[p.index()].uses == 0 {
                 continue;
             }
             let dst = match (self.reg_of(p), self.xreg_of(p)) {
@@ -5481,6 +5503,17 @@ struct Incoming {
     back_branch: bool,
 }
 
+/// How `analyze` meets a value.
+#[derive(Clone, Copy, PartialEq)]
+enum Met {
+    /// At its definition, or the start of its block for a parameter.
+    Made,
+    Read,
+    /// By a branch, which writes a parameter.
+    Written,
+}
+
+/// What is known of each value: kept together, as it is used together.
 #[derive(Clone, Copy, Default)]
 struct Span {
     /// Where it is first met in layout order.
@@ -5498,6 +5531,20 @@ struct Span {
     /// Its interval (`place_values`): `first` and `last` widened over loops.
     lo: u32,
     hi: u32,
+    /// How many operands it is, not counting those of instructions that make
+    /// no code because nothing uses their result (`drop_unused`). A value with
+    /// no uses has no place.
+    uses: u32,
+    /// For a block parameter, the argument a branch to its block passes (the
+    /// first branch, in layout order), or `UNSEEN`.
+    hint: u32,
+    /// Its index in `joined` plus 1, or 0.
+    join: u32,
+    /// Where it is passed as integer argument 0, 1, 4, or 5 of a call: the
+    /// index in `REGS` (`rdi`/`rsi`/`r8`/`r9`) and the call's position.
+    arg_hint: (u8, u32),
+    /// Whether its place must be a slot: an argument of a `try_call`'s edges.
+    slot_only: bool,
 }
 
 impl Span {
@@ -5526,20 +5573,6 @@ fn pins_of(conv: CallConv) -> usize {
     }
 }
 
-/// The convention and arguments of `inst`, if it is a call.
-fn call_of(f: &Function, inst: Inst) -> Option<(CallConv, ValueList)> {
-    let (sig, args) = match *f.inst(inst) {
-        InstData::Call { func, args } | InstData::TryCall { func, args, .. } => {
-            (&f.func_ref(func).sig, args)
-        }
-        InstData::CallIndirect { sig, args, .. } | InstData::TryCallIndirect { sig, args, .. } => {
-            (f.sig_ref(sig), args)
-        }
-        _ => return None,
-    };
-    Some((sig.call_conv, args))
-}
-
 /// Records the ABI register (`REGS` index for `rdi`/`rsi`/`r8`/`r9`) for
 /// integer arguments of a call, so `place_values` can compute them in place.
 fn record_arg_hints(
@@ -5547,7 +5580,7 @@ fn record_arg_hints(
     (args, conv): (ValueList, CallConv),
     callee: Option<Value>,
     ord: u32,
-    arg_hint: &mut [(u8, u32)],
+    span: &mut [Span],
 ) {
     let mut ints = 0usize;
     let args = f.list(args);
@@ -5564,8 +5597,9 @@ fn record_arg_hints(
             5 => 10,
             _ => NO_REG,
         };
-        if r != NO_REG && callee != Some(v) && arg_hint[v.index()].0 == NO_REG {
-            arg_hint[v.index()] = (r, ord);
+        let hint = &mut span[v.index()].arg_hint;
+        if r != NO_REG && callee != Some(v) && hint.0 == NO_REG {
+            *hint = (r, ord);
         }
         ints += 1;
     }
@@ -5583,18 +5617,6 @@ fn stack_addr_fold(f: &Function, addr: Value, offset: i32) -> Option<(StackSlot,
     };
     let off = off1.checked_add(offset)?;
     (off >= 0).then_some((slot, off))
-}
-
-/// Whether a sorted list of positions has one strictly inside (lo, hi).
-fn inside(xs: &[u32], lo: u32, hi: u32) -> bool {
-    let k = xs.partition_point(|&x| x <= lo);
-    xs.get(k).is_some_and(|&x| x < hi)
-}
-
-/// Whether a sorted list of positions has one in [lo, hi].
-fn meets(xs: &[u32], lo: u32, hi: u32) -> bool {
-    let k = xs.partition_point(|&x| x < lo);
-    xs.get(k).is_some_and(|&x| x <= hi)
 }
 
 /// Whether `x op y` is `y op x`, for an integer operation.
