@@ -3236,6 +3236,62 @@ extern "C" fn set_second(at: *mut i64) {
     unsafe { at.add(1).write(7) }
 }
 
+/// A value made before a loop and read only at its start is live in a block of
+/// the loop that is laid out after it, and jumps back into its middle.
+#[test]
+fn live_in_a_loop_block_laid_out_after_it() {
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        let (n, x) = (p[0], p[1]);
+        let [head, near, join, done, far] = [(); 5].map(|()| b.create_block());
+        for block in [head, join] {
+            b.append_block_param(block, I64);
+            b.append_block_param(block, I64);
+        }
+        b.append_block_param(done, I64);
+        let kept = b.ins().imul(n, x);
+        let zero = b.ins().iconst(I64, 0);
+        b.ins().jump(head, &[zero, zero]);
+        b.switch_to_block(head);
+        let &[i, sum] = b.block_params(head) else {
+            unreachable!()
+        };
+        let sum = b.ins().iadd(sum, kept);
+        let odd = b.ins().band_imm(i, 1);
+        b.ins().brif(odd, far, &[], near, &[]);
+        b.switch_to_block(near);
+        b.ins().jump(join, &[i, sum]);
+        b.switch_to_block(join);
+        let &[j, sum2] = b.block_params(join) else {
+            unreachable!()
+        };
+        let next = b.ins().iadd_imm(j, 1);
+        let more = b.ins().icmp(IntCC::Slt, next, n);
+        b.ins().brif(more, head, &[next, sum2], done, &[sum2]);
+        b.switch_to_block(done);
+        let r = b.block_params(done)[0];
+        b.ins().return_(&[r]);
+        b.switch_to_block(far);
+        // Values enough to want every register.
+        let mut r = sum;
+        let many: Vec<_> = (1..20).map(|k| b.ins().imul_imm(i, 2 * k + 1)).collect();
+        for v in many {
+            r = b.ins().bxor(r, v);
+        }
+        b.ins().jump(join, &[i, r]);
+    });
+    for (n, x) in [(1, 5), (2, 7), (9, -3), (20, 1 << 33)] {
+        let (kept, mut want) = (i64::wrapping_mul(n, x), 0i64);
+        for i in 0..n {
+            want = want.wrapping_add(kept);
+            if i & 1 == 1 {
+                want = (1..20).fold(want, |r, k| r ^ i.wrapping_mul(2 * k + 1));
+            }
+        }
+        assert_eq!((n, x, f(n, x)), (n, x, want));
+    }
+}
+
 /// Arithmetic and comparisons on two constants, which are folded.
 #[test]
 fn folded_constants() {

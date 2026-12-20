@@ -1194,14 +1194,16 @@ impl Codegen {
                 ValueDef::Param(b, _) if self.dom_order => self.block_start[b.index()],
                 _ => UNSEEN,
             };
-            let read_last = sp.use_hi;
             for &(ls, le) in &self.loops {
                 if self.dom_order {
-                    // Defined before loop header and used inside or after loop.
-                    if sp.first <= ls && sp.last >= ls && sp.hi < le {
+                    // Defined before the loop's head and live there: all
+                    // through it. The loops come in order of their ends, and
+                    // one may widen it into the next: a block of a loop may be
+                    // laid out after its end, and jump back into it.
+                    if sp.first <= ls && sp.hi >= ls && sp.hi < le {
                         sp.hi = le;
                     }
-                    if ls != own && sp.first <= ls && read_last >= ls && sp.use_hi < le {
+                    if ls != own && sp.first <= ls && sp.use_hi >= ls && sp.use_hi < le {
                         sp.use_hi = le;
                     }
                 } else if sp.lo <= le && sp.hi >= ls {
