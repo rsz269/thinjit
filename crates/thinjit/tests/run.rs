@@ -4161,6 +4161,56 @@ fn the_frame_pointer_after_an_internal_call() {
     }
 }
 
+/// `frame_at` finds the function an address is in, among several finalized
+/// together and several times. Each starts 16-byte aligned.
+#[test]
+fn frames_by_address() {
+    let mut m = Module::new();
+    let mut c = thinjit::Compiler::new();
+    let mut all = Vec::new();
+    for round in 0..5u32 {
+        let first = all.len();
+        for k in 0..=round {
+            // Frames of different sizes, and code of different lengths.
+            let n = round * 8 + k + 1;
+            let sig = Signature::new(&[I64], &[I64]);
+            let mut f = Function::new("f", sig.clone());
+            let mut b = FunctionBuilder::new(&mut f);
+            let e = b.create_block();
+            b.append_block_params_for_function_params(e);
+            b.switch_to_block(e);
+            let mut x = b.block_params(e)[0];
+            let slot = b.create_stack_slot(n * 64);
+            for i in 0..n as i32 {
+                b.ins().stack_store(x, slot, i * 8);
+                x = b.ins().imul(x, x);
+            }
+            let at = b.ins().stack_addr(slot, 0);
+            let y = b.ins().iadd(x, at);
+            b.ins().return_(&[y]);
+            let id = m.declare_function(&format!("f{n}"), sig);
+            let code = &c.compile(&f).unwrap();
+            m.install(id, code).unwrap();
+            all.push((id, code.code().len(), n * 64));
+        }
+        m.finalize().unwrap();
+        // Those before are still found.
+        for (i, &(id, len, slots)) in all.iter().enumerate() {
+            let start = m.get_function(id).unwrap() as usize;
+            let size = |at: usize| m.frame_at(at).map(|f| f.size);
+            let here = size(start).unwrap();
+            assert_eq!((i, start % 16), (i, 0));
+            assert!((slots..slots + 64).contains(&here), "{here} {slots}");
+            assert_eq!((i, size(start + len - 1)), (i, Some(here)));
+            // After it come padding or the next function, with a larger frame.
+            assert_ne!((i, size(start + len)), (i, Some(here)));
+            if i == first {
+                assert_eq!((i, size(start - 1)), (i, None));
+            }
+        }
+    }
+}
+
 /// A variable's load used after an internal call, with the variable
 /// written again after that use, so that it is dead after the call: the
 /// loaded value must not be read from the variable's register, which the

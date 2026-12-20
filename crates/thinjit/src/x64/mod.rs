@@ -252,6 +252,10 @@ pub struct Codegen {
     /// Each `and`, `or` and `xor` with a constant with one bit set or one
     /// clear, too high for an immediate: its block, and its place in it.
     bit_tests: Vec<(Block, u32)>,
+    /// Whether the function has such a constant.
+    bit_consts: bool,
+    /// Each `get_frame_pointer` and `get_stack_pointer`.
+    pointers: Vec<Inst>,
     /// The number of the instruction being emitted, counted through the
     /// function as `last` counts, its block and its place there.
     ord: u32,
@@ -261,6 +265,8 @@ pub struct Codegen {
     /// The value the function returns right after the block's other code
     /// (`returned`).
     returned: Option<Value>,
+    /// The first position where `to_return` can be true (`return_from`).
+    return_from: u32,
     pos: usize,
     /// An instruction handled earlier (a paired division or an empty
     /// jump that passes flags to the next block).
@@ -652,6 +658,7 @@ impl Codegen {
             }
             let insts = func.block_insts(block);
             self.returned = self.returned(func, insts, next);
+            self.return_from = self.return_from(func, block);
             self.block_code(func, block, next, out)?;
         }
         // Landing stubs: an unwinder resumes here with this frame's `rbp`.
@@ -710,12 +717,10 @@ impl Codegen {
     /// What code generation needs to know about values before it starts.
     fn analyze(&mut self, f: &Function) {
         let n = f.num_values();
-        self.konst.clear();
-        self.konst.resize(n, None);
-        self.no_code.clear();
-        self.no_code.resize(f.num_insts(), false);
-        self.span.clear();
-        self.span.resize(
+        refill(&mut self.konst, n, None);
+        refill(&mut self.no_code, f.num_insts(), false);
+        refill(
+            &mut self.span,
             n,
             Span {
                 home: UNSEEN,
@@ -752,8 +757,7 @@ impl Codegen {
         self.loops.clear();
         self.slot_loads.clear();
         self.slot_stores.clear();
-        self.unread.clear();
-        self.unread.resize(f.num_stack_slots(), 0);
+        refill(&mut self.unread, f.num_stack_slots(), 0);
         self.call_insts.clear();
         self.addr_insts.clear();
         self.bit_tests.clear();
@@ -767,12 +771,14 @@ impl Codegen {
         let addr_insts = &mut self.addr_insts;
         let (slot_loads, slot_stores) = (&mut self.slot_loads, &mut self.slot_stores);
         let call_insts = &mut self.call_insts;
-        self.block_start.clear();
-        self.block_start.resize(f.num_blocks(), UNSEEN);
+        self.pointers.clear();
+        let pointers = &mut self.pointers;
+        self.bit_consts = false;
+        let bit_consts = &mut self.bit_consts;
+        refill(&mut self.block_start, f.num_blocks(), UNSEEN);
         let (konst, span) = (&mut self.konst, &mut self.span[..]);
         let no_code = &mut self.no_code[..];
-        self.entered.clear();
-        self.entered.resize(f.num_blocks(), Incoming::default());
+        refill(&mut self.entered, f.num_blocks(), Incoming::default());
         let entered = &mut self.entered[..];
         self.order.clear();
         self.join_blocks.clear();
@@ -818,18 +824,13 @@ impl Codegen {
             }
             met
         };
-        self.slot_uses.clear();
-        self.slot_uses.resize(f.num_stack_slots(), 0);
-        self.slot_reads.clear();
-        self.slot_reads.resize(f.num_stack_slots(), 0);
-        self.set_first.clear();
-        self.set_first.resize(f.num_stack_slots(), 0);
+        refill(&mut self.slot_uses, f.num_stack_slots(), 0);
+        refill(&mut self.slot_reads, f.num_stack_slots(), 0);
+        refill(&mut self.set_first, f.num_stack_slots(), 0);
         // In the entry block: slots read there so far, before any write.
-        self.read_first.clear();
-        self.read_first.resize(f.num_stack_slots(), 0);
+        refill(&mut self.read_first, f.num_stack_slots(), 0);
         let read_first = &mut self.read_first[..];
-        self.entry_bit.clear();
-        self.entry_bit.resize(f.num_blocks(), 0);
+        refill(&mut self.entry_bit, f.num_blocks(), 0);
         if let Some(&first) = f.layout().first() {
             self.entry_bit[first.index()] = 1;
         }
@@ -837,8 +838,7 @@ impl Codegen {
             self.entry_bit[e.0.index()] = 2u64.checked_shl(n as u32).unwrap_or(0);
         }
         let entry_bit = &self.entry_bit[..];
-        self.slot_ty.clear();
-        self.slot_ty.resize(f.num_stack_slots(), None);
+        refill(&mut self.slot_ty, f.num_stack_slots(), None);
         let (slot_uses, slot_ty) = (&mut self.slot_uses[..], &mut self.slot_ty[..]);
         let (slot_reads, set_first) = (&mut self.slot_reads[..], &mut self.set_first[..]);
         let mut slot_use = |slot: StackSlot, ty: Option<Type>, whole: bool| {
@@ -879,6 +879,8 @@ impl Codegen {
                         if let Ok(c) = i32::try_from(stored_const(ty, imm)) {
                             konst[f.inst_results(inst)[0].index()] = Some(c);
                             no_code[inst.index()] = true;
+                        } else if imm.count_ones() == 1 || imm.count_zeros() == 1 {
+                            *bit_consts = true;
                         }
                     }
                     InstData::Binary { op, args: [x, y] } => {
@@ -893,9 +895,8 @@ impl Codegen {
                             konst[r.index()] = fold_binary(op, f.value_type(x), a, b);
                             no_code[inst.index()] = konst[r.index()].is_some();
                         } else if matches!(op, BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor)
-                            && (is_bit_const(f, y)
-                                || is_bit_const(f, x)
-                                || f.value_type(x) == Type::I8)
+                            && (f.value_type(x) == Type::I8
+                                || *bit_consts && (is_bit_const(f, y) || is_bit_const(f, x)))
                         {
                             bit_tests.push((b, inst_pos as u32));
                         }
@@ -1064,6 +1065,7 @@ impl Codegen {
                             rdx_clobbers.push(ord);
                         }
                     }
+                    InstData::GetFramePointer | InstData::GetStackPointer => pointers.push(inst),
                     _ => {}
                 }
                 for_each_operand(f, inst, |v| {
@@ -1241,29 +1243,29 @@ impl Codegen {
         if self.entered[block.index()].split {
             self.split = self.split_of(block);
         }
+        let mut last_loc = self.starts.last().map(|s| s.1);
         for (k, &inst) in func.block_insts(block).iter().enumerate() {
             self.pos = k;
+            if self.no_code[inst.index()] {
+                // A constant that needs no code (`konst`), or nothing uses it.
+                // `rax` and the flags stay as they are.
+                if self.slot_xmms != 0 {
+                    self.forget_written(func, inst);
+                }
+                self.ord += 1;
+                continue;
+            }
             // A new span where the source location changes: neighbours
             // with the same one would be merged anyway.
             let loc = func.srcloc(inst);
-            if self.starts.last().is_none_or(|s| s.1 != loc) {
+            if last_loc != Some(loc) {
+                last_loc = Some(loc);
                 self.starts.push((self.asm.pos() as u32, loc));
             }
             if self.skip == Some(inst) {
                 self.skip = None;
             } else {
-                let flags = self.flags;
-                let zero_flags = self.zero_flags;
                 self.inst(func, inst, next, out)?;
-                // Moves leave the flags alone.
-                if let InstData::Store { .. }
-                | InstData::StackLoad { .. }
-                | InstData::StackStore { .. }
-                | InstData::Iconst { .. } = func.inst(inst)
-                {
-                    self.flags = flags;
-                    self.zero_flags = zero_flags;
-                }
             }
             if self.slot_xmms != 0 {
                 self.forget_written(func, inst);
@@ -1380,10 +1382,8 @@ impl Codegen {
             return;
         }
         self.fwd_load.resize(f.num_insts(), UNSEEN);
-        self.slot_val.clear();
-        self.slot_val.resize(n_slots, None);
-        self.slot_fwd.clear();
-        self.slot_fwd.resize(n_slots, 0);
+        refill(&mut self.slot_val, n_slots, None);
+        refill(&mut self.slot_fwd, n_slots, 0);
         self.fwd_stores.clear();
         let mut prev_targets: [Option<Block>; 2] = [None, None];
         for &b in f.layout() {
@@ -2024,12 +2024,9 @@ impl Codegen {
     /// ends. Gives the size of the slots' area.
     fn place_values(&mut self, f: &Function) -> i32 {
         let n = f.num_values();
-        self.disp.clear();
-        self.disp.resize(n, 0);
-        self.reg.clear();
-        self.reg.resize(n, NO_REG);
-        self.xreg.clear();
-        self.xreg.resize(n, NO_REG);
+        refill(&mut self.disp, n, 0);
+        refill(&mut self.reg, n, NO_REG);
+        refill(&mut self.xreg, n, NO_REG);
         self.alias_variables();
         self.compute_into_vars(f);
         // Intervals. A value met in one block only lives from its definition
@@ -2076,6 +2073,15 @@ impl Codegen {
             }
         }
         self.join_params(f);
+        // The frame and stack pointers are in their own registers throughout.
+        for &i in &self.pointers {
+            let r = f.inst_results(i)[0];
+            match f.inst(i) {
+                InstData::GetFramePointer if self.no_rbp => {}
+                InstData::GetFramePointer => self.reg[r.index()] = RBP.0,
+                _ => self.reg[r.index()] = RSP.0,
+            }
+        }
         // Values by where their intervals start: the few that start before
         // they are first met, sorted, merged into the rest.
         let order = if self.early.is_empty() {
@@ -2140,6 +2146,9 @@ impl Codegen {
                 free &= !bit;
             }
         }
+        if self.visited.len() < f.num_blocks() {
+            self.visited.resize(f.num_blocks(), 0);
+        }
         // The first call after the current value's start, as values come in
         // the order of their starts.
         let mut next_call = 0;
@@ -2175,22 +2184,9 @@ impl Codegen {
                 }
                 self.span[v.index()].join = 0;
             }
-            // The frame pointer is in its own register throughout.
-            if let ValueDef::Result(i, _) = f.value_def(v) {
-                match f.inst(i) {
-                    InstData::GetFramePointer if !self.no_rbp => {
-                        self.reg[v.index()] = RBP.0;
-                        continue;
-                    }
-                    InstData::GetStackPointer => {
-                        self.reg[v.index()] = RSP.0;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
             // Never used, a constant, or already in a register: the pinned
-            // parameter, and what `alias_variables` placed.
+            // parameter, the frame and stack pointers, and what
+            // `alias_variables` placed.
             if self.span[v.index()].uses == 0
                 || self.konst[v.index()].is_some()
                 || self.reg[v.index()] != NO_REG
@@ -2453,10 +2449,9 @@ impl Codegen {
         8 * slots
     }
 
-    /// The register `v` lives in, if it has one.
     /// Whether `v` is actually live strictly after any call in `self.calls[first_call..]`
     /// with ordinal `< hi`. Avoids spilling values across calls in disjoint cold exits,
-    /// with a fixed instruction budget so large functions stay linear-time.
+    /// with a fixed budget so large functions stay linear-time.
     fn live_across_calls(
         &mut self,
         f: &Function,
@@ -2464,13 +2459,18 @@ impl Codegen {
         first_call: usize,
         (lo, hi): (u32, u32),
     ) -> bool {
-        let mut budget = 128u32;
+        // Met in one block only: its last use comes after the call.
+        let s = &self.span[v.index()];
+        if s.home < SHARED && (s.first, s.last) == (lo, hi) {
+            return true;
+        }
+        // Instructions to look at.
+        let mut budget = 128;
         let mut idx = first_call;
         while let Some(&c) = self.calls.get(idx)
             && c < hi
         {
-            let (call_block, call_pos) = self.call_sites[idx];
-            if self.live_after_call(f, v, (call_block, call_pos as usize), (lo, hi), &mut budget) {
+            if self.live_after_call(f, v, self.call_sites[idx], (lo, hi), &mut budget) {
                 return true;
             }
             idx += 1;
@@ -2488,108 +2488,90 @@ impl Codegen {
             .any(|c| self.calls.binary_search(c).is_err())
     }
 
+    /// Whether `v`, whose interval is `lo..hi`, is read on a way on from a
+    /// call, or may be, where finding out takes more than the `budget`.
+    ///
+    /// Goes through the blocks reached from there until it comes to the last
+    /// use of `v`: mostly, one is soon reached. Only if none is, it looks for
+    /// another use at all the instructions it went past.
     fn live_after_call(
         &mut self,
         f: &Function,
         v: Value,
-        (call_block, call_pos): (Block, usize),
+        (call_block, call_pos): (Block, u32),
         (lo, hi): (u32, u32),
-        budget: &mut u32,
+        budget: &mut usize,
     ) -> bool {
-        let def = f.value_def(v);
-        let insts = f.block_insts(call_block);
-        // Mostly its last use, where its interval ends, is in this block.
-        let last = self.span[v.index()].last as usize;
-        let first = self.block_start[call_block.index()] as usize + 1;
-        if last > first + call_pos
-            && let Some(&inst) = insts.get(last - first)
-        {
-            let mut used = false;
-            for_each_operand(f, inst, |op| used |= op == v);
-            if used {
-                return true;
-            }
-        }
-        let tail = &insts[call_pos + 1..];
-        if tail.len() as u32 > *budget {
-            return true;
-        }
-        *budget -= tail.len() as u32;
-        let mut used = false;
-        for &inst in tail {
-            if self.fwd_load.get(inst.index()).copied() == Some(v.index() as u32) {
-                return true;
-            }
-            for_each_operand(f, inst, |op| {
-                if op == v {
-                    used = true;
-                }
-            });
-            if used {
-                return true;
-            }
-        }
-        let Some(&term) = insts.last() else {
-            return false;
-        };
-        self.worklist.clear();
-        for_each_target(f, term, |c| {
-            self.worklist.push(c.block);
-        });
-        if self.worklist.is_empty() {
-            return false;
-        }
-        self.visit_gen = self.visit_gen.wrapping_add(1);
-        if self.visit_gen == 0 {
+        if self.visit_gen == u32::MAX {
             self.visited.fill(0);
-            self.visit_gen = 1;
+            self.visit_gen = 0;
         }
-        if self.visited.len() < f.num_blocks() {
-            self.visited.resize(f.num_blocks(), 0);
-        }
+        self.visit_gen += 1;
         let stamp = self.visit_gen;
-        while let Some(b) = self.worklist.pop() {
-            if self.visited[b.index()] == stamp {
-                continue;
+        let Span { first, last, .. } = self.span[v.index()];
+        let def = f.value_def(v);
+        let mut blocks = std::mem::take(&mut self.worklist);
+        blocks.clear();
+        // Those gone past are `blocks[..n]`; `blocks[k..]` are still to go to.
+        let (mut n, mut k) = (0, 0);
+        // The instructions to go past next, and the position before them.
+        let tail = &f.block_insts(call_block)[call_pos as usize + 1..];
+        let mut insts = tail;
+        let mut before = self.block_start[call_block.index()] + call_pos + 1;
+        let live = 'live: loop {
+            let at = last.wrapping_sub(before + 1) as usize;
+            if insts.len() > *budget || insts.get(at).is_some_and(|&i| self.reads(f, i, v)) {
+                break true;
             }
-            self.visited[b.index()] = stamp;
-            let b_insts = f.block_insts(b);
-            // Not live past the end of its interval, nor before its start.
-            let start = self.block_start[b.index()];
-            if start > hi || start + (b_insts.len() as u32) < lo {
-                continue;
-            }
-            match def {
-                ValueDef::Param(def_b, _) if b == def_b => continue,
-                ValueDef::Result(def_i, _) if b_insts.contains(&def_i) => continue,
-                _ => {}
-            }
-            if b_insts.len() as u32 > *budget {
-                return true;
-            }
-            *budget -= b_insts.len() as u32;
-            for &inst in b_insts {
-                if self.fwd_load.get(inst.index()).copied() == Some(v.index() as u32) {
-                    return true;
-                }
-                for_each_operand(f, inst, |op| {
-                    if op == v {
-                        used = true;
-                    }
-                });
-                if used {
-                    return true;
-                }
-            }
-            if let Some(&t) = b_insts.last() {
-                for_each_target(f, t, |c| {
-                    if self.visited[c.block.index()] != stamp {
-                        self.worklist.push(c.block);
+            *budget -= insts.len();
+            if let Some(&inst) = insts.last() {
+                for_each_target(f, inst, |c| {
+                    let seen = &mut self.visited[c.block.index()];
+                    if *seen != stamp {
+                        *seen = stamp;
+                        blocks.push(c.block);
                     }
                 });
             }
-        }
-        false
+            loop {
+                let Some(&b) = blocks.get(k) else {
+                    break 'live false;
+                };
+                k += 1;
+                insts = f.block_insts(b);
+                before = self.block_start[b.index()];
+                // Not live past the end of its interval, nor before its start,
+                // nor into the block that defines it. (If dominators come
+                // first, it is first met there. Only a use in code that never
+                // runs can come before: then this may look further than it has
+                // to, or give a wrong answer for a call that never runs.)
+                let end = before + insts.len() as u32;
+                let defined = match def {
+                    ValueDef::Param(at, _) => at == b,
+                    ValueDef::Result(..) if self.dom_order => before < first && first <= end,
+                    ValueDef::Result(i, _) => insts.contains(&i),
+                };
+                if before <= hi && end >= lo && !defined {
+                    blocks[n] = b;
+                    n += 1;
+                    break;
+                }
+            }
+        };
+        let live = live
+            || tail.iter().any(|&i| self.reads(f, i, v))
+            || (blocks[..n].iter()).any(|&b| f.block_insts(b).iter().any(|&i| self.reads(f, i, v)));
+        self.worklist = blocks;
+        live
+    }
+
+    /// Whether `inst` reads `v`, as an operand or in place of memory
+    /// (`fwd_load`).
+    #[inline(never)]
+    fn reads(&self, f: &Function, inst: Inst, v: Value) -> bool {
+        let mut reads = self.forwarded(inst) == Some(v);
+        for_each_operand(f, inst, |x| reads |= x == v);
+        reads
     }
 
     /// Spill priority weight for eviction when no register is free: higher
@@ -2764,6 +2746,20 @@ impl Codegen {
         }
     }
 
+    /// The position of the instruction that makes code right before the one in
+    /// `block` that makes `returned`: before it, `to_return` is false.
+    fn return_from(&self, f: &Function, block: Block) -> u32 {
+        let Some(ValueDef::Result(def, _)) = self.returned.map(|r| f.value_def(r)) else {
+            return u32::MAX;
+        };
+        let insts = f.block_insts(block);
+        let Some(k) = insts.iter().rposition(|&i| i == def) else {
+            return u32::MAX;
+        };
+        let before = insts[..k].iter().rposition(|i| !self.no_code[i.index()]);
+        self.block_start[block.index()] + 1 + before.unwrap_or(k) as u32
+    }
+
     /// Whether `r`, a result of the instruction being emitted, is best computed
     /// in `rax`, though it has a register: the function returns it next, or
     /// returns next what the next instruction makes of it, read from `rax`.
@@ -2791,7 +2787,7 @@ impl Codegen {
     fn target(&self, f: &Function, r: Value) -> (Gpr, bool) {
         match self.reg_of(r) {
             Some(g) => {
-                if self.returned.is_some() && self.to_return(f, r) {
+                if self.ord >= self.return_from && self.to_return(f, r) {
                     (RAX, true)
                 } else {
                     (g, false)
@@ -3204,12 +3200,9 @@ impl Codegen {
     }
 
     fn choose_var_regs(&mut self, f: &Function) {
-        self.var_reg.clear();
-        self.var_reg.resize(f.num_stack_slots(), NO_REG);
-        self.var_xreg.clear();
-        self.var_xreg.resize(f.num_stack_slots(), NO_REG);
-        self.var_bit.clear();
-        self.var_bit.resize(f.num_stack_slots(), u8::MAX);
+        refill(&mut self.var_reg, f.num_stack_slots(), NO_REG);
+        refill(&mut self.var_xreg, f.num_stack_slots(), NO_REG);
+        refill(&mut self.var_bit, f.num_stack_slots(), u8::MAX);
         self.var_mask = 0;
         self.var_xmms = 0;
         // The three integer variables and the three doubles with the most uses.
@@ -3412,12 +3405,9 @@ impl Codegen {
         if self.var_mask == 0 && self.var_xmms == 0 {
             return;
         }
-        self.var_live_in.clear();
-        self.var_live_in.resize(f.num_blocks(), 0);
-        self.live_after.clear();
-        self.live_after.resize(f.num_insts(), 0);
-        self.var_block.clear();
-        self.var_block.resize(f.num_blocks(), (0, 0));
+        refill(&mut self.var_live_in, f.num_blocks(), 0);
+        refill(&mut self.live_after, f.num_insts(), 0);
+        refill(&mut self.var_block, f.num_blocks(), (0, 0));
         let bit = |slot: u32| -> u8 {
             match self.var_bit[slot as usize] {
                 u8::MAX => 0,
@@ -3625,20 +3615,15 @@ impl Codegen {
         // `rax` stays as the last instruction left it until something writes it.
         self.avail = self.rax.take();
         // Flags from a comparison before, if nothing has changed them since.
+        // Moves leave them alone.
         let flags = self.flags.take();
         let zero_flags = self.zero_flags.take();
-        if self.no_code[inst.index()] {
-            // A constant that needs no code (`konst`), or nothing uses it.
-            self.rax = self.avail;
-            self.flags = flags;
-            self.zero_flags = zero_flags;
-            return Ok(());
-        }
         let a = &mut self.asm;
         let results = f.inst_results(inst);
         let result = || results[0];
         match *f.inst(inst) {
             InstData::Iconst { ty, imm } => {
+                (self.flags, self.zero_flags) = (flags, zero_flags);
                 let (d, unread) = self.target(f, result());
                 let c = stored_const(ty, imm);
                 match u32::try_from(c) {
@@ -3994,6 +3979,7 @@ impl Codegen {
                 addr,
                 offset,
             } => {
+                (self.flags, self.zero_flags) = (flags, zero_flags);
                 if let Some((slot, off)) = stack_addr_fold(f, addr, offset) {
                     let m = frame_at!(self, self.slot_disp[slot.index()] + off);
                     if let Some(x) = self.xreg_of(value) {
@@ -4088,6 +4074,7 @@ impl Codegen {
                 slot: ss,
                 offset,
             } => {
+                (self.flags, self.zero_flags) = (flags, zero_flags);
                 if let Some(v) = self.forwarded(inst) {
                     self.take(f, result(), v);
                     return Ok(());
@@ -4123,6 +4110,7 @@ impl Codegen {
                 slot: ss,
                 offset,
             } => {
+                (self.flags, self.zero_flags) = (flags, zero_flags);
                 if self.write_only(ss) {
                     self.rax = self.avail;
                     return Ok(());
@@ -4676,6 +4664,9 @@ impl Codegen {
         x: Value,
         y: Value,
     ) -> Option<(Value, Value, BitOp, u8)> {
+        if !self.bit_consts {
+            return None;
+        }
         let bit = |y: Value| match op {
             BinaryOp::Band => clear_bit(f, y).map(|b| (BitOp::Clear, b)),
             BinaryOp::Bor => high_bit(f, y).map(|b| (BitOp::Set, b)),
@@ -6077,6 +6068,14 @@ impl Span {
         self.last = self.last.max(ord);
         self.read = self.read.max(ord);
     }
+}
+
+/// Makes `table` `n` times `x`. (Not inlined: there are many of these, and a
+/// small function is compiled faster if it takes less code to do so.)
+#[inline(never)]
+fn refill<T: Copy>(table: &mut Vec<T>, n: usize, x: T) {
+    table.clear();
+    table.resize(n, x);
 }
 
 /// How many of the first arguments `conv` passes in `PINS`.

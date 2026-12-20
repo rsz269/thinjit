@@ -66,6 +66,7 @@ use crate::arch::patch_call;
 use crate::compiled::{CompiledFunction, Compiler, Frame, LOOP_ALIGN};
 use crate::ir::{FuncId, Function, Signature};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Decl {
@@ -160,8 +161,11 @@ pub struct Module {
     /// The functions of pending code: where each starts and ends, as offsets in
     /// it, and its frame's size.
     pending_frames: Vec<(usize, usize, Frame)>,
-    /// The finalized ones, by the address each starts at: the end, and the size.
-    frames: BTreeMap<usize, (usize, Frame)>,
+    /// The finalized ones, with the addresses, in the order of `finalize`.
+    frames: Vec<(usize, usize, Frame)>,
+    /// By the address that the code of each `finalize` starts at, which of
+    /// `frames` are in it: they are in the order of their addresses.
+    frame_runs: BTreeMap<usize, Range<usize>>,
     regions: Vec<Region>,
     /// Address space near the host's code (`with_code_near`), if reserved.
     near: Option<Near>,
@@ -192,7 +196,8 @@ impl Module {
             pending_pads: Vec::new(),
             pads: BTreeMap::new(),
             pending_frames: Vec::new(),
-            frames: BTreeMap::new(),
+            frames: Vec::new(),
+            frame_runs: BTreeMap::new(),
             regions: Vec::new(),
             near: None,
             near_ids: Vec::new(),
@@ -385,10 +390,8 @@ impl Module {
         } else {
             16
         };
-        while !self.pending.len().is_multiple_of(align) {
-            self.pending.push(0xcc);
-        }
-        let start = self.pending.len();
+        let start = self.pending.len().next_multiple_of(align);
+        self.pending.resize(start, 0xcc);
         self.pending_funcs.push((id, start));
         self.pending.extend_from_slice(&compiled.code);
         let end = self.pending.len();
@@ -454,9 +457,10 @@ impl Module {
         for &(ret, pad) in &self.pending_pads {
             self.pads.insert(base + ret, base + pad);
         }
-        for (start, end, frame) in self.pending_frames.drain(..) {
-            self.frames.insert(base + start, (base + end, frame));
-        }
+        let first = self.frames.len();
+        let frames = self.pending_frames.drain(..);
+        (self.frames).extend(frames.map(|(start, end, frame)| (base + start, base + end, frame)));
+        self.frame_runs.insert(base, first..self.frames.len());
         for (id, offset, site) in self.pending_links.drain(..) {
             self.decls[id.index()].sites.push((base + offset, site));
         }
@@ -609,7 +613,10 @@ impl Module {
     /// The frame of the finalized function whose code `address`, a return
     /// address say, is in; `None` if it is in none.
     pub fn frame_at(&self, address: usize) -> Option<Frame> {
-        let (_, &(end, frame)) = self.frames.range(..=address).next_back()?;
+        let (_, run) = self.frame_runs.range(..=address).next_back()?;
+        let run = &self.frames[run.clone()];
+        let k = run.partition_point(|&(start, ..)| start <= address);
+        let (_, end, frame) = run[k.checked_sub(1)?];
         (address < end).then_some(frame)
     }
 }

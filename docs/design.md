@@ -140,7 +140,7 @@ Measured: the host's benchmarks run 7.4% fewer instructions, all 65 fewer (`nest
 
 The same run of 100,000 cases found an older bug: `x & c` compared with 0, with `x` a constant defined in a block laid out later, read a place `x` does not have.
 
-**Done: integers past calls on other ways (2026-12-15).** An interval is one range in layout order, so it may hold calls the value is not live across: those of a slow path that goes elsewhere, or that comes back with another value for a block parameter. An integer with such an interval took a callee-saved register, or a slot where the calls have the internal convention, which keeps no register. For doubles `live_across_calls` already looked: from each call in the interval, it searches the blocks reached for a use. Now integers are asked the same. The search leaves out blocks outside the value's interval, where it cannot be live; without that, a shared exit used up its budget (128 instructions a value), and the answer was "live".
+**Done: integers past calls on other ways (2026-12-15).** An interval is one range in layout order, so it may hold calls the value is not live across: those of a slow path that goes elsewhere, or that comes back with another value for a block parameter. An integer with such an interval took a callee-saved register, or a slot where the calls have the internal convention, which keeps no register. For doubles `live_across_calls` already looked: from each call in the interval, it searches the blocks reached for a use. Now integers are asked the same. The search leaves out blocks outside the value's interval, where it cannot be live; without that, a shared exit used up its budget (128 instructions a value), and the answer was "live". (Since 2026-12-20 it goes to the value's last use first: see "Compile time won back".)
 
 Measured: the host's 65 benchmarks run 0.75% fewer instructions (the best −8.5%, the worst +0.2%), with 1.7% less code; one whose loop gets its values back in registers takes 17% fewer cycles. Compiling our random functions takes 5 to 8% longer. The generator's 50,000 cases pass; with the search answering "not live" always, seven tests of `run.rs` fail. The generator now also makes functions whose dominators come first in the layout half of the time, and loops closed by a block of their own.
 
@@ -982,12 +982,49 @@ thinjit took 129 / 145 / 135 ns per IR instruction. Run time of the random funct
 | `speed`, 1pass | 0.77 / 0.92 / 0.83 | 0.94 / 0.95 / 0.83 |
 | `none`, 1pass | 0.59 / 0.78 / 0.80 | 0.81 / 0.84 / 0.80 |
 
-- **These figures are lower than those of 2026-12-13** (17.7 / 14.3 / 9.1 times at `speed`). The random functions are longer and more varied now. Apart from that, thinjit itself compiles the same random functions 6–14% slower than on 2026-12-15, and the code for them has not become faster. [benchmarks.md](benchmarks.md#results-by-machine) has the two parts. Open question: which of the optimizations since then cost the most on functions that do not profit.
+- **These figures are lower than those of 2026-12-13** (17.7 / 14.3 / 9.1 times at `speed`). The random functions are longer and more varied now. Apart from that, thinjit itself compiled the same random functions 6–14% slower than on 2026-12-15, and the code for them has not become faster. [benchmarks.md](benchmarks.md#results-by-machine) has the two parts. Most of that is won back now (next section); the figures here are from before.
 - **Cranelift's `main` makes faster code than the release,** at every setting: the small functions take 0.80× the time at `speed`, the medium ones 0.96×. On the small ones it is now 7% faster than thinjit's. The cause was not looked into.
 - `main` also compiles the large functions about 10% faster at `speed`.
 - Cranelift's fastest setting, `none` with `single_pass`, still takes 3.4–5.2 times thinjit's time, and its code runs 1.25–1.7 times as long.
 - Cranelift's `speed` code for large functions is half the size of thinjit's (3.5 bytes per IR instruction against 6.9), though it runs slower here.
 - The random functions are programs no real front end writes. The 27 workloads and the host's 65 benchmarks are in [benchmarks.md](benchmarks.md), both against 0.138.2. The host's own Cranelift backend is on 0.131.3; it was moved to 0.138.2 in a copy, only to measure this.
+
+### Compile time won back on functions that do not profit (2026-12-20)
+
+The optimizations since 2026-12-15 were for patterns in the host's code. On the random functions of 2026-12-15 they made no code faster, but compiling took 11% / 13% / 5% more cycles (small / medium / large functions). To find out which cost what, the generator of 2026-12-15 was built with thinjit at each commit since then, and the instructions it runs counted (callgrind, per IR instruction). The largest steps:
+
+| Commit | small | medium | large |
+|---|---:|---:|---:|
+| Integers kept in registers past calls on other ways (`912324f`) | +37.7 | +60.6 | +40.4 |
+| One bit changed without a constant; any mask compared (`225f7c8`) | +15.5 | +9.6 | +6.9 |
+| Values computed where they go (`a0d2538`) | +13.2 | +11.3 | +9.7 |
+| A prologue without needless moves and stores (`0eb0d62`) | +7.7 | +7.8 | +8.0 |
+| The frame pointer is `rbp` itself, not a copy (`b881844`) | +7.7 | +7.9 | +9.2 |
+| `CallConv::Pinned` (`30ad9cc`) | +6.0 | +7.2 | +8.2 |
+| Internal functions keep no frame pointer (`b93663b`) | +6.5 | +3.4 | +3.4 |
+| Compile the host's functions faster (`6b89603`) | −34 | −51 | −85 |
+| All, 2026-12-15 to `a812bdf` | +75 | +72 | +15 |
+
+Five more added 1.5–4.7 each on small functions, the rest less. What changed:
+
+- **`live_across_calls` goes to the last use first.** It looked at every instruction after a call, block by block, until it found a use or had looked at 128. On the random functions 98% of the answers are "live", and a value met in one block only is always live: its interval ends at a use after the call. That one is now answered at once. For the others the search goes breadth-first through the blocks reached from the call, and stops when it comes to the block of the value's last use and that instruction reads it. Only if it never does are the instructions it went past read. The budget is the same. On the host's functions 70% of the answers are "not live", and none is about a value in one block, so for them the search changed little.
+- **Checks only where they can be true.** Whether a constant changes one bit is asked only if the function has such a constant, which `analyze` notes. Whether a result is best made in `rax` for a return is asked only from the instruction before the one that makes the returned value. The frame and stack pointers get their registers from a list of their instructions, not from a check of every value.
+- **Instructions that make no code are skipped** in the block loop, before the source location, the flags and `inst`. The flags are kept for moves in their own arms of `inst`, not saved and restored around every instruction.
+- **Tables refilled by one function, not inlined.** There are 23 `clear` and `resize` pairs. Inlined, each was its own code, and compiling a small function runs most of them once.
+- **`Module`: frames in a list.** `finalize` put each function's frame into a `BTreeMap`, which cost 2 instructions per IR instruction on small functions. Now they go into a `Vec`, with one map entry per `finalize`. `frame_at` searches the map and then that call's part of the list.
+
+Counted on the laptop's P-core (cycles and instructions per IR instruction, medians of 9 runs alternating; the code of 2026-12-15 is the base):
+
+| thinjit | Cycles | Instructions | Branch misses |
+|---|---|---|---|
+| 2026-12-15 (`6f10534`) | 363 / 385 / 365 | 785 / 727 / 672 | 5.09 / 6.31 / 5.76 |
+| `a812bdf` | 404 / 435 / 384 (1.11 / 1.13 / 1.05×) | 860 / 800 / 687 | 5.56 / 7.16 / 6.12 |
+| now | 366 / 393 / 361 (1.01 / 1.02 / 0.99×) | 761 / 696 / 602 | 5.10 / 6.51 / 5.85 |
+
+- **What is left is not in instructions.** It now runs fewer than on 2026-12-15, but takes as many cycles. The extra slots are nearly all in the front end. The code that compiling one small function touches grew from 64 KB to 82 KB with the new optimizations, and is 81 KB now. At `a812bdf` 16% more of the micro-ops came from the legacy decoders instead of the cache of decoded instructions. Two tries to use less memory per value (`Span` of 48 bytes instead of 52, and refilled with `fill`) gave nothing measurable, and were not kept.
+- **The host's functions compile in 0.970× the cycles** (0.953× the instructions) than at `a812bdf`: the 278 functions that its 65 benchmarks compile, replayed, with the same code.
+- **The code is the same,** byte for byte, for the host's functions and for 30,000 random functions but 47. In those 47 the search decides "defined here" by where the value is first met, which assumes that dominators come first in the layout. In code that never runs a use can come before its definition; then the search goes on further than it has to, or answers for a call that never runs. Without that shortcut all 30,000 are the same.
+- `frames_by_address` (`tests/run.rs`) checks `frame_at` and the alignment over five `finalize`s. Of 14 bugs planted in the new search, checks and skips, the tests catch 9; the other 5 change no code that runs, or only lose an optimization (the same-code check sees those). Of 5 planted in `Module`, all are caught.
 
 ### Earlier measurements
 
