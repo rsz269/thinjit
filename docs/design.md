@@ -785,6 +785,30 @@ The work on loops (2026-12-18 and 2026-12-19) had cost 11–15% on the benchmark
 
 AArch64 makes one of these binary searches too. It has not been changed: the board to measure it on was not at hand.
 
+### x86-64: results made where they live (2026-12-20)
+
+The profile of the host's benchmarks shows register moves whose source is not needed afterwards: 1.5% of the instructions. They are there because `div`, `mul`, `setcc` pairs and `ret` want fixed registers. What was done about the largest group, divisions by constants, without any change to the allocation of registers:
+
+- The dividend is read from its own register. It used to be copied to `rcx` first.
+- A quotient or a remainder asked for alone is made in its own register, not in `rax` or `rdx` and then moved. The remainder is `x - q * c` with one `sub`, instead of a `neg` and an `add`.
+- A remainder that is only compared with 0 is not made: `cmp x, q * c`, or `test x, 2^k - 1` for a power of two.
+- A bool from comparing doubles is made in its own register, as one from integers already was.
+
+`x % 3` for a signed `x` in `rsi`, result in `rdi`:
+
+```
+before: mov rcx, rsi; movabs rax, M; imul rcx; mov rax, rdx; shr rax, 63; add rax, rdx
+        imul rdx, rax, 3; neg rdx; add rdx, rcx; mov rdi, rdx
+after:  movabs rax, M; imul rsi; mov rax, rdx; shr rax, 63; add rax, rdx
+        imul rax, rax, 3; mov rdi, rsi; sub rdi, rax
+```
+
+The host's 65 benchmarks, lowest of 15 runs: 0.994× the instructions. `fizzbuzz` 0.924×, `tuple_unpack` 0.943×, `threads_cpu` 0.949×. In cycles 0.997× without `sieve`, which ran the same instructions in 0.60× the cycles, so that was not this change. Single benchmarks with equal instruction counts differed by up to 7% both ways. `fizzbuzz` took 0.936× and `tuple_unpack` 0.950×. Compiling costs the same number of instructions, and 1% more cycles.
+
+Not done, as each would need `rax` to be given to values, which nearly every instruction uses as scratch: the result of a call moved out of `rax` (0.2%), a value from an earlier block moved to `rax` to return it (0.3%), and the dividend of a real `idiv` (0.2%).
+
+The random functions always divided by a constant for the quotient and the remainder together. They now also ask for one of them, and for whether the remainder is 0.
+
 ### Against current Cranelift (2026-12-13)
 
 `thinjit-ref` is built against Cranelift 0.138.1, the latest release, and `compare` also runs Cranelift with `regalloc_algorithm=single_pass`, its register allocator for compile speed ("1pass" below). Cranelift `main` (0.140.0-dev, wasmtime `b3e41b6`) was built in a separate worktree; it needed no change to the translation. The differential test passes 20,000 cases against both, with Cranelift's verifier on (`THINJIT_REF_VERIFY=1`) and off.

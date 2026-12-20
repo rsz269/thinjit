@@ -227,10 +227,10 @@ impl Pair<'_, '_> {
         let r = match op {
             Same => v,
             Bin(op @ (Sdiv | Udiv | Srem | Urem)) => {
-                // No trap: a divisor from 1 to 127.
+                // No trap: a divisor from 1 to 127, -3 or -8.
                 let constant = !second && self.rng.below(2) == 0;
                 y = if constant {
-                    let c = self.rng.pick(&[1, 2, 3, 7, 8, 10, 100]);
+                    let c = self.rng.pick(&[1, 2, 3, 7, 8, 10, 100, -3, -8]);
                     self.b.ins().iconst(ty, c)
                 } else {
                     let low = self.b.ins().band_imm(y, 126);

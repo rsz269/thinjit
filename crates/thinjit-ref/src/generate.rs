@@ -1610,15 +1610,30 @@ impl Gen<'_> {
                             c = 3;
                         }
                         let d = b.ins().iconst(ty, c);
-                        let (div, rem) = if signed {
-                            (b.ins().sdiv(x, d), b.ins().srem(x, d))
-                        } else {
-                            (b.ins().udiv(x, d), b.ins().urem(x, d))
+                        let div = |b: &mut FunctionBuilder| match signed {
+                            true => b.ins().sdiv(x, d),
+                            false => b.ins().udiv(x, d),
                         };
-                        if self.rng.below(2) == 0 {
-                            self.push(div);
+                        let rem = |b: &mut FunctionBuilder| match signed {
+                            true => b.ins().srem(x, d),
+                            false => b.ins().urem(x, d),
+                        };
+                        match self.rng.below(4) {
+                            0 => div(b),
+                            1 => rem(b),
+                            // Only whether it divides.
+                            2 => {
+                                let r = rem(b);
+                                let zero = b.ins().iconst(ty, 0);
+                                let t = b.ins().icmp(IntCC::Eq, r, zero);
+                                b.ins().select(t, x, y)
+                            }
+                            _ => {
+                                let (q, r) = (div(b), rem(b));
+                                self.push(q);
+                                r
+                            }
                         }
-                        rem
                     }
                     0 | 1 => {
                         let one = b.ins().iconst(ty, 1);

@@ -2855,6 +2855,141 @@ fn division_by_constants() {
     }
 }
 
+/// The quotient or the remainder by a constant where it lives: over the
+/// dividend's register or another one, read once or twice, only tested for 0,
+/// and the dividend in a register, in a slot, or just computed.
+#[test]
+fn division_by_constants_in_place() {
+    let ns = [
+        0,
+        1,
+        -1,
+        6,
+        7,
+        -7,
+        8,
+        -8,
+        21,
+        -64,
+        1000,
+        i64::MAX,
+        i64::MIN,
+        i64::MIN + 1,
+        0x1234_5678_9abc_def0,
+        0x8000_0000,
+        -0x8000_0000,
+    ];
+    let divisors = [2, 3, 7, 8, 10, 641, 1 << 30, -2, -3, -8, i32::MIN as i64];
+    let mut m = Module::new();
+    for (d, ty, op) in divisors
+        .iter()
+        .flat_map(|&d| [(d, I64), (d, I32)])
+        .flat_map(|(d, ty)| ["sdiv", "srem", "udiv", "urem"].map(|op| (d, ty, op)))
+    {
+        // As the type holds a value, sign-extended.
+        let held = |x: i64| if ty == I32 { x as i32 as i64 } else { x };
+        let rust = |x: i64| {
+            let (x, d) = (held(x), held(d));
+            let (ux, ud) = match ty {
+                I32 => (x as u32 as u64, d as u32 as u64),
+                _ => (x as u64, d as u64),
+            };
+            held(match op {
+                "sdiv" => x.wrapping_div(d),
+                "srem" => x.wrapping_rem(d),
+                "udiv" => (ux / ud) as i64,
+                _ => (ux % ud) as i64,
+            })
+        };
+        let make = |b: &mut FunctionBuilder, x: Value| {
+            let c = b.ins().iconst(ty, d);
+            match op {
+                "sdiv" => b.ins().sdiv(x, c),
+                "srem" => b.ins().srem(x, c),
+                "udiv" => b.ins().udiv(x, c),
+                _ => b.ins().urem(x, c),
+            }
+        };
+        let wide = |b: &mut FunctionBuilder, x: Value| match ty {
+            I32 => b.ins().sextend(I64, x),
+            _ => x,
+        };
+        let narrow = |b: &mut FunctionBuilder, x: Value| match ty {
+            I32 => b.ins().ireduce(I32, x),
+            _ => x,
+        };
+        // Read twice, the dividend too, after; `held` values take registers.
+        for held_values in [0, 12] {
+            let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+                let more: Vec<Value> = (0..held_values)
+                    .map(|k| b.ins().iadd_imm(p[0], k))
+                    .collect();
+                let x = narrow(b, p[0]);
+                let r = make(b, x);
+                let s = b.ins().bxor(r, x);
+                let t = b.ins().iadd(s, r);
+                let mut t = wide(b, t);
+                for v in more {
+                    t = b.ins().iadd(t, v);
+                }
+                b.ins().return_(&[t]);
+            });
+            for n in ns {
+                let r = rust(n);
+                let mut want = held((r ^ held(n)).wrapping_add(r));
+                for k in 0..held_values {
+                    want = want.wrapping_add(n.wrapping_add(k));
+                }
+                assert_eq!(
+                    (d, ty, op, held_values, n, f(n)),
+                    (d, ty, op, held_values, n, want)
+                );
+            }
+        }
+        // Only tested, by a branch and as a bool.
+        let tested = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+            let [yes, no] = [(); 2].map(|()| b.create_block());
+            let x = narrow(b, p[0]);
+            let r = make(b, x);
+            let zero = b.ins().iconst(ty, 0);
+            let t = b.ins().icmp(IntCC::Eq, r, zero);
+            let r = make(b, x);
+            b.ins().brif(r, yes, &[], no, &[]);
+            b.switch_to_block(yes);
+            let a = b.ins().uextend(I64, t);
+            b.ins().return_(&[a]);
+            b.switch_to_block(no);
+            let a = b.ins().uextend(I64, t);
+            let a = b.ins().iadd_imm(a, 10);
+            b.ins().return_(&[a]);
+        });
+        // Round a loop, over its own register.
+        let looped = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+            let [head, exit] = [(); 2].map(|()| b.create_block());
+            let i = b.append_block_param(head, I64);
+            let x = b.append_block_param(head, ty);
+            let last = b.append_block_param(exit, ty);
+            let zero = b.ins().iconst(I64, 0);
+            let x0 = narrow(b, p[0]);
+            b.ins().jump(head, &[zero, x0]);
+            b.switch_to_block(head);
+            let x2 = make(b, x);
+            let i2 = b.ins().iadd_imm(i, 1);
+            let t = b.ins().icmp_imm(IntCC::Slt, i2, 3);
+            b.ins().brif(t, head, &[i2, x2], exit, &[x2]);
+            b.switch_to_block(exit);
+            let last = wide(b, last);
+            b.ins().return_(&[last]);
+        });
+        for n in ns {
+            let want = if rust(n) == 0 { 11 } else { 0 };
+            assert_eq!((d, ty, op, n, tested(n)), (d, ty, op, n, want));
+            let want = rust(rust(rust(n)));
+            assert_eq!((d, ty, op, n, looped(n)), (d, ty, op, n, want));
+        }
+    }
+}
+
 /// Arithmetic and comparisons on two constants, which are folded.
 #[test]
 fn folded_constants() {

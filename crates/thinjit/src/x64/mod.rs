@@ -3608,11 +3608,12 @@ impl Codegen {
                         return Ok(());
                     }
                 }
-                self.float_bool(cc);
+                let (d, unread) = self.target(f, r);
+                self.float_bool(cc, d);
                 // `eq` and `ne` combine two flags into the bool, then the flags
                 // are those of the combining `and` or `or`.
                 self.flags = float_cond(cc).map(|c| (r, c));
-                self.put(f, r);
+                self.done(r, d, unread);
             }
             InstData::Select { cond, args: [x, y] } => {
                 let (d, unread) = self.target(f, result());
@@ -4554,16 +4555,7 @@ impl Codegen {
         self.avail = None;
         if q.is_none()
             && let Some(rem) = rem
-            && self.unread(f, rem, false)
-            && let Some((next, _)) = self.next_code(f)
-            && match *f.inst(next) {
-                InstData::Icmp {
-                    cc: IntCC::Eq | IntCC::Ne,
-                    args: [t, z],
-                } => t == rem && self.konst[z.index()] == Some(0),
-                InstData::Brif { cond, .. } => cond == rem,
-                _ => false,
-            }
+            && self.only_tested(f, rem)
         {
             let size = if ty == Type::I64 {
                 Size::S64
@@ -4590,9 +4582,27 @@ impl Codegen {
         self.rax = q;
     }
 
+    /// Whether all that is read of `r`, a result of the instruction being
+    /// emitted, is whether it is 0, by the next instruction.
+    fn only_tested(&self, f: &Function, r: Value) -> bool {
+        let Some((next, _)) = self.next_code(f) else {
+            return false;
+        };
+        let tests = match *f.inst(next) {
+            InstData::Icmp {
+                cc: IntCC::Eq | IntCC::Ne,
+                args: [x, y],
+            } => x == r && self.konst[y.index()] == Some(0),
+            InstData::Brif { cond, .. } => cond == r,
+            _ => false,
+        };
+        tests && self.unread(f, r, false)
+    }
+
     /// Division by the constant `c` without `div`, if `c` is not one it must
     /// trap on (0, or -1 for a signed quotient, which overflows on the
-    /// minimum). The quotient ends in `rax` and the remainder in `rdx`.
+    /// minimum). Where only the quotient or only the remainder is asked for,
+    /// it is computed in its own register.
     #[allow(clippy::too_many_arguments)]
     fn divide_by_const(
         &mut self,
@@ -4626,116 +4636,186 @@ impl Codegen {
             self.rax = q;
             return true;
         }
-        let a_bits = bits as u8;
-        if signed {
-            let Some(how) = divide::signed(d, bits) else {
-                return false;
-            };
-            self.ld(RCX, x);
-            self.avail = None;
-            let a = &mut self.asm;
-            match how {
-                divide::Signed::Pow2 { k, neg } => {
-                    // n + (n < 0 ? 2^k - 1 : 0), rounding towards zero.
-                    a.mov_load(Size::S64, RAX, RCX);
-                    a.shift_imm(w, Shift::Sar, RAX, a_bits - 1);
-                    a.shift_imm(w, Shift::Shr, RAX, a_bits - k as u8);
-                    a.alu(w, Alu::Add, RAX, RCX);
-                    if rem.is_some() {
-                        a.mov_load(Size::S64, RDX, RAX);
-                        if k <= 31 {
-                            a.alu_imm(w, Alu::And, RDX, (-(1i64 << k)) as i32);
-                        } else {
-                            a.shift_imm(w, Shift::Sar, RDX, k as u8);
-                            a.shift_imm(w, Shift::Shl, RDX, k as u8);
-                        }
-                        a.neg(w, RDX);
-                        a.alu(w, Alu::Add, RDX, RCX);
+        use divide::{Signed, Unsigned};
+        let sign = bits as u8 - 1;
+        let mask = |k: u32| ((1u64 << k) - 1) as i32;
+        let how = if signed {
+            divide::signed(d, bits).map(Ok)
+        } else {
+            divide::unsigned(if w { d as u64 } else { d as u32 as u64 }, bits).map(Err)
+        };
+        let Some(how) = how else {
+            return false;
+        };
+        // `x`: in its own register, if the division does not write that.
+        let n = match self.reg_of(x) {
+            Some(g) if g != RAX && g != RDX && self.only_rax != Some(x) => g,
+            _ => {
+                self.ld(RCX, x);
+                RCX
+            }
+        };
+        self.avail = None;
+        let tested = q.is_none() && rem.is_some_and(|rem| self.only_tested(f, rem));
+        if tested
+            && let Ok(Signed::Pow2 { k, .. }) | Err(Unsigned::Pow2 { k }) = how
+            && k <= 31
+        {
+            self.asm.test_imm(w, n.into(), mask(k));
+            self.flags = rem.map(|rem| (rem, Cond::NE));
+            return true;
+        }
+        // Where the one result goes; of two, the quotient is made in `rax` and
+        // the remainder in `rdx`.
+        let one = q.xor(rem);
+        let (d, unread) = match one.map(|r| self.target(f, r)) {
+            Some((d, unread)) if d != RDX => (d, unread),
+            _ => (RAX, false),
+        };
+        let by_mask = matches!(how, Err(Unsigned::Pow2 { .. }));
+        // The quotient's register; and, if there is a remainder, that of the
+        // multiple of `c` to take from `x`.
+        let (qd, m) = match q {
+            Some(_) => (d, RDX),
+            None => (RAX, RAX),
+        };
+        match how {
+            Ok(Signed::Pow2 { k, neg }) => {
+                // n + (n < 0 ? 2^k - 1 : 0), rounding towards zero.
+                let qd = if qd == n { RAX } else { qd };
+                let a = &mut self.asm;
+                a.mov_load(Size::S64, qd, n);
+                if k > 1 {
+                    a.shift_imm(w, Shift::Sar, qd, sign);
+                }
+                a.shift_imm(w, Shift::Shr, qd, sign + 1 - k as u8);
+                a.alu(w, Alu::Add, qd, n);
+                if rem.is_some() {
+                    if m != qd {
+                        a.mov_load(Size::S64, m, qd);
                     }
-                    a.shift_imm(w, Shift::Sar, RAX, k as u8);
-                    if neg {
-                        a.neg(w, RAX);
+                    if k <= 31 {
+                        a.alu_imm(w, Alu::And, m, (-(1i64 << k)) as i32);
+                    } else {
+                        a.shift_imm(w, Shift::Sar, m, k as u8);
+                        a.shift_imm(w, Shift::Shl, m, k as u8);
                     }
                 }
-                divide::Signed::Magic {
-                    magic,
-                    shift,
-                    add,
-                    neg,
-                } => {
-                    if w {
-                        self.imm64(RAX, magic);
+                if q.is_some() {
+                    a.shift_imm(w, Shift::Sar, qd, k as u8);
+                    if neg {
+                        a.neg(w, qd);
+                    }
+                }
+                if qd != d
+                    && let Some(q) = one.filter(|_| rem.is_none())
+                {
+                    self.done(q, qd, false);
+                    return true;
+                }
+            }
+            Ok(Signed::Magic {
+                magic,
+                shift,
+                add,
+                neg,
+            }) => {
+                if w {
+                    self.imm64(RAX, magic);
+                } else {
+                    self.asm.mov_imm32(false, RAX, magic as i32);
+                }
+                let a = &mut self.asm;
+                a.mul_wide(w, true, n);
+                if add {
+                    a.alu(w, if neg { Alu::Sub } else { Alu::Add }, RDX, n);
+                }
+                if shift > 0 {
+                    a.shift_imm(w, Shift::Sar, RDX, shift as u8);
+                }
+                a.mov_load(Size::S64, qd, RDX);
+                a.shift_imm(w, Shift::Shr, qd, sign);
+                a.alu(w, Alu::Add, qd, RDX);
+                if rem.is_some() {
+                    a.imul_imm(w, m, qd, c);
+                }
+            }
+            Err(Unsigned::Pow2 { k }) => {
+                let a = &mut self.asm;
+                if q.is_some() {
+                    if qd != n {
+                        a.mov_load(Size::S64, qd, n);
+                    }
+                    a.shift_imm(w, Shift::Shr, qd, k as u8);
+                }
+                if rem.is_some() {
+                    let rd = if q.is_some() { RDX } else { d };
+                    if rd != n {
+                        a.mov_load(Size::S64, rd, n);
+                    }
+                    if k <= 31 {
+                        a.alu_imm(w, Alu::And, rd, mask(k));
                     } else {
-                        self.asm.mov_imm32(false, RAX, magic as i32);
-                    }
-                    let a = &mut self.asm;
-                    a.mul_wide(w, true, RCX);
-                    if add {
-                        a.alu(w, if neg { Alu::Sub } else { Alu::Add }, RDX, RCX);
-                    }
-                    if shift > 0 {
-                        a.shift_imm(w, Shift::Sar, RDX, shift as u8);
-                    }
-                    a.mov_load(Size::S64, RAX, RDX);
-                    a.shift_imm(w, Shift::Shr, RAX, a_bits - 1);
-                    a.alu(w, Alu::Add, RAX, RDX);
-                    if rem.is_some() {
-                        a.imul_imm(w, RDX, RAX, c);
-                        a.neg(w, RDX);
-                        a.alu(w, Alu::Add, RDX, RCX);
+                        a.shift_imm(w, Shift::Shl, rd, 64 - k as u8);
+                        a.shift_imm(w, Shift::Shr, rd, 64 - k as u8);
                     }
                 }
             }
-        } else {
-            let du = if w { d as u64 } else { d as u32 as u64 };
-            let Some(how) = divide::unsigned(du, bits) else {
-                return false;
-            };
-            self.ld(RCX, x);
-            self.avail = None;
-            match how {
-                divide::Unsigned::Pow2 { k } => {
-                    let a = &mut self.asm;
-                    a.mov_load(Size::S64, RAX, RCX);
-                    a.shift_imm(w, Shift::Shr, RAX, k as u8);
-                    if rem.is_some() {
-                        a.mov_load(Size::S64, RDX, RCX);
-                        if k <= 31 {
-                            a.alu_imm(w, Alu::And, RDX, ((1u32 << k) - 1) as i32);
-                        } else {
-                            a.shift_imm(w, Shift::Shl, RDX, 64 - k as u8);
-                            a.shift_imm(w, Shift::Shr, RDX, 64 - k as u8);
-                        }
-                    }
+            Err(Unsigned::Magic { magic, shift, add }) => {
+                if w {
+                    self.imm64(RAX, magic as i64);
+                } else {
+                    self.asm.mov_imm32(false, RAX, magic as u32 as i32);
                 }
-                divide::Unsigned::Magic { magic, shift, add } => {
-                    if w {
-                        self.imm64(RAX, magic as i64);
-                    } else {
-                        self.asm.mov_imm32(false, RAX, magic as u32 as i32);
+                let a = &mut self.asm;
+                a.mul_wide(w, false, n);
+                if add {
+                    if qd != n {
+                        a.mov_load(Size::S64, qd, n);
                     }
-                    let a = &mut self.asm;
-                    a.mul_wide(w, false, RCX);
-                    if add {
-                        a.mov_load(Size::S64, RAX, RCX);
-                        a.alu(w, Alu::Sub, RAX, RDX);
-                        a.shift_imm(w, Shift::Shr, RAX, 1);
-                        a.alu(w, Alu::Add, RAX, RDX);
-                    } else {
-                        a.mov_load(Size::S64, RAX, RDX);
-                    }
-                    if shift > 0 {
-                        a.shift_imm(w, Shift::Shr, RAX, shift as u8);
-                    }
-                    if rem.is_some() {
-                        a.imul_imm(w, RDX, RAX, c);
-                        a.neg(w, RDX);
-                        a.alu(w, Alu::Add, RDX, RCX);
-                    }
+                    a.alu(w, Alu::Sub, qd, RDX);
+                    a.shift_imm(w, Shift::Shr, qd, 1);
+                    a.alu(w, Alu::Add, qd, RDX);
+                } else {
+                    a.mov_load(Size::S64, qd, RDX);
+                }
+                if shift > 0 {
+                    a.shift_imm(w, Shift::Shr, qd, shift as u8);
+                }
+                if rem.is_some() {
+                    a.imul_imm(w, m, qd, c);
                 }
             }
         }
-        self.def_quotient_remainder(f, ty, q, rem, self.q_first);
+        let a = &mut self.asm;
+        match (one, rem) {
+            (Some(q), None) => self.done(q, d, unread),
+            (Some(rem), _) => {
+                if tested {
+                    a.alu(w, Alu::Cmp, n, RAX);
+                    self.flags = Some((rem, Cond::NE));
+                    return true;
+                }
+                if by_mask {
+                } else if d == RAX {
+                    a.neg(w, RAX);
+                    a.alu(w, Alu::Add, RAX, n);
+                } else {
+                    if d != n {
+                        a.mov_load(Size::S64, d, n);
+                    }
+                    a.alu(w, Alu::Sub, d, RAX);
+                }
+                self.done(rem, d, unread);
+            }
+            (None, _) => {
+                if !by_mask {
+                    a.neg(w, RDX);
+                    a.alu(w, Alu::Add, RDX, n);
+                }
+                self.def_quotient_remainder(f, ty, q, rem, self.q_first);
+            }
+        }
         true
     }
 
@@ -4924,26 +5004,26 @@ impl Codegen {
         self.asm.ucomisd(a, b);
     }
 
-    /// After `float_flags`, leaves `x cc y` in `al` (0 or 1, the rest of `rax`
-    /// unspecified).
+    /// After `float_flags`, leaves `x cc y` in `d`'s low byte (0 or 1, the
+    /// rest unspecified).
     #[inline(never)]
-    fn float_bool(&mut self, cc: FloatCC) {
+    fn float_bool(&mut self, cc: FloatCC, d: Gpr) {
         let a = &mut self.asm;
         match cc {
             FloatCC::Eq => {
-                a.setcc(Cond::E, RAX);
+                a.setcc(Cond::E, d);
                 a.setcc(Cond::NP, RCX);
-                a.alu_sized(Size::S8, Alu::And, RAX, RCX);
+                a.alu_sized(Size::S8, Alu::And, d, RCX);
             }
             FloatCC::Ne => {
-                a.setcc(Cond::NE, RAX);
+                a.setcc(Cond::NE, d);
                 a.setcc(Cond::P, RCX);
-                a.alu_sized(Size::S8, Alu::Or, RAX, RCX);
+                a.alu_sized(Size::S8, Alu::Or, d, RCX);
             }
-            FloatCC::Gt | FloatCC::Lt => a.setcc(Cond::A, RAX),
-            FloatCC::Ge | FloatCC::Le => a.setcc(Cond::AE, RAX),
-            FloatCC::Ordered => a.setcc(Cond::NP, RAX),
-            FloatCC::Unordered => a.setcc(Cond::P, RAX),
+            FloatCC::Gt | FloatCC::Lt => a.setcc(Cond::A, d),
+            FloatCC::Ge | FloatCC::Le => a.setcc(Cond::AE, d),
+            FloatCC::Ordered => a.setcc(Cond::NP, d),
+            FloatCC::Unordered => a.setcc(Cond::P, d),
         }
     }
 
