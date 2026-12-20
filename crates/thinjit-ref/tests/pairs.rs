@@ -3,7 +3,8 @@
 //! a given one. Each pair is tried with the value as either operand and with
 //! each way to end (`END`). The rest is random: types, constants, where
 //! operands come from, whether a value is used again, and whether a block
-//! starts between the two. Each small function must compute what Cranelift's
+//! starts between the two: reached by a jump, by a branch, or also from a
+//! block that comes later. Each small function must compute what Cranelift's
 //! does.
 //!
 //! `THINJIT_PAIR_ROUNDS` sets how often each is tried (default 20, or 2
@@ -14,7 +15,7 @@ use thinjit::ir::{
     ConvertOp, OverflowOp, UnaryOp,
 };
 use thinjit::{
-    FloatCC, FuncId, Function, FunctionBuilder, IntCC, Module,
+    Block, FloatCC, FuncId, Function, FunctionBuilder, IntCC, Module,
     Type::{self, *},
     Value,
 };
@@ -145,6 +146,9 @@ struct Pair<'a, 'b> {
     constants: Vec<i64>,
     /// Values to use once more at the end.
     again: Vec<Value>,
+    /// Blocks to put at the end: they change the flags and go to the other
+    /// block, or return.
+    far: Vec<(Block, Option<Block>)>,
 }
 
 impl Pair<'_, '_> {
@@ -363,6 +367,55 @@ impl Pair<'_, '_> {
         Some(r)
     }
 
+    /// Goes on in a new block, at times.
+    fn gap(&mut self) {
+        if self.rng.below(4) == 0 {
+            let next = self.b.create_block();
+            self.b.ins().jump(next, &[]);
+            self.b.switch_to_block(next);
+        }
+    }
+
+    /// Goes on in a new block after a branch: on `v`, a comparison of it, or
+    /// something else. The other way returns, or comes to the same block.
+    fn branch(&mut self, v: Value) {
+        let int = self.b.value_type(v) != F64;
+        let c = match self.rng.below(4) {
+            0 | 1 if int => v,
+            2 if int => {
+                let cc = self.rng.pick(&[IntCC::Eq, IntCC::Slt]);
+                self.b.ins().icmp_imm(cc, v, 0)
+            }
+            3 => self.operand(I64),
+            _ => {
+                let w = self.operand(I64);
+                self.b.ins().icmp(IntCC::Ult, w, self.x)
+            }
+        };
+        let [next, far] = [(); 2].map(|()| self.b.create_block());
+        match self.rng.below(2) {
+            0 => self.b.ins().brif(c, next, &[], far, &[]),
+            _ => self.b.ins().brif(c, far, &[], next, &[]),
+        };
+        let back = (self.rng.below(2) == 0).then_some(next);
+        self.far.push((far, back));
+        self.b.switch_to_block(next);
+    }
+
+    /// Fills the blocks of `branch` that come last.
+    fn finish_far(&mut self) {
+        for (far, back) in std::mem::take(&mut self.far) {
+            self.b.switch_to_block(far);
+            let w = self.b.ins().load(I64, self.words, 8);
+            let c = self.b.ins().icmp(IntCC::Slt, w, self.x);
+            self.b.ins().store(c, self.words, 16);
+            match back {
+                Some(next) => self.b.ins().jump(next, &[]),
+                None => self.b.ins().return_(&[w]),
+            };
+        }
+    }
+
     /// Double `v`, with one NaN for all: which one an operation gives is open.
     fn plain(&mut self, v: Value) -> Value {
         let nan = self.b.ins().fcmp(FloatCC::Unordered, v, v);
@@ -388,11 +441,16 @@ impl Pair<'_, '_> {
             End::Branch | End::Zero if int => {
                 let c = match end {
                     End::Zero => {
+                        self.gap();
                         let cc = self.rng.pick(&[IntCC::Eq, IntCC::Ne, IntCC::Slt]);
                         self.b.ins().icmp_imm(cc, v, 0)
                     }
                     _ => v,
                 };
+                if self.rng.below(4) == 0 {
+                    self.again.push(c);
+                }
+                self.gap();
                 let [one, two, join] = [(); 3].map(|()| self.b.create_block());
                 let r = self.b.append_block_param(join, I64);
                 let (then, other) = match self.rng.below(2) {
@@ -468,6 +526,7 @@ fn build(
         helper: h,
         constants: Vec::new(),
         again: Vec::new(),
+        far: Vec::new(),
     };
     let start = p.operand(ty);
     let first_side = p.rng.below(2) == 0;
@@ -478,10 +537,15 @@ fn build(
     if p.rng.below(4) == 0 {
         p.again.push(v);
     }
-    // Between the two: nothing, the start of a block, or one that gets the
-    // value as its parameter.
-    match p.rng.below(8) {
+    // Between the two: nothing, the start of a block, one that gets the value
+    // as its parameter, or one after a branch.
+    match p.rng.below(10) {
         0 => {
+            if p.rng.below(3) == 0 {
+                let w = p.operand(I64);
+                let w = p.b.ins().iadd(w, p.x);
+                p.again.push(w);
+            }
             let next = p.b.create_block();
             p.b.ins().jump(next, &[]);
             p.b.switch_to_block(next);
@@ -493,10 +557,12 @@ fn build(
             p.b.switch_to_block(next);
             v = param;
         }
+        2 | 3 => p.branch(v),
         _ => {}
     }
     let r = p.apply(pair.1, v, side)?;
     p.finish(r, end);
+    p.finish_far();
     let constants = p.constants;
     b.finalize();
     Some((f, constants))

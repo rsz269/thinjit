@@ -809,6 +809,20 @@ Not done, as each would need `rax` to be given to values, which nearly every ins
 
 The random functions always divided by a constant for the quotient and the remainder together. They now also ask for one of them, and for whether the remainder is 0.
 
+### x86-64: flags kept into the next block (2026-12-20)
+
+A block used to start with nothing known of the flags. If the only way into it is to fall out of the block before, they still say what they did there (`falls_into`, which doubles kept from slots use already). So `and rdi, 3`, a jump to the next block and there `test rdi, rdi; jne` needs no `test`. The same holds after a branch, for both a bool and the value an `and`, `or`, `xor`, `add` or `sub` made.
+
+- The flags are kept only where their value is also used in another block. That is one check at each branch, instead of a walk at the start of nearly every block.
+- `and`, `or` and `xor` of bools and other 8-bit integers work on the low byte, so that their flags say whether it is 0.
+- `x & c` read only by the next block's first instruction, which compares it with 0, is a `test x, c` without a copy (`tested_next`).
+
+The host's 65 benchmarks, lowest of 11 runs: 0.992× the instructions (`collatz` 0.910×, `pool_map` 0.930×, `fizzbuzz` 0.959×) and 0.996× the cycles. `collatz` is not faster (1.01×): its time goes to branches predicted wrongly. Compiling the host's functions takes 1.009× the instructions, 0.02% of the host's time.
+
+Tried and not kept: passing on what `rax` holds too. It saved 200 of 1,009,000 bytes of code and made compiling 0.3% slower.
+
+The test of pairs now also puts a branch between the two instructions, at times with a second way into the block, from code that changes the flags. Of 12 bugs planted in this, the tests catch 11. The other leaves out a check that is made a second time elsewhere.
+
 ### Against current Cranelift (2026-12-13)
 
 `thinjit-ref` is built against Cranelift 0.138.1, the latest release, and `compare` also runs Cranelift with `regalloc_algorithm=single_pass`, its register allocator for compile speed ("1pass" below). Cranelift `main` (0.140.0-dev, wasmtime `b3e41b6`) was built in a separate worktree; it needed no change to the translation. The differential test passes 20,000 cases against both, with Cranelift's verifier on (`THINJIT_REF_VERIFY=1`) and off.

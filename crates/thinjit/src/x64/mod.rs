@@ -615,13 +615,16 @@ impl Codegen {
                 out.loops_aligned = true;
             }
             self.asm.bind(self.labels[block.index()]);
-            // Reached from elsewhere: nothing known about `rax`, unless the
-            // block before left in it what this one returns (`returned`).
-            self.rax = self.returned.filter(|&v| self.only_rax == Some(v));
-            self.zero_flags = None;
-            if self.slot_xmms != 0 && !self.falls_into(func, before, block) {
+            // Reached from elsewhere: nothing known about the flags and `rax`,
+            // unless the block before left in it what this one returns
+            // (`returned`).
+            if (self.slot_xmms != 0 || self.flags.is_some() || self.zero_flags.is_some())
+                && !self.falls_into(func, before, block)
+            {
                 self.slot_xmms = 0;
+                (self.flags, self.zero_flags) = (None, None);
             }
+            self.rax = self.returned.filter(|&v| self.only_rax == Some(v));
             before = Some(block);
             // An entry of its own: its prologue.
             if i > 0
@@ -2715,6 +2718,16 @@ impl Codegen {
         uses == 1
     }
 
+    /// Keeps what the flags say after a branch, for the block that follows if
+    /// this is the only way to it (`falls_into`), where it is of a value used
+    /// in other blocks.
+    #[inline(always)]
+    fn keep_flags(&mut self, flags: Option<(Value, Cond)>, zero_flags: Option<(Value, bool)>) {
+        let elsewhere = |v: Value| self.span[v.index()].home == SHARED;
+        self.flags = flags.filter(|&(v, _)| elsewhere(v));
+        self.zero_flags = zero_flags.filter(|&(v, _)| elsewhere(v));
+    }
+
     /// Whether the only way into `block` is from `before`, laid out right before
     /// it, by an edge without arguments: the registers are as that left them.
     /// (Also where the code of `before` goes a second time (`small_head`): what
@@ -2728,7 +2741,21 @@ impl Codegen {
             return false;
         }
         match *f.inst(last) {
-            InstData::Jump { dest } => dest.block == block && dest.args.is_empty(),
+            InstData::Jump { dest } => {
+                // Past blocks that only jump on (`thread_jumps`).
+                let mut dest = dest;
+                while dest.args.is_empty() && dest.block != block {
+                    let to = dest.block;
+                    if self.goto[to.index()] == to || self.entered[to.index()].count != 1 {
+                        return false;
+                    }
+                    match f.block_insts(to).last().map(|&i| *f.inst(i)) {
+                        Some(InstData::Jump { dest: on }) => dest = on,
+                        _ => return false,
+                    }
+                }
+                dest.args.is_empty()
+            }
             InstData::Brif {
                 then_dest,
                 else_dest,
@@ -2826,6 +2853,29 @@ impl Codegen {
             return Some(jump);
         }
         None
+    }
+
+    /// Whether `r`, of the instruction being emitted, is read only where the
+    /// `next` block starts, which tests it for 0 with the flags this
+    /// instruction leaves (`falls_into`).
+    fn tested_next(&self, f: &Function, r: Value, next: Option<Block>) -> bool {
+        let Span { home, uses, .. } = self.span[r.index()];
+        if home != SHARED || uses != 1 {
+            return false;
+        }
+        let (Some(to), Some((jump, _))) = (next, self.next_code(f)) else {
+            return false;
+        };
+        let first = (f.block_insts(to).iter()).find(|i| !self.no_code[i.index()]);
+        let tests = first.is_some_and(|&i| match *f.inst(i) {
+            InstData::Brif { cond, .. } => cond == r,
+            InstData::Icmp {
+                cc: IntCC::Eq | IntCC::Ne,
+                args: [x, y],
+            } => x == r && self.konst[y.index()] == Some(0),
+            _ => false,
+        });
+        tests && matches!(f.inst(jump), InstData::Jump { .. }) && self.falls_into(f, self.block, to)
     }
 
     /// Jumps to `l` if `test` holds.
@@ -3482,7 +3532,7 @@ impl Codegen {
                     }
                 }
             }
-            InstData::Binary { op, args: [x, y] } => self.binary(f, op, x, y, result()),
+            InstData::Binary { op, args: [x, y] } => self.binary(f, op, x, y, result(), next),
             InstData::Overflow { op, args: [x, y] } => {
                 let w = f.value_type(x) == Type::I64;
                 let rs = f.inst_results(inst);
@@ -4080,6 +4130,8 @@ impl Codegen {
                 }
                 if Some(self.goto[dest.block.index()]) != next {
                     self.asm.jmp(self.labels[dest.block.index()]);
+                } else if dest.args.is_empty() {
+                    self.keep_flags(flags, zero_flags);
                 }
             }
             InstData::Brif {
@@ -4099,6 +4151,9 @@ impl Codegen {
                     }
                     return Ok(());
                 }
+                // (No edge to a block that keeps them has arguments, so no move
+                // comes after.)
+                self.keep_flags(flags, zero_flags);
                 // The condition under which `cond` is true, in the flags.
                 let test = match (flags, self.unequal.take()) {
                     (Some((v, c)), _) if v == cond => Test::One(c),
@@ -4111,6 +4166,7 @@ impl Codegen {
                         let size = size_of(f.value_type(cond));
                         let c = self.reg_for(cond, RAX);
                         self.asm.test(size, c, c);
+                        (self.flags, self.zero_flags) = (None, None);
                         Test::One(Cond::NE)
                     }
                 };
@@ -4172,7 +4228,15 @@ impl Codegen {
         Ok(())
     }
 
-    fn binary(&mut self, f: &Function, op: BinaryOp, x: Value, y: Value, r: Value) {
+    fn binary(
+        &mut self,
+        f: &Function,
+        op: BinaryOp,
+        x: Value,
+        y: Value,
+        r: Value,
+        next: Option<Block>,
+    ) {
         let opcode = match op {
             BinaryOp::Fadd => Some(0x58),
             BinaryOp::Fmul => Some(0x59),
@@ -4212,10 +4276,11 @@ impl Codegen {
                 if op == BinaryOp::Band
                     && !narrow
                     && x != y
-                    && self.unread(f, r, true)
                     && let (x, y) = self.mask_last(f, x, y)
                     // (A constant from a block laid out later is not folded.)
                     && self.konst[x.index()].is_none()
+                    && (self.unread(f, r, true)
+                        || self.konst[y.index()].is_some() && self.tested_next(f, r, next))
                 {
                     self.test_bits(f, w, x, y, r);
                     return;
@@ -4276,10 +4341,17 @@ impl Codegen {
                     }
                     _ => {
                         self.ld(d, x);
-                        self.alu_v(w, alu, d, y);
-                        if !narrow {
-                            let full =
-                                matches!(op, BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor);
+                        let full = matches!(op, BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor);
+                        if ty == Type::I8 && full {
+                            // In the low byte only, for the flags.
+                            match self.konst[y.index()] {
+                                Some(c) => self.asm.alu_imm_sized(Size::S8, alu, d, c),
+                                None => self.asm.alu_sized(Size::S8, alu, d, self.held(y)),
+                            }
+                        } else {
+                            self.alu_v(w, alu, d, y);
+                        }
+                        if !narrow || ty == Type::I8 && full {
                             self.zero_flags = Some((r, full));
                         }
                     }

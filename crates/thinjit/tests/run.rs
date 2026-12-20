@@ -2990,6 +2990,160 @@ fn division_by_constants_in_place() {
     }
 }
 
+/// What an instruction leaves in the flags is used in the block that follows,
+/// if no other block goes there and nothing has changed them.
+#[test]
+fn flags_kept_into_the_next_block() {
+    let mut m = Module::new();
+    // `gap`: how the second block is reached. 0: a jump. 1: a branch on the
+    // same value. 2: a branch on another one, which takes a `test`. 3: as 1,
+    // and from a block at the end that changes the flags. 4: a jump past a
+    // block that only jumps, to which that one goes too. 5: as 0, and the
+    // value is read nowhere else.
+    for gap in 0..6 {
+        let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+            let (x, y) = (p[0], p[1]);
+            let [next, far, yes, no, hop] = [(); 5].map(|()| b.create_block());
+            let v = b.ins().band_imm(x, 3);
+            match gap {
+                0 | 5 => b.ins().jump(next, &[]),
+                1 | 3 => b.ins().brif(v, next, &[], far, &[]),
+                2 => b.ins().brif(y, next, &[], far, &[]),
+                _ => b.ins().brif(v, hop, &[], far, &[]),
+            };
+            if gap == 4 {
+                b.switch_to_block(hop);
+                b.ins().jump(next, &[]);
+            }
+            b.switch_to_block(next);
+            let t = b.ins().icmp_imm(IntCC::Eq, v, 0);
+            b.ins().brif(t, yes, &[], no, &[]);
+            for (at, k) in [(yes, 10), (no, 20)] {
+                b.switch_to_block(at);
+                // The last one does not read `v`: it is only tested.
+                let k = b.ins().iconst(I64, k);
+                let r = if gap == 5 { k } else { b.ins().iadd(v, k) };
+                b.ins().return_(&[r]);
+            }
+            b.switch_to_block(far);
+            let t = b.ins().icmp(IntCC::Slt, x, y);
+            match gap {
+                3 => b.ins().jump(next, &[]),
+                4 => b.ins().brif(t, hop, &[], no, &[]),
+                _ => {
+                    let t = b.ins().uextend(I64, t);
+                    b.ins().return_(&[t])
+                }
+            };
+        });
+        for (x, y) in [0, 1, 2, 4, 7, -4, -1]
+            .iter()
+            .flat_map(|&x| [(x, 0), (x, 5)])
+        {
+            let v = x & 3;
+            let tested = if v == 0 { 10 } else { 20 + v };
+            let only = if v == 0 { 10 } else { 20 };
+            let less = i64::from(x < y);
+            let want = match gap {
+                1 if v == 0 => less,
+                2 if y == 0 => less,
+                4 if v == 0 && x >= y => 20,
+                5 => only,
+                _ => tested,
+            };
+            assert_eq!((gap, x, y, f(x, y)), (gap, x, y, want));
+        }
+    }
+    // Not if an instruction between changes them, nor where a loop comes back
+    // with others: `v` is read once, at the start of the next block.
+    for looped in [false, true] {
+        let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+            let [next, yes, no, back] = [(); 4].map(|()| b.create_block());
+            let slot = b.create_stack_slot(8);
+            let (x, y) = (p[0], p[1]);
+            b.ins().stack_store(y, slot, 0);
+            let v = b.ins().band_imm(x, 3);
+            if !looped {
+                let t = b.ins().iadd(x, y);
+                b.ins().stack_store(t, slot, 0);
+            }
+            b.ins().jump(next, &[]);
+            b.switch_to_block(next);
+            let t = b.ins().icmp_imm(IntCC::Eq, v, 0);
+            b.ins().brif(t, yes, &[], no, &[]);
+            for (at, k) in [(no, 2000), (yes, 1000)] {
+                b.switch_to_block(at);
+                let n = b.ins().stack_load(I64, slot, 0);
+                let n = b.ins().iadd_imm(n, k);
+                b.ins().stack_store(n, slot, 0);
+                // Round again, up to 5000.
+                match looped {
+                    true => {
+                        let more = b.ins().icmp_imm(IntCC::Slt, n, 5000);
+                        b.ins().brif(more, next, &[], back, &[]);
+                    }
+                    false => {
+                        b.ins().jump(back, &[]);
+                    }
+                }
+            }
+            b.switch_to_block(back);
+            let n = b.ins().stack_load(I64, slot, 0);
+            b.ins().return_(&[n]);
+        });
+        for (x, y) in [(0, 0), (0, 1), (1, 0), (3, -3), (4, -4), (-1, 1), (8, 7)] {
+            let step = if x & 3 == 0 { 1000 } else { 2000 };
+            let mut want = if looped { y } else { x + y };
+            loop {
+                want += step;
+                if !looped || want >= 5000 {
+                    break;
+                }
+            }
+            assert_eq!((looped, x, y, f(x, y)), (looped, x, y, want));
+        }
+    }
+    // Bools, of which only the low byte counts: combined, stored, and branched
+    // on in the next block.
+    for op in ["and", "or", "xor", "or 1"] {
+        let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+            let [next, yes, no] = [(); 3].map(|()| b.create_block());
+            let s = b.ins().icmp(IntCC::Slt, p[0], p[1]);
+            // Bits above the low byte that do not belong to it.
+            let t = b.ins().ireduce(I8, p[0]);
+            let v = match op {
+                "and" => b.ins().band(t, s),
+                "or" => b.ins().bor(t, s),
+                "xor" => b.ins().bxor(t, s),
+                _ => b.ins().bor_imm(t, 1),
+            };
+            b.ins().jump(next, &[]);
+            b.switch_to_block(next);
+            b.ins().brif(v, yes, &[], no, &[]);
+            b.switch_to_block(yes);
+            let r = b.ins().uextend(I64, v);
+            b.ins().return_(&[r]);
+            b.switch_to_block(no);
+            let r = b.ins().uextend(I64, v);
+            let r = b.ins().iadd_imm(r, 1000);
+            b.ins().return_(&[r]);
+        });
+        for x in [0, 1, 255, 256, 0x100_0001, -256, -1, i64::MIN] {
+            for y in [0, 300, -300] {
+                let (t, s) = (x as u8, u8::from(x < y));
+                let v = match op {
+                    "and" => t & s,
+                    "or" => t | s,
+                    "xor" => t ^ s,
+                    _ => t | 1,
+                };
+                let want = i64::from(v) + if v == 0 { 1000 } else { 0 };
+                assert_eq!((op, x, y, f(x, y)), (op, x, y, want));
+            }
+        }
+    }
+}
+
 /// Arithmetic and comparisons on two constants, which are folded.
 #[test]
 fn folded_constants() {

@@ -126,9 +126,9 @@ Register allocation:
 Instruction selection:
 
 - **Memory operands.** A 32- or 64-bit load used once, by the next instruction, folds into a comparison, an integer operation or an `imul`; an `f64` load into float arithmetic. A byte load that only feeds a branch becomes `cmp byte ptr [m], 0`.
-- **Flags of arithmetic.** A comparison with zero uses the flags that `and`, `or`, `xor`, `add` or `sub` already set.
+- **Flags of arithmetic.** A comparison with zero uses the flags that `and`, `or`, `xor`, `add` or `sub` already set, also in the next block if nothing else goes there.
 - **Float equality.** A branch on `==` or `!=` of floats is two jumps on the flags, the second for NaN, without making the bool.
-- **Division.** A remainder only compared with zero is tested in `rdx`.
+- **Division.** A quotient or remainder by a constant is computed in the result's own register. A remainder only compared with zero is not moved out of `rdx`, and by a constant is not computed at all.
 - **Short forms:** `test` for comparisons with zero, 8- and 16-bit `cmp` for narrow integers, and 2-byte backward branches.
 
 ### Only on AArch64
