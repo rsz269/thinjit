@@ -552,6 +552,11 @@ pub enum InstData {
     /// narrower than `ty`. Unaligned accesses are allowed. A load marked
     /// `notrap` reads memory the front end promises is there, so it may be
     /// left out when nothing uses its result (`FunctionBuilder::load_notrap`).
+    ///
+    /// A load may give what the function itself last stored or loaded at the
+    /// same place, without reading memory again, if no call, atomic access or
+    /// fence comes between. What another thread or a signal handler writes is
+    /// read with `AtomicLoad`.
     Load {
         ty: Type,
         access: Type,

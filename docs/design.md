@@ -823,6 +823,23 @@ Tried and not kept: passing on what `rax` holds too. It saved 200 of 1,009,000 b
 
 The test of pairs now also puts a branch between the two instructions, at times with a second way into the block, from code that changes the flags. Of 12 bugs planted in this, the tests catch 11. The other leaves out a check that is made a second time elsewhere.
 
+### x86-64: loads of what was just stored (2026-12-20)
+
+A load of 8 bytes takes the value the function itself has just stored there, or loaded from there, and reads no memory (`Known`, `take_known`). The host writes a register of its VM and reads it again in the next of its operations.
+
+- **Where.** Only across blocks with one way in, each falling out of the one before. The host's front end gives each operation blocks of its own, so within one block there was nothing to find: the first version, which stopped at the block's end, changed no code at all.
+- **The same place** is the same address value and offset; or both addresses were read from the same stack slot, with no write to it between, and no one has the slot's address. The host reads its base pointer from a variable again for each operation.
+- **What ends it.** A store through any other address, as that may be the same memory; a store that overlaps; a call, an atomic access or a fence. A load never takes a value of another type or size. At most 8 places are known at a time.
+- **How.** Candidates are noted in the prepass and decided after it, when all branches to each block have been seen. The value then counts as read at the load, so its register or slot is kept until there. The store stays.
+
+The host's 65 benchmarks, lowest of 11 runs: 0.995× the instructions and 0.995× the cycles (`builtins_mix` 0.970× the instructions, `pool_map` 0.972×). Compiling takes 1.027× the instructions and 1.033× the cycles. That is 0.06% of the host's time, and is included in the figures before.
+
+`crates/thinjit-ref/tests/memory.rs` is a new test: random chains of loads and stores through addresses that may be the same, against Cranelift. It found a miscompile in the first version, after 200,000 functions. An address read from a variable before a loop was taken for the variable's value in a later round, and so a store through it was thought to miss a place it wrote. What a known value rests on now includes the addresses of the stores it has outlived.
+
+AArch64 does not do this yet, nor what the two sections before this one describe.
+
+**Together.** Results made where they live, flags kept into the next block and these loads take the host's 65 benchmarks to 0.981× the instructions and 0.985× the cycles (lowest of 9 runs). Compiling the host's functions takes 0.971× the cycles it did the day before: the work on compile time that came first pays for all three.
+
 ### Against current Cranelift (2026-12-13)
 
 `thinjit-ref` is built against Cranelift 0.138.1, the latest release, and `compare` also runs Cranelift with `regalloc_algorithm=single_pass`, its register allocator for compile speed ("1pass" below). Cranelift `main` (0.140.0-dev, wasmtime `b3e41b6`) was built in a separate worktree; it needed no change to the translation. The differential test passes 20,000 cases against both, with Cranelift's verifier on (`THINJIT_REF_VERIFY=1`) and off.

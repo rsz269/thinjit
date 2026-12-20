@@ -206,6 +206,10 @@ pub struct Codegen {
     /// `Value`'s index (`UNSEEN` if not forwarded). Empty when there are no
     /// stack slots.
     fwd_load: Vec<u32>,
+    /// Loads that may take a value instead (`take_known`), and what is known
+    /// while looking for them.
+    taken: Vec<Taken>,
+    known: Known,
     slot_val: Vec<Option<Value>>,
     slot_fwd: Vec<u32>,
     fwd_stores: Vec<(Inst, u32)>,
@@ -745,6 +749,11 @@ impl Codegen {
         self.addr_insts.clear();
         self.bit_tests.clear();
         self.compared = None;
+        self.fwd_load.clear();
+        self.taken.clear();
+        let taken = &mut self.taken;
+        let known = &mut self.known;
+        (known.len, known.start) = (0, 0);
         let bit_tests = &mut self.bit_tests;
         let addr_insts = &mut self.addr_insts;
         let (slot_loads, slot_stores) = (&mut self.slot_loads, &mut self.slot_stores);
@@ -834,7 +843,9 @@ impl Codegen {
             }
         };
         let mut ord = 0;
-        for &b in f.layout() {
+        // Whether the block had no branch to it before the last one.
+        let mut unmet = false;
+        for (n, &b) in f.layout().iter().enumerate() {
             let here = b.index() as u32;
             // The block's start has a position of its own, before its first
             // instruction: what is live into the block is live there.
@@ -843,6 +854,14 @@ impl Codegen {
             // live from the start of the block.
             for &p in f.block_params(b) {
                 at(span, p, ord, SHARED, false, Met::Made);
+            }
+            // Whether the block before is the only way here. (That no branch
+            // from after it comes here is seen at the end.)
+            if known.len > 0 && (entered[b.index()].count != 1 || !unmet || f.is_entry(b)) {
+                known.len = 0;
+            }
+            if known.len == 0 {
+                known.start = ord;
             }
             ord += 1;
             for (inst_pos, &inst) in f.block_insts(b).iter().enumerate() {
@@ -890,6 +909,7 @@ impl Codegen {
                         offset,
                     } => {
                         let ty = f.value_type(value);
+                        known.slot_written(slot);
                         slot_use(slot, Some(ty), offset == 0);
                         slot_stores.push((ord, slot.index() as u32, value));
                         let whole = offset == 0 && ty.bytes() == f.stack_slot_size(slot);
@@ -904,6 +924,7 @@ impl Codegen {
                         read_first[slot.index()] |= entry_bit[b.index()];
                     }
                     InstData::Call { func, args } => {
+                        known.clear();
                         calls.push(ord);
                         call_sites.push((b, inst_pos as u32));
                         call_insts.push((ord, inst));
@@ -919,6 +940,7 @@ impl Codegen {
                         record_arg_hints(f, (args, conv), None, ord, span);
                     }
                     InstData::CallIndirect { sig, callee, args } => {
+                        known.clear();
                         calls.push(ord);
                         call_sites.push((b, inst_pos as u32));
                         call_insts.push((ord, inst));
@@ -933,7 +955,13 @@ impl Codegen {
                         }
                         record_arg_hints(f, (args, conv), Some(callee), ord, span);
                     }
-                    InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } => clobbers.push(ord),
+                    InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } => {
+                        known.clear();
+                        clobbers.push(ord);
+                    }
+                    InstData::AtomicLoad { .. }
+                    | InstData::AtomicStore { .. }
+                    | InstData::Fence => known.clear(),
                     InstData::TryCall { func, args, dests } => {
                         try_calls.push(ord);
                         clobbers.push(ord);
@@ -969,7 +997,13 @@ impl Codegen {
                             span[v.index()].slot_only = true;
                         }
                     }
-                    InstData::Load { addr, offset, .. } => {
+                    InstData::Load {
+                        ty,
+                        access,
+                        addr,
+                        offset,
+                        ..
+                    } => {
                         if stack_addr_fold(f, addr, offset).is_some() {
                             // Folded directly into `[rbp + disp]` at emission;
                             // `addr` is not read by this load.
@@ -983,17 +1017,36 @@ impl Codegen {
                             addr_insts.push((inst, ord));
                             rdx_clobbers.push(ord);
                         }
+                        if access == ty && ty.bytes() == 8 {
+                            let (place, from) = known.place(f, span, slot_stores, addr, ord);
+                            let r = f.inst_results(inst)[0];
+                            match known.find(place, offset) {
+                                Some(&held) if f.value_type(held.value) == ty => {
+                                    let from = from.min(held.from);
+                                    let held = Held { from, ..held };
+                                    let load = inst;
+                                    taken.push(Taken { load, ord, held });
+                                }
+                                _ => known.note(place, offset, r, from),
+                            }
+                        }
                     }
                     InstData::Store {
+                        access,
                         value,
                         addr,
                         offset,
-                        ..
                     } => {
                         if stack_addr_fold(f, addr, offset).is_some() {
+                            known.clear();
                             at(span, value, ord, here, false, Met::Read);
                             ord += 1;
                             continue;
+                        }
+                        let (place, from) = known.place(f, span, slot_stores, addr, ord);
+                        known.written(place, offset, access.bytes(), from);
+                        if access.bytes() == 8 && f.value_type(value) == access {
+                            known.note(place, offset, value, from);
                         }
                         if value != addr && is_iadd(f, addr) {
                             addr_insts.push((inst, ord));
@@ -1029,6 +1082,7 @@ impl Codegen {
                 // A block reached only from blocks it dominates, or not at
                 // all, marks nothing (`dom_order`).
                 let reached = f.is_entry(b) || entered[b.index()].reach & 1 != 0;
+                unmet = (f.layout().get(n + 1)).is_some_and(|b| entered[b.index()].count == 0);
                 for_each_target(f, inst, |c| {
                     for (n, &p) in f.block_params(c.block).iter().enumerate() {
                         if at(span, p, ord, SHARED, false, Met::Written) && n == 0 {
@@ -1087,6 +1141,9 @@ impl Codegen {
             }
         }
         loops.truncate(merged);
+        if !self.taken.is_empty() {
+            self.take_known(f);
+        }
         // Unused loads first, so that addresses are folded only into the
         // loads and stores that make code.
         self.drop_unused(f);
@@ -1269,10 +1326,8 @@ impl Codegen {
                 u != u32::MAX && u < 4 && self.slot_reads[k] > 0
             })
         {
-            self.fwd_load.clear();
             return;
         }
-        self.fwd_load.clear();
         self.fwd_load.resize(f.num_insts(), UNSEEN);
         self.slot_val.clear();
         self.slot_val.resize(n_slots, None);
@@ -1530,14 +1585,19 @@ impl Codegen {
                     BinaryOp::Sdiv | BinaryOp::Srem | BinaryOp::Udiv | BinaryOp::Urem
                 ),
                 InstData::Overflow { .. } => self.span[f.inst_results(inst)[1].index()].uses == 0,
-                // Memory the front end promises is there.
-                InstData::Load { notrap, .. } => notrap,
+                // Memory the front end promises is there, or not read.
+                InstData::Load { notrap, .. } => notrap || self.forwarded(inst).is_some(),
                 _ => false,
             };
             if pure {
                 self.no_code[inst.index()] = true;
                 if let InstData::StackLoad { slot, .. } = *f.inst(inst) {
                     self.slot_reads[slot.index()] -= 1;
+                }
+                if let Some(v) = self.forwarded(inst) {
+                    // (It does not read its address: `take_known`.)
+                    self.span[v.index()].uses -= 1;
+                    continue;
                 }
                 // (A load from a stack slot's address, folded into
                 // `[rbp + disp]`, did not count the address as a use.)
@@ -1841,12 +1901,8 @@ impl Codegen {
             ValueDef::Result(..) => return None,
         };
         match *f.inst(inst) {
-            InstData::StackLoad { .. } => {
-                let fwd = self.fwd_load.get(inst.index()).copied().unwrap_or(UNSEEN);
-                (fwd != UNSEEN)
-                    .then(|| reg(Value::new(fwd as usize)))
-                    .flatten()
-            }
+            InstData::StackLoad { .. } => self.forwarded(inst).and_then(reg),
+            InstData::Load { .. } if let Some(v) = self.forwarded(inst) => reg(v),
             InstData::Binary { op, args: [x, y] } => {
                 if op.is_float() {
                     // `y` is read after `x` is in the result's register.
@@ -2561,6 +2617,69 @@ impl Codegen {
         match self.reg_of(v) {
             Some(g) => g.into(),
             None => slot!(self, v).into(),
+        }
+    }
+
+    /// Has each load in `taken` take the value known to be in its place
+    /// (`fwd_load`), if that is so now that all branches have been seen.
+    fn take_known(&mut self, f: &Function) {
+        let private = |me: &Self, slot: u32| me.slot_uses[slot as usize] != u32::MAX;
+        for k in 0..self.taken.len() {
+            let Taken { load, ord, held: t } = self.taken[k];
+            let mut slots = t.slots;
+            let mut holds = !t.place.is_slot() || private(self, t.place.index());
+            while slots != 0 {
+                holds &= private(self, slots.trailing_zeros());
+                slots &= slots - 1;
+            }
+            // No other way into the blocks between, or back into them.
+            let mut at = f
+                .layout()
+                .partition_point(|b| self.block_start[b.index()] <= ord)
+                - 1;
+            let here = f.layout()[at];
+            while holds && self.block_start[f.layout()[at].index()] > t.from {
+                holds = self.entered[f.layout()[at].index()].count == 1;
+                at -= 1;
+            }
+            if !holds {
+                continue;
+            }
+            self.fwd_load.resize(f.num_insts(), UNSEEN);
+            self.fwd_load[load.index()] = t.value.index() as u32;
+            let s = &mut self.span[t.value.index()];
+            s.uses += 1;
+            s.reach(ord);
+            if s.home != here.index() as u32 {
+                s.home = SHARED;
+            }
+            // It does not read its address. (`fold_addrs` counts on those that
+            // are sums.)
+            if let InstData::Load { addr, .. } = *f.inst(load)
+                && !is_iadd(f, addr)
+            {
+                self.span[addr.index()].uses -= 1;
+            }
+        }
+    }
+
+    /// The value a load takes instead of reading memory (`fwd_load`).
+    fn forwarded(&self, inst: Inst) -> Option<Value> {
+        let &v = self.fwd_load.get(inst.index())?;
+        (v != UNSEEN).then(|| Value::new(v as usize))
+    }
+
+    /// Makes `r`, the result of a load, a copy of `v` (`forwarded`).
+    fn take(&mut self, f: &Function, r: Value, v: Value) {
+        if f.value_type(r) == Type::F64 {
+            let x = self.xreg_of(r).unwrap_or(XMM0);
+            self.fload(x, v);
+            self.fdef(r, x);
+            self.rax = self.avail;
+        } else {
+            let (d, unread) = self.target(f, r);
+            self.ld(d, v);
+            self.done(r, d, unread);
         }
     }
 
@@ -3726,6 +3845,10 @@ impl Codegen {
                 // next branch condition can set them directly at the load.
                 self.flags = flags;
                 self.zero_flags = zero_flags;
+                if let Some(v) = self.forwarded(inst) {
+                    self.take(f, result(), v);
+                    return Ok(());
+                }
                 let m = if let Some((slot, off)) = stack_addr_fold(f, addr, offset) {
                     frame_at!(self, self.slot_disp[slot.index()] + off)
                 } else {
@@ -3879,23 +4002,8 @@ impl Codegen {
                 slot: ss,
                 offset,
             } => {
-                let fwd = self.fwd_load.get(inst.index()).copied().unwrap_or(UNSEEN);
-                if fwd != UNSEEN {
-                    let v = Value::new(fwd as usize);
-                    if ty == Type::F64 {
-                        if let Some(x) = self.xreg_of(result()) {
-                            self.fload(x, v);
-                            self.rax = self.avail;
-                        } else {
-                            self.fload(XMM0, v);
-                            self.fdef(result(), XMM0);
-                            self.rax = self.avail;
-                        }
-                    } else {
-                        let (d, unread) = self.target(f, result());
-                        self.ld(d, v);
-                        self.done(result(), d, unread);
-                    }
+                if let Some(v) = self.forwarded(inst) {
+                    self.take(f, result(), v);
                     return Ok(());
                 }
                 if self.var_xreg[ss.index()] != NO_REG {
@@ -5653,6 +5761,160 @@ struct Incoming {
     /// Whether any other branch from after it, or from itself, does; or one to
     /// a block that only jumps there (`thread_jumps`).
     back_branch: bool,
+}
+
+/// What an address is: a value; or, read from a stack slot, what the slot
+/// holds, as a front end may read a variable again for each access.
+#[derive(Clone, Copy, PartialEq, Default)]
+struct Place(u32);
+
+impl Place {
+    const SLOT: u32 = 1 << 31;
+
+    fn is_slot(self) -> bool {
+        self.0 & Place::SLOT != 0
+    }
+
+    fn index(self) -> u32 {
+        self.0 & !Place::SLOT
+    }
+}
+
+/// A value known to be in 8 bytes of memory.
+#[derive(Clone, Copy)]
+struct Held {
+    place: Place,
+    offset: i32,
+    value: Value,
+    /// What it rests on happens from here on.
+    from: u32,
+    /// The slots written since (a bit each): they must be private, so that
+    /// `place` is none of them.
+    slots: u64,
+}
+
+/// A load that can take a value instead of reading memory.
+#[derive(Clone, Copy)]
+struct Taken {
+    load: Inst,
+    ord: u32,
+    held: Held,
+}
+
+/// What the instructions just before have stored in memory, or loaded.
+struct Known {
+    places: [Held; 8],
+    len: usize,
+    /// The one to give up next when there is no more room.
+    oldest: usize,
+    /// The start of the blocks gone through with one way in each.
+    start: u32,
+}
+
+impl Default for Known {
+    fn default() -> Self {
+        let none = Held {
+            place: Place(0),
+            offset: 0,
+            value: Value::new(0),
+            from: 0,
+            slots: 0,
+        };
+        Known {
+            places: [none; 8],
+            len: 0,
+            oldest: 0,
+            start: 0,
+        }
+    }
+}
+
+impl Known {
+    /// Any memory may be written.
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// The place `addr` points to for the instruction at `ord`, and since when
+    /// that is so.
+    fn place(
+        &self,
+        f: &Function,
+        span: &[Span],
+        slot_stores: &[(u32, u32, Value)],
+        addr: Value,
+        ord: u32,
+    ) -> (Place, u32) {
+        if let ValueDef::Result(i, 0) = f.value_def(addr)
+            && let InstData::StackLoad {
+                slot, offset: 0, ..
+            } = *f.inst(i)
+        {
+            // It is what the slot holds still, if nothing was written there.
+            let (slot, read) = (slot.index() as u32, span[addr.index()].first);
+            let same = |&(_, to, _): &(u32, u32, Value)| to != slot;
+            if read > self.start && (slot_stores.iter().rev().take_while(|s| s.0 > read)).all(same)
+            {
+                return (Place(slot | Place::SLOT), read);
+            }
+        }
+        (Place(addr.index() as u32), ord)
+    }
+
+    fn find(&self, place: Place, offset: i32) -> Option<&Held> {
+        let places = &self.places[..self.len];
+        (places.iter()).find(|p| p.place == place && p.offset == offset)
+    }
+
+    fn note(&mut self, place: Place, offset: i32, value: Value, from: u32) {
+        let k = if self.len < self.places.len() {
+            self.len += 1;
+            self.len - 1
+        } else {
+            self.oldest = (self.oldest + 1) % self.places.len();
+            self.oldest
+        };
+        self.places[k] = Held {
+            place,
+            offset,
+            value,
+            from,
+            slots: 0,
+        };
+    }
+
+    fn keep(&mut self, mut which: impl FnMut(&mut Held) -> bool) {
+        let mut kept = 0;
+        for k in 0..self.len {
+            if which(&mut self.places[k]) {
+                if kept != k {
+                    self.places[kept] = self.places[k];
+                }
+                kept += 1;
+            }
+        }
+        self.len = kept;
+    }
+
+    /// `bytes` bytes are written: only what is beside them, at the same
+    /// address, is surely other memory. That it is the same address is so
+    /// `since` some point, which what is kept then rests on too.
+    fn written(&mut self, place: Place, offset: i32, bytes: u32, since: u32) {
+        let (from, to) = (i64::from(offset), i64::from(offset) + i64::from(bytes));
+        self.keep(|p| {
+            let at = i64::from(p.offset);
+            p.from = p.from.min(since);
+            p.place == place && (at >= to || at + 8 <= from)
+        });
+    }
+
+    fn slot_written(&mut self, slot: StackSlot) {
+        let k = slot.index() as u32;
+        self.keep(|p| {
+            p.slots |= 1u64.checked_shl(k).unwrap_or(0);
+            k < 64 && p.place != Place(k | Place::SLOT)
+        });
+    }
 }
 
 /// How `analyze` meets a value.

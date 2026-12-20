@@ -13,11 +13,12 @@ cargo clippy --all-targets       # must be clean
 cargo fmt                        # always, before committing
 THINJIT_DIFF_CASES=20000 cargo test --release -p thinjit-ref --test differential
 THINJIT_PAIR_ROUNDS=300 cargo test --release -p thinjit-ref --test pairs
+THINJIT_MEMORY_CASES=1000000 cargo test --release -p thinjit-ref --test memory
 cargo run --release -p thinjit-ref --bin compare
 ```
 
 - Every new instruction gets a test in `crates/thinjit/tests/run.rs` that runs it against Rust's own semantics, edge cases included. It is also added to the random generator (`crates/thinjit-ref/src/generate.rs`), the test of pairs (`crates/thinjit-ref/tests/pairs.rs`) and the Cranelift translation (`crates/thinjit-ref/src/lib.rs`), so the differential test covers it.
-- When a change to code generation passes, run the differential test with 20,000 cases and the test of pairs with 300 rounds before committing. When it should have caught a bug and did not, make the generator reach that case.
+- When a change to code generation passes, run the differential test with 20,000 cases, the test of pairs with 300 rounds and the test of memory with 1,000,000 cases before committing. When it should have caught a bug and did not, make the generator reach that case.
 - In tests, put the identifying inputs into the compared value (`assert_eq!((x, y, got), (x, y, want))`) rather than into a message.
 
 ## Writing code

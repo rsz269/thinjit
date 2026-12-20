@@ -3144,6 +3144,98 @@ fn flags_kept_into_the_next_block() {
     }
 }
 
+/// A load takes the value just stored or loaded at its place, also in the next
+/// block and through an address read again from a variable; but not what may
+/// have been written over. (`thinjit-ref`'s test of memory has random ones.)
+#[test]
+fn loads_of_what_was_just_stored() {
+    let mut m = Module::new();
+    for between in [
+        "nothing",
+        "the next word",
+        "half of it",
+        "the same, by another address",
+        "a call",
+        "an atomic",
+        "the variable",
+        "a branch",
+    ] {
+        // `p` points to four words; the last is the address of the first.
+        let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+            let (words, x) = (p[0], p[1]);
+            let var = b.create_stack_slot(8);
+            b.ins().stack_store(words, var, 0);
+            let [next, far] = [(); 2].map(|()| b.create_block());
+            let at = b.ins().stack_load(I64, var, 0);
+            let seven = b.ins().iconst(I64, 7);
+            b.ins().store(x, at, 8);
+            match between {
+                "the next word" => {
+                    b.ins().store(seven, at, 16);
+                }
+                "half of it" => {
+                    b.ins().istore32(seven, at, 12);
+                }
+                "the same, by another address" => {
+                    let other = b.ins().load(I64, words, 24);
+                    b.ins().store(seven, other, 8);
+                }
+                "a call" => {
+                    let sig = b.import_signature(Signature::new(&[I64], &[]));
+                    let callee = b.ins().iconst(I64, set_second as *const () as i64);
+                    b.ins().call_indirect(sig, callee, &[words]);
+                }
+                "an atomic" => {
+                    let second = b.ins().iadd_imm(words, 8);
+                    b.ins().atomic_store(seven, second);
+                }
+                "the variable" => {
+                    let second = b.ins().iadd_imm(words, 8);
+                    b.ins().stack_store(second, var, 0);
+                }
+                _ => {}
+            }
+            match between {
+                "a branch" => b.ins().brif(x, next, &[], far, &[]),
+                _ => b.ins().jump(next, &[]),
+            };
+            b.switch_to_block(next);
+            let at = b.ins().stack_load(I64, var, 0);
+            let y = b.ins().load(I64, at, 8);
+            let z = b.ins().load(I64, at, 8);
+            let r = b.ins().imul_imm(y, 3);
+            let r = b.ins().iadd(r, z);
+            b.ins().return_(&[r]);
+            b.switch_to_block(far);
+            b.ins().store(seven, words, 8);
+            b.ins().jump(next, &[]);
+        });
+        for x in [0, 5, -1, 1 << 40] {
+            let mut words = [100i64, 200, 300, 0];
+            let at = words.as_mut_ptr() as i64;
+            // SAFETY: `at` is the address of `words`, which is not used
+            // otherwise meanwhile.
+            unsafe { (at as *mut i64).add(3).write(at) };
+            let got = f(at, x);
+            let read = match between {
+                "half of it" => x as u32 as i64 | 7 << 32,
+                "the same, by another address" | "a call" | "an atomic" => 7,
+                "the variable" => 300,
+                "a branch" if x == 0 => 7,
+                _ => x,
+            };
+            let want = read.wrapping_mul(4);
+            assert_eq!((between, x, got), (between, x, want));
+        }
+    }
+}
+
+/// Writes 7 to the second word at `at`.
+extern "C" fn set_second(at: *mut i64) {
+    // SAFETY: the test above passes the address of four words.
+    unsafe { at.add(1).write(7) }
+}
+
 /// Arithmetic and comparisons on two constants, which are folded.
 #[test]
 fn folded_constants() {

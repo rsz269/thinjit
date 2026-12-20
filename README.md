@@ -121,6 +121,7 @@ Register allocation:
 - **Calls on rare paths.** A short forward search checks whether a value is really needed after a call inside its range. One that is not can keep any register, so a call on a cold exit does not force a float into the frame.
 - **Two-operand instructions.** A result takes over the register of an operand no longer needed, so `t = x | y` is one `or`. When both stay live, `lea` and three-operand `imul` avoid a move.
 - **`rax`** carries a result straight into the next instruction, or to the `return`, without a move through another register.
+- **Loads of what was just stored,** or loaded, take the value from its register, also in the blocks that follow if nothing else goes there.
 - **Floats and their stack slots.** A float just stored to a stack slot, or loaded from one, is read again from its register. A store of what the slot already holds is left out.
 
 Instruction selection:
