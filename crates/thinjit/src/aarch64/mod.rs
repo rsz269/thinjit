@@ -427,8 +427,9 @@ pub(crate) struct Codegen {
     /// `var_slots[k]`): read before they are written on some path.
     var_live_in: Vec<u16>,
     /// Per block, for `var_liveness`: the variables it reads before
-    /// writing them, those it writes, and whether it has a call.
-    var_block: Vec<(u16, u16, bool)>,
+    /// writing them, those it writes, whether it has a call, and whether a
+    /// branch goes back to it.
+    var_block: Vec<(u16, u16, bool, bool)>,
     /// Per call: the variables live after it, which it must keep.
     live_after: Vec<u16>,
     /// Where a branch to each block goes: its own label, or, for a block
@@ -483,6 +484,8 @@ pub(crate) struct Codegen {
     fwd_cands: Vec<(Inst, Value)>,
     /// The stores to slots.
     fwd_stores: Vec<Inst>,
+    /// All instructions that name slots, in the order of the layout.
+    slot_insts: Vec<Inst>,
     /// Loads that may take a value instead of reading memory, with the slots
     /// that must not be addressed for that (`take_known`), and what is known
     /// while looking for them.
@@ -1047,6 +1050,7 @@ impl Codegen {
         let bit = |slot: StackSlot| 1u64.checked_shl(slot.index() as u32).unwrap_or(0);
         let mut addressed = func.frame_slot.map_or(0, bit);
         self.taken.clear();
+        self.slot_insts.clear();
         for (bi, &b) in func.layout().iter().enumerate() {
             // What is known holds on in a block that only the one before it
             // leads to.
@@ -1095,13 +1099,20 @@ impl Codegen {
                             self.no_code[inst.index()] = true;
                         }
                     }
-                    InstData::StackAddr { slot, .. } => addressed |= bit(slot),
+                    InstData::StackAddr { slot, .. } => {
+                        addressed |= bit(slot);
+                        self.slot_insts.push(inst);
+                    }
                     InstData::StackLoad { ty, slot, offset } => {
+                        self.slot_insts.push(inst);
                         if ty == Type::I64 && offset == 0 {
                             known.read(slot, func.inst_results(inst)[0]);
                         }
                     }
-                    InstData::StackStore { slot, .. } => known.slot_written(slot),
+                    InstData::StackStore { slot, .. } => {
+                        known.slot_written(slot);
+                        self.slot_insts.push(inst);
+                    }
                     InstData::Load {
                         ty,
                         access,
@@ -1486,18 +1497,15 @@ impl Codegen {
         }
         let mut stores = std::mem::take(&mut self.fwd_stores);
         stores.clear();
-        for &b in func.layout() {
-            for &inst in func.block_insts(b) {
-                if self.no_code[inst.index()] {
-                    continue;
+        for &inst in &self.slot_insts {
+            if self.no_code[inst.index()] {
+                continue;
+            }
+            match *func.inst(inst) {
+                InstData::StackLoad { slot, .. } | InstData::StackAddr { slot, .. } => {
+                    read[slot.index()] = true
                 }
-                match *func.inst(inst) {
-                    InstData::StackLoad { slot, .. } | InstData::StackAddr { slot, .. } => {
-                        read[slot.index()] = true
-                    }
-                    InstData::StackStore { .. } => stores.push(inst),
-                    _ => {}
-                }
+                _ => stores.push(inst),
             }
         }
         let mut unused = false;
@@ -1537,12 +1545,14 @@ impl Codegen {
         for (bi, &b) in layout.iter().enumerate() {
             // A block reached only from one before it starts with the
             // stores that block ends with.
-            self.fwd_live.clear();
             let p = self.pred_pos[b.index()] as usize;
-            if self.preds[b.index()] == 1 && p < bi {
-                let (lo, hi) = self.fwd_end_at[layout[p].index()];
-                self.fwd_live
-                    .extend_from_slice(&self.fwd_end[lo as usize..hi as usize]);
+            if self.preds[b.index()] != 1 || p + 1 != bi {
+                self.fwd_live.clear();
+                if self.preds[b.index()] == 1 && p < bi {
+                    let (lo, hi) = self.fwd_end_at[layout[p].index()];
+                    self.fwd_live
+                        .extend_from_slice(&self.fwd_end[lo as usize..hi as usize]);
+                }
             }
             // `prev` is the last compare, or other instruction that changes the
             // flags, `before` the one before it, `last` the last instruction:
@@ -2071,12 +2081,12 @@ impl Codegen {
             if Some(b) == entry || !func.block_params(b).is_empty() {
                 return None;
             }
-            let mut code = func
-                .block_insts(b)
-                .iter()
-                .filter(|i| !me.no_code[i.index()]);
-            match (code.next().map(|&i| func.inst(i)), code.next()) {
-                (Some(InstData::Jump { dest }), None) if func.list(dest.args).is_empty() => {
+            let (&last, rest) = func.block_insts(b).split_last()?;
+            match func.inst(last) {
+                InstData::Jump { dest }
+                    if func.list(dest.args).is_empty()
+                        && rest.iter().all(|i| me.no_code[i.index()]) =>
+                {
                     Some(dest.block)
                 }
                 _ => None,
@@ -2301,20 +2311,22 @@ impl Codegen {
                 continue;
             };
             let (edges, always) = match *func.inst(term) {
-                InstData::Jump { dest } => ([Some(dest), None], true),
+                InstData::Jump { dest } => ([dest, dest], true),
                 InstData::Brif {
                     then_dest,
                     else_dest,
                     ..
-                } if then_dest.block != else_dest.block => {
-                    ([Some(then_dest), Some(else_dest)], false)
-                }
+                } if then_dest.block != else_dest.block => ([then_dest, else_dest], false),
                 _ => continue,
             };
+            let edges = &edges[usize::from(always)..];
+            if edges.iter().all(|e| func.list(e.args).is_empty()) {
+                continue;
+            }
             let from = self.joined.len();
             // The values' definitions, in order of the position.
             let mut first = u32::MAX;
-            for dest in edges.into_iter().flatten() {
+            for dest in edges {
                 let params = func.block_params(dest.block);
                 for (&v, &p) in func.list(dest.args).iter().zip(params) {
                     let (sv, sp) = (self.spans[v.index()], self.spans[p.index()]);
@@ -2427,7 +2439,8 @@ impl Codegen {
         // load reads its variable, a store kills it: the block takes `live`
         // to `gen | (live & !kill)`.
         self.var_block.clear();
-        self.var_block.resize(func.num_blocks(), (0, 0, false));
+        self.var_block
+            .resize(func.num_blocks(), (0, 0, false, false));
         let layout = func.layout();
         let (mut li, mut si, mut ci) = (0, 0, 0);
         for (n, &b) in layout.iter().enumerate() {
@@ -2459,25 +2472,28 @@ impl Codegen {
             while self.calls.get(ci).is_some_and(|&c| c < end) {
                 ci += 1;
             }
-            self.var_block[b.index()] = (gen_, kill, ci > c0);
+            self.var_block[b.index()] = (gen_, kill, ci > c0, false);
         }
-        // Over the blocks, until nothing changes.
-        loop {
-            let mut changed = false;
+        // Over the blocks, the last first, until nothing changes where a block
+        // goes back to: each block sees what is live in those after it.
+        let mut again = true;
+        while again {
+            again = false;
             for &b in layout.iter().rev() {
                 let mut live = 0u16;
                 if let Some(&last) = func.block_insts(b).last() {
-                    for_each_target_block(func, last, |t| live |= self.var_live_in[t.index()]);
+                    let at = self.block_start[b.index()];
+                    for_each_target_block(func, last, |t| {
+                        live |= self.var_live_in[t.index()];
+                        if self.block_start[t.index()] <= at {
+                            self.var_block[t.index()].3 = true;
+                        }
+                    });
                 }
-                let (gen_, kill, _) = self.var_block[b.index()];
+                let (gen_, kill, _, back) = self.var_block[b.index()];
                 let live = gen_ | (live & !kill);
-                if live != self.var_live_in[b.index()] {
-                    self.var_live_in[b.index()] = live;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
+                again |= back && live != self.var_live_in[b.index()];
+                self.var_live_in[b.index()] = live;
             }
         }
         // What is live after each call: the blocks with calls, backward

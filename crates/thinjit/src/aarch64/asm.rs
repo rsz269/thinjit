@@ -1422,67 +1422,23 @@ pub(crate) fn encode_logical_imm(w64: bool, val: u64) -> Option<(u8, u8, u8)> {
     if val == 0 || val == u64::MAX {
         return None;
     }
-    // Find the smallest repeating element size `size` in {2, 4, 8, 16, 32, 64}.
-    let mut size = if w64 { 64u32 } else { 32u32 };
-    while size > 2 {
-        let half = size / 2;
-        let mask = (1u64 << half) - 1;
-        if (val & mask) == ((val >> half) & mask) {
-            size = half;
-        } else {
-            break;
-        }
+    // It must be a run of ones in an element of 2, 4, 8, 16, 32 or 64 bits,
+    // repeated and rotated. The run at the bottom may be the end of one that
+    // wraps around: without it, the lowest bit set is where a run starts.
+    // That rotated to the bottom, there is the run at the one end and the
+    // element's zeros at the other.
+    let start = (val & val.wrapping_add(1)).trailing_zeros() % 64;
+    let norm = val.rotate_right(start);
+    let ones = norm.trailing_ones();
+    let size = norm.leading_zeros() + ones;
+    if val.rotate_right(size % 64) != val {
+        return None;
     }
-    let mask = if size == 64 {
-        u64::MAX
-    } else {
-        (1u64 << size) - 1
-    };
-    let elem = val & mask;
-    // Rotate `elem` right until bit 0 is 1 and bit (size-1) is 0.
-    // Then all 1-bits must be contiguous at the bottom.
-    let (rot, ones) = if elem & 1 == 1 {
-        let inverted = (!elem) & mask;
-        if inverted == 0 {
-            return None;
-        }
-        let tz = inverted.trailing_zeros();
-        // Shift left by (size - tz) in `size`-bit space so the run of 1s starts at bit 0.
-        let r = (elem >> tz) | ((elem << (size - tz)) & mask);
-        // Wait: if elem had 1s wrapping around bit 0, the leading 0s of `inverted`
-        // tell us where the 1-run starts. Simpler: rotate right by `tz` puts the
-        // 0s at bit 0, then rotate right by `r.trailing_zeros()`.
-        let zeros_at_lo = r.trailing_zeros();
-        let shift_right = (tz + zeros_at_lo) % size;
-        let norm = if shift_right == 0 {
-            elem
-        } else {
-            (elem >> shift_right) | ((elem << (size - shift_right)) & mask)
-        };
-        let ones = norm.count_ones();
-        if norm != ((1u64 << ones) - 1) {
-            return None;
-        }
-        // `elem` is `norm` rotated LEFT by `shift_right`, i.e., rotated RIGHT by `(size - shift_right) % size`.
-        ((size - shift_right) % size, ones)
-    } else {
-        let tz = elem.trailing_zeros();
-        let norm = elem >> tz;
-        let ones = norm.count_ones();
-        if norm != ((1u64 << ones) - 1) {
-            return None;
-        }
-        // `elem` is `norm` rotated LEFT by `tz`, i.e., rotated RIGHT by `(size - tz) % size`.
-        ((size - tz) % size, ones)
-    };
-
-    let n = if size == 64 { 1u8 } else { 0u8 };
-    let immr = rot as u8;
-    // imms encodes both `size` (in the upper bits) and `ones - 1` (in the lower bits):
-    // 64/32 -> 0x00, 16 -> 0x20, 8 -> 0x30, 4 -> 0x38, 2 -> 0x3c.
-    let prefix = ((-(size as i32 * 2)) as u32) & 0x3f;
-    let imms = (prefix | (ones - 1)) as u8;
-    Some((n, immr, imms))
+    // `imms` encodes both `size` (in the upper bits) and `ones - 1` (in the
+    // lower bits): 64/32 -> 0x00, 16 -> 0x20, 8 -> 0x30, 4 -> 0x38, 2 -> 0x3c.
+    let imms = (size * 2).wrapping_neg() & 0x3f | (ones - 1);
+    let immr = start.wrapping_neg() & (size - 1);
+    Some(((size >> 6) as u8, immr as u8, imms as u8))
 }
 
 #[cfg(test)]
@@ -1657,5 +1613,31 @@ mod tests {
         assert!(encode_logical_imm(true, 0).is_none());
         assert!(encode_logical_imm(true, u64::MAX).is_none());
         assert!(encode_logical_imm(true, 0x1234_5678).is_none());
+
+        // Every one there is: what its encoding stands for is the value.
+        let mut all = std::collections::HashSet::new();
+        for size in [2u32, 4, 8, 16, 32, 64] {
+            for (ones, rot) in (1..size).flat_map(|o| (0..size).map(move |r| (o, r))) {
+                let run = u64::MAX >> (64 - ones);
+                let one = run >> rot | (run << ((size - rot) % size)) & (u64::MAX >> (64 - size));
+                let v = (0..64 / size).fold(0, |v, k| v | one << (k * size));
+                let imms = (size * 2).wrapping_neg() & 0x3f | (ones - 1);
+                let want = Some(((size == 64) as u8, rot as u8, imms as u8));
+                assert_eq!((v, encode_logical_imm(true, v)), (v, want));
+                if size < 64 {
+                    assert_eq!((v, encode_logical_imm(false, v)), (v, want));
+                }
+                all.insert(v);
+            }
+        }
+        assert_eq!(all.len(), 5334);
+        // Nothing else is, nor one with a bit or two changed.
+        for &v in &all {
+            for (a, b) in (0..64).flat_map(|a| [(a, a), (a, (a * 7 + 3) % 64)]) {
+                let v = v ^ (1 << a) ^ if a == b { 0 } else { 1 << b };
+                let got = encode_logical_imm(true, v).is_some();
+                assert_eq!((v, got), (v, all.contains(&v)));
+            }
+        }
     }
 }
