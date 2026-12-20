@@ -235,6 +235,11 @@ impl Asm {
         Label(id)
     }
 
+    /// Whether `label` is at a place in the code before.
+    pub(crate) fn is_bound(&self, label: Label) -> bool {
+        self.labels[label.0 as usize].is_some()
+    }
+
     pub(crate) fn bind(&mut self, label: Label) {
         debug_assert!(self.labels[label.0 as usize].is_none());
         self.labels[label.0 as usize] = Some(self.pos());

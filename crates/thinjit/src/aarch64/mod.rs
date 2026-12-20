@@ -4121,8 +4121,17 @@ impl Codegen {
                     } else if next_block == Some(self.goto_block[else_dest.block.index()]) {
                         self.branch(test, true, self.goto[then_dest.block.index()]);
                     } else {
-                        self.branch(test, true, self.goto[then_dest.block.index()]);
-                        self.asm.b(self.goto[else_dest.block.index()]);
+                        // One branch is enough where control mostly goes: back
+                        // in a loop, and not to cold code.
+                        let mostly =
+                            |b: Block| (self.asm.is_bound(self.goto[b.index()]), !func.is_cold(b));
+                        let when = mostly(then_dest.block) >= mostly(else_dest.block);
+                        let (first, other) = match when {
+                            true => (then_dest.block, else_dest.block),
+                            false => (else_dest.block, then_dest.block),
+                        };
+                        self.branch(test, when, self.goto[first.index()]);
+                        self.asm.b(self.goto[other.index()]);
                     }
                 } else {
                     // What the registers keep at the branch they also do

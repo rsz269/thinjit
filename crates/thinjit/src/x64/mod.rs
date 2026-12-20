@@ -4286,7 +4286,13 @@ impl Codegen {
                 let else_stays = self.no_moves(f, else_dest);
                 // Branch directly to a then block needing no moves. Otherwise
                 // an else edge with arguments would force a jump to a jump.
-                if then_stays && (to_next || !else_stays) {
+                // Where neither comes next, the one mostly taken gets the jump
+                // that is alone on its way: back in a loop, not to cold code.
+                let mostly = |b: Block| (self.asm.is_bound(self.labels[b.index()]), !f.is_cold(b));
+                let (then_to, else_to) = (then_dest.block, else_dest.block);
+                if then_stays
+                    && (to_next || !else_stays || !to_then && mostly(then_to) > mostly(else_to))
+                {
                     self.jump_if(test, self.labels[then_dest.block.index()]);
                     self.block_args(f, else_dest);
                     if !to_next {

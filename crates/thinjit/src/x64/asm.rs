@@ -207,6 +207,11 @@ impl Asm {
         Label(self.labels.len() as u32 - 1)
     }
 
+    /// Whether `l` is at a place in the code before.
+    pub fn is_bound(&self, l: Label) -> bool {
+        self.labels[l.0 as usize] != UNBOUND
+    }
+
     pub fn bind(&mut self, l: Label) {
         self.labels[l.0 as usize] = self.buf.len() as u32;
     }
