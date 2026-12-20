@@ -62,7 +62,7 @@ The first row says which Cranelift release each machine's `compare` figures are 
 | A bytecode VM's 65 benchmarks: Cranelift's time ÷ thinjit's (geometric mean) | **1.13** | **1.12** | **1.14** | **1.12** | **1.14** | **1.10** | **1.09** |
 | Time measured as | cycles (hardware counters) | cycles (hardware counters) | cycles (hardware counters) | VM: cycles (hardware counters); `compare`: wall clock | wall clock | wall clock | wall clock |
 
-The bytecode VM's figures compare thinjit with the VM's own Cranelift backend, which is on Cranelift 0.131.3. Those for the Cortex-A76 and Axion are from before the AArch64 work of 2026-12-17.
+The bytecode VM's figures compare thinjit with the VM's own Cranelift backend, which is on Cranelift 0.131.3. Those for the Cortex-A76 and Axion are from before the AArch64 work of 2026-12-17. [Below](#the-vms-benchmarks-since-then-2026-12-20) is what later changes gave.
 
 The Cortex-A76 and Axion `compare` figures are not comparable with those they replaced: both the Cranelift release and the random functions changed, which now have more loops. For the code before that work, with the random functions of its own time, also against 0.138.1 and measured on the same day:
 
@@ -77,6 +77,21 @@ On random functions thinjit's AArch64 code still runs slower than Cranelift's `s
 On the i7, `compare` ran three times with each of the builds alternating; [design.md](design.md#against-current-cranelift-2026-12-13) has its figures for every Cranelift setting, and for Cranelift `main`.
 
 On the Snapdragon X Elite, `compare` was not pinned to a core, and Cranelift's code ran slower than thinjit's, unlike on every other machine; on the X2 Elite, pinned to a Prime core, the order is as elsewhere. The X Elite figure is likely an artifact of the run moving between cores, and is kept until it can be measured again.
+
+### The VM's benchmarks since then (2026-12-20)
+
+Four changes to each backend, the same four, are not in the table. This is the VM with thinjit after them against the VM with thinjit right before them, so below 1 is faster. Geometric means over the 65 benchmarks, in cycles, compiling included. Compile time alone is the VM's own functions, compiled by themselves.
+
+| | Run time | Compile time | Machine |
+|---|---:|---:|---|
+| Intel Core i7-13620H | 0.985 | 0.971 | laptop, one P-core |
+| Intel Xeon 6985P-C (Granite Rapids) | 0.982 | 0.971 | Google Cloud `c4-highcpu-2` |
+| Intel Xeon 8581C (Emerald Rapids) | 0.984 | 0.970 | Google Cloud `c4-highcpu-2` |
+| AMD EPYC 9B45 (Zen 5) | 0.976 | 0.970 | Google Cloud `c4d-highcpu-2` |
+| Google Axion (Neoverse V2) | 0.993 | 0.905 | Google Cloud `c4a-highcpu-2` |
+| Cortex-A76 | 0.993 | 0.938 | Cubie board |
+
+The runs are the lowest of 9, of 7 on the Cortex-A76. Cranelift was not run again. [design.md](design.md#the-four-x86-64-changes-on-server-processors-2026-12-20) says what the changes are and what each gives, [also for AArch64](design.md#aarch64-the-four-x86-64-changes-2026-12-20).
 
 ## More
 

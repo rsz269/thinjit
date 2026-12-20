@@ -783,7 +783,7 @@ Together 0.922 in cycles and 0.915 in instructions. The benchmark, whose functio
 
 The work on loops (2026-12-18 and 2026-12-19) had cost 11–15% on the benchmark, but only 6% on the host's functions. They now compile in 0.980 of the cycles they took before it.
 
-AArch64 makes one of these binary searches too. It has not been changed: the board to measure it on was not at hand.
+One more thing showed when the same was done for AArch64 (below): the list of the functions a function calls, which the module checks, was searched from its start for each call and filled with newly allocated signatures. It now remembers where each function was put and uses its buffers again. That saves 0.4% of the instructions here, and 8.4% on AArch64, where every function imported into the IR is listed, called or not.
 
 ### x86-64: results made where they live (2026-12-20)
 
@@ -836,9 +836,71 @@ The host's 65 benchmarks, lowest of 11 runs: 0.995× the instructions and 0.995�
 
 `crates/thinjit-ref/tests/memory.rs` is a new test: random chains of loads and stores through addresses that may be the same, against Cranelift. It found a miscompile in the first version, after 200,000 functions. An address read from a variable before a loop was taken for the variable's value in a later round, and so a store through it was thought to miss a place it wrote. What a known value rests on now includes the addresses of the stores it has outlived.
 
-AArch64 does not do this yet, nor what the two sections before this one describe.
-
 **Together.** Results made where they live, flags kept into the next block and these loads take the host's 65 benchmarks to 0.981× the instructions and 0.985× the cycles (lowest of 9 runs). Compiling the host's functions takes 0.971× the cycles it did the day before: the work on compile time that came first pays for all three.
+
+### The four x86-64 changes on server processors (2026-12-20)
+
+The sections above were measured on the laptop. The same builds on Google Cloud, pinned to one vCPU, builds in turn. Run time is the host's 65 benchmarks, lowest of 9 runs, geometric mean; compile time is the host's 278 functions replayed. Below 1 is better. All four together, against the code before them:
+
+| Processor | Run time: cycles | Instructions | Compile time: cycles | Instructions |
+|---|---:|---:|---:|---:|
+| Xeon 6985P-C (Granite Rapids) | 0.982 | 0.982 | 0.971 | 0.949 |
+| Xeon 8581C (Emerald Rapids) | 0.984 | 0.982 | 0.970 | 0.949 |
+| EPYC 9B45 (Zen 5) | 0.976 | 0.982 | 0.970 | 0.949 |
+| i7-13620H, the laptop | 0.985 | 0.981 | 0.971 | 0.949 |
+
+Each change against the one before it, in cycles, run time / compile time:
+
+| Change | Xeon 6985P-C | Xeon 8581C | EPYC 9B45 |
+|---|---:|---:|---:|
+| Compiling faster | 1.003 / 0.922 | 0.999 / 0.921 | 0.998 / 0.928 |
+| Results made where they live | 0.994 / 1.008 | 0.993 / 1.006 | 0.996 / 1.005 |
+| Flags kept into the next block | 0.991 / 1.006 | 0.997 / 1.008 | 0.984 / 1.009 |
+| Loads of what was just stored | 0.994 / 1.038 | 0.995 / 1.039 | 0.998 / 1.032 |
+
+- The first change makes the same code, so its run times show the noise: 0.3%.
+- Each of the others helps on each processor, though some by little more than the noise. The EPYC gains most from the flags: `collatz` takes 0.76× the cycles there with all four, `newton_sqrt` 0.79× and `set_membership` 0.81×.
+- Single benchmarks move by up to 7% the other way, with fewer instructions: where the code lies in memory matters as much.
+
+### AArch64: the four x86-64 changes (2026-12-20)
+
+What the sections above describe for x86-64, done for AArch64 as far as it applies there. Found with a count of the instructions the host's 65 benchmarks run, as for x86-64.
+
+- **Loads of what was just stored** (`Known`, `take_known`), with the same rules. The first walk over the function finds them. The ways into each block are counted before that walk now, so only whether a slot's address is taken is left to check after it.
+- **Results made where they live.** Most already were, as instructions here name their result's register. Left were two. A 64-bit product checked for overflow was made in a scratch register and then moved. A 32-bit division by a constant took one instruction to extend the dividend and one or two more to shift: `smull` or `umull` and one shift now do it.
+- **Flags kept into the next block.** The flags already held on into a block that only the one before falls through to. But a comparison was joined with its branch or `select` only within a block, and the host's comparisons are in a block of their own: `cmp; cset; b.ne`. They are now joined across a jump that makes no code (`follows`, `runs_on`). `cset` fell from 2.6% of the instructions run to 1.6%.
+- **Compiling faster.** The list of called functions (above); slots' reads found in a list of the instructions that name slots, not by walking the function again, up to three times; another round of variable liveness only if a block that is branched back to changed; a shorter test for whether a constant fits in a logical instruction; the known stores not copied from a block to the one right after it.
+
+All together, against the code before them. Run time is the host's 65 benchmarks, lowest of 9 runs on Axion and 7 on the A76, geometric mean; compile time is the 270 functions the host compiles in 64 of them, replayed (`threads_cpu`, left out, compiles on several threads). Below 1 is better:
+
+| Processor | Run time: cycles | Instructions | Compile time: cycles | Instructions |
+|---|---:|---:|---:|---:|
+| Google Axion (Neoverse V2) | 0.993 | 0.983 | 0.905 | 0.893 |
+| Cortex-A76 | 0.993 | 0.983 | 0.938 | 0.893 |
+
+Each change against the one before it, in the order they were made:
+
+| Change | Run time: cycles, Axion | Cortex-A76 | Instructions | Compile time: cycles, Axion | Cortex-A76 |
+|---|---:|---:|---:|---:|---:|
+| List of called functions | same code | same code | 1 | 0.946 | 0.958 |
+| Loads of what was just stored | 1.001 | 0.997 | 0.997 | 1.009 | 1.019 |
+| Products and quotients in place | 0.995 | 1.001 | 0.998 | 0.967 | 0.990 |
+| Comparisons joined across blocks | 0.999 | 0.996 | 0.988 | 1.042 | 1.025 |
+| The rest of compiling faster | same code | same code | 1 | 0.942 | 0.947 |
+
+- The gain at run time is smaller than on x86-64, where the same four give 0.976–0.985× the cycles. Part of them was in place here already. The other instructions saved seem to have cost little: these processors run several at once.
+- `primes` runs 0.875× the instructions, `pool_map` 0.89×, `collatz` and `fizzbuzz` 0.90×. In cycles `collatz` takes 0.92× on Axion and 0.97× on the A76, `leibniz` 0.93× and 0.95×.
+- `fizzbuzz` takes 1.06× the cycles on Axion and 1.00× on the A76. Where the code lies in memory moves single benchmarks by more than any of these changes: `list_build` took 1.22× the cycles on Axion after the second one, and the usual number after the third, with nearly the same instructions.
+- The products in place changed no instruction count of compiling, but its cycles on Axion by 3%: that much of the compile times, too, is placement.
+
+The product has its low half computed first. With the high half first, `collatz` took 1.10× the cycles it does now on the A76: the multiplier is busy for longer with that one, and the next round waits for the low half.
+
+**Two old bugs found.** The test of memory, new since the change to x86-64, had not run on AArch64 with many cases:
+
+- A value needed after a loop's start could lose its register in a block of the loop that is laid out after the loop and jumps back into its middle. This was so since the backend's first version (`live_in_a_loop_block_laid_out_after_it`).
+- `atomic_rmw` with an operand that a call had just returned, still in `x0` though its place is in the frame, and with an address in the frame too: the address was moved to `x0` first. This was so since 2026-12-17 (`atomics_on_what_a_call_returned`). Found by 1,000,000 cases; 200,000 had passed.
+
+Of 16 bugs planted in the new code the tests catch 15. The other leaves out a check that the one next to it implies. Three went unseen at first, so the tests got new cases: products checked for overflow made in an operand's register, in loops; the second of two instructions in a cold block; and steps in the test of memory that a branch may go past.
 
 ### Against current Cranelift (2026-12-13)
 

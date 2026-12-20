@@ -81,6 +81,7 @@ Both backends work this way and share most techniques, though each has its own c
 - **Values for the next round.** The `i + 1` of a loop is computed in the register of `i`, when `i` is not read after it, so the jump back has nothing to move. The same holds for other values passed to a block at the end of the one they are computed in.
 - **Variables** (`declare_var`): the ones used most, at least four times, have registers for the whole function. A value stored to one is computed in its register. Around a call that overwrites their registers, only those still needed after it are saved.
 - **Store forwarding.** A stack slot used fewer than four times passes the stored value straight to later loads, within a block and into blocks with one predecessor. A store that no load needs any more is dropped.
+- **Loads of what was just stored,** or loaded, take the value from its register, also in the blocks that follow if nothing else goes there.
 - **Pinned parameters** (`pin_param`, `CallConv::Pinned`) stay in one register for the whole function. They are meant for what is used everywhere, such as a pointer to the runtime's state.
 
 The registers differ:
@@ -121,7 +122,6 @@ Register allocation:
 - **Calls on rare paths.** A short forward search checks whether a value is really needed after a call inside its range. One that is not can keep any register, so a call on a cold exit does not force a float into the frame.
 - **Two-operand instructions.** A result takes over the register of an operand no longer needed, so `t = x | y` is one `or`. When both stay live, `lea` and three-operand `imul` avoid a move.
 - **`rax`** carries a result straight into the next instruction, or to the `return`, without a move through another register.
-- **Loads of what was just stored,** or loaded, take the value from its register, also in the blocks that follow if nothing else goes there.
 - **Floats and their stack slots.** A float just stored to a stack slot, or loaded from one, is read again from its register. A store of what the slot already holds is left out.
 
 Instruction selection:
