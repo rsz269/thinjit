@@ -6857,3 +6857,567 @@ fn counters_read_after_the_next_is_made() {
         }
     }
 }
+
+/// Bools joined with `band`, `bor` and `bxor`, as front ends write `x == 3 ||
+/// y < 5`: the code generators leave the second comparison to the flags of the
+/// first, make one of two with constants that differ in a bit, or branch twice.
+/// Each value is made along with what it is for every input.
+struct Joins<'a, 'b> {
+    b: &'a mut FunctionBuilder<'b>,
+    rng: u64,
+    /// The inputs: two integers and two doubles.
+    inputs: &'a [(i64, i64, f64, f64)],
+    params: Vec<Value>,
+    /// Bools made, with what they are.
+    bools: Vec<(Value, Vec<bool>)>,
+    /// What the function returns, besides the last bool: of each bool that is
+    /// read once more.
+    sum: (Value, Vec<i64>),
+    /// Blocks that are entered never, to be filled.
+    cold: Vec<thinjit::Block>,
+    /// The sum of the two integers, made right before the first compare.
+    fresh: Option<Value>,
+    /// Values that take the registers, read last and often.
+    crowd: Vec<Value>,
+    /// For each input, whether the function stores a 1 in the third word.
+    marks: Vec<bool>,
+}
+
+/// The kinds of `Joins::leaf_of`.
+const LEAVES: u64 = 15;
+
+impl<'a, 'b> Joins<'a, 'b> {
+    fn new(
+        b: &'a mut FunctionBuilder<'b>,
+        p: &[Value],
+        rng: u64,
+        inputs: &'a [(i64, i64, f64, f64)],
+    ) -> Self {
+        let zero = b.ins().iconst(I64, 0);
+        Joins {
+            b,
+            rng: rng.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            inputs,
+            params: p.to_vec(),
+            bools: Vec::new(),
+            sum: (zero, vec![0; inputs.len()]),
+            cold: Vec::new(),
+            fresh: None,
+            crowd: Vec::new(),
+            marks: vec![false; inputs.len()],
+        }
+    }
+
+    fn crowd(&mut self) {
+        for k in 0..16 {
+            let v = self.b.ins().iadd_imm(self.params[4], 1000 * k + 7);
+            self.crowd.push(v);
+        }
+    }
+
+    /// The end of the function, with the sum of all of `crowd`, five times: so
+    /// others are the ones without a register.
+    fn finish(&mut self) {
+        for (k, v) in std::mem::take(&mut self.crowd).into_iter().enumerate() {
+            for _ in 0..5 {
+                self.sum.0 = self.b.ins().iadd(self.sum.0, v);
+                for s in &mut self.sum.1 {
+                    *s = s.wrapping_add(1000 * k as i64 + 8);
+                }
+            }
+        }
+        self.b.ins().return_(&[self.sum.0]);
+        for at in std::mem::take(&mut self.cold) {
+            self.b.switch_to_block(at);
+            self.b.ins().return_(&[self.params[4]]);
+        }
+    }
+
+    /// Two compares of the kinds given with nothing between them, joined for a
+    /// branch, and the first one tested again.
+    fn two(&mut self, first: u64, second: u64) {
+        if self.below(2) == 0 {
+            self.crowd();
+        }
+        self.fresh = Some(self.b.ins().iadd(self.params[0], self.params[1]));
+        self.leaf_of(first);
+        let (x, is) = self.bools.pop().expect("a bool");
+        self.leaf_of(second);
+        self.tags(x, &is);
+        for (s, &is) in self.sum.1.iter_mut().zip(&is) {
+            *s = s.wrapping_add(if is { 1000 } else { 2000 });
+        }
+        self.finish();
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        (self.rng >> 8) % n
+    }
+
+    fn pick<T: Copy>(&mut self, of: &[T]) -> T {
+        of[self.below(of.len() as u64) as usize]
+    }
+
+    fn cc(&mut self) -> IntCC {
+        use IntCC::*;
+        let ordered = self.pick(&[Slt, Sge, Sgt, Sle, Ult, Uge, Ugt, Ule]);
+        self.pick(&[Eq, Eq, Ne, ordered])
+    }
+
+    /// Compares one of the integers, in type `ty`, with `k`.
+    fn against(&mut self, ty: Type, cc: IntCC, which: usize, k: i64) {
+        let x = match ty {
+            I64 => self.params[which],
+            _ => self.b.ins().ireduce(ty, self.params[which]),
+        };
+        let k = k << (64 - ty.bits()) >> (64 - ty.bits());
+        let y = self.b.ins().iconst(ty, k);
+        let flip = self.below(8) == 0;
+        let v = if flip {
+            self.b.ins().icmp(cc, y, x)
+        } else {
+            self.b.ins().icmp(cc, x, y)
+        };
+        let is = (self.inputs.iter())
+            .map(|i| {
+                let x = [i.0, i.1][which] << (64 - ty.bits()) >> (64 - ty.bits());
+                if flip {
+                    compare(cc, k, x)
+                } else {
+                    compare(cc, x, k)
+                }
+            })
+            .collect();
+        self.bools.push((v, is));
+    }
+
+    /// A bool of its own.
+    fn leaf(&mut self) {
+        let kind = self.below(LEAVES);
+        self.leaf_of(kind);
+    }
+
+    fn leaf_of(&mut self, kind: u64) {
+        let inputs = self.inputs;
+        let which = self.below(2) as usize;
+        match kind {
+            0 => {
+                let k = self.pick(&[0, 3, 11, 31, 32, -1, -32]);
+                let cc = self.cc();
+                self.against(I64, cc, which, k);
+            }
+            // Often two with constants that differ in one bit, or by one.
+            1..6 => {
+                let ty = self.pick(&[I64, I64, I32, I8]);
+                let k = self.pick(&[0, 1, 3, 11, 19, 31, 32, 48, -1, -31, -32, 4096, 1 << 40]);
+                let cc = self.cc();
+                self.against(ty, cc, which, k);
+                let more = self.below(3);
+                for _ in 0..more {
+                    self.filler();
+                    let by = self.pick(&[1, 2, 8, 16, 32, -8, 5, 1 << 33, i64::MIN]);
+                    let cc = self.pick(&[cc, cc, cc, IntCC::Eq, IntCC::Ult]);
+                    let op = self.op();
+                    self.against(ty, cc, which, k.wrapping_add(by));
+                    self.join(op);
+                }
+            }
+            6 => {
+                let cc = self.cc();
+                let v = self.b.ins().icmp(cc, self.params[0], self.params[1]);
+                let is = inputs.iter().map(|i| compare(cc, i.0, i.1)).collect();
+                self.bools.push((v, is));
+            }
+            7 => {
+                // Bits: all of some, or none.
+                let m = self.pick(&[1, 7, 8, 255, i64::MIN]);
+                let k = self.pick(&[0, 0, 1, m]);
+                let cc = self.pick(&[IntCC::Eq, IntCC::Ne]);
+                let x = self.b.ins().band_imm(self.params[which], m);
+                let v = self.b.ins().icmp_imm(cc, x, k);
+                let is = (inputs.iter())
+                    .map(|i| compare(cc, [i.0, i.1][which] & m, k))
+                    .collect();
+                self.bools.push((v, is));
+            }
+            8 | 9 => {
+                use FloatCC::*;
+                let cc = self.pick(&[Eq, Ne, Lt, Le, Gt, Ge, Ordered, Unordered]);
+                let v = self.b.ins().fcmp(cc, self.params[2], self.params[3]);
+                let is = (inputs.iter())
+                    .map(|&(.., x, y)| match cc {
+                        Eq => x == y,
+                        Ne => x != y,
+                        Lt => x < y,
+                        Le => x <= y,
+                        Gt => x > y,
+                        Ge => x >= y,
+                        Ordered => !x.is_nan() && !y.is_nan(),
+                        Unordered => x.is_nan() || y.is_nan(),
+                    })
+                    .collect();
+                self.bools.push((v, is));
+            }
+            // An integer from memory, read only here.
+            10 | 11 => {
+                let cc = self.cc();
+                let x = (self.b.ins()).load(I64, self.params[5], 8 * which as i32);
+                let k = self.pick(&[0, 3, 11, 32, -1]);
+                let of = |i: &(i64, i64, f64, f64)| [i.0, i.1][which];
+                let (v, is) = if self.below(2) == 0 {
+                    let v = self.b.ins().icmp_imm(cc, x, k);
+                    (v, inputs.iter().map(|i| compare(cc, of(i), k)).collect())
+                } else {
+                    let v = self.b.ins().icmp(cc, self.params[1 - which], x);
+                    let other = |i: &(i64, i64, f64, f64)| [i.1, i.0][which];
+                    let is = (inputs.iter()).map(|i| compare(cc, other(i), of(i)));
+                    (v, is.collect())
+                };
+                self.bools.push((v, is));
+            }
+            12 if self.fresh.is_some() => {
+                let x = self.fresh.expect("a sum");
+                let cc = self.cc();
+                let k = self.pick(&[0, 3, 11, 32, -1]);
+                let v = self.b.ins().icmp_imm(cc, x, k);
+                let is = (inputs.iter())
+                    .map(|i| compare(cc, i.0.wrapping_add(i.1), k))
+                    .collect();
+                self.bools.push((v, is));
+            }
+            13 => {
+                let (_, v) = self.b.ins().sadd_overflow(self.params[0], self.params[1]);
+                let is = (inputs.iter())
+                    .map(|i| i.0.checked_add(i.1).is_none())
+                    .collect();
+                self.bools.push((v, is));
+            }
+            _ => {
+                let k = self.below(2);
+                let v = self.b.ins().iconst(I8, k as i64);
+                self.bools.push((v, vec![k == 1; inputs.len()]));
+            }
+        }
+    }
+
+    fn op(&mut self) -> u64 {
+        self.pick(&[0, 0, 0, 1, 1, 1, 2])
+    }
+
+    /// Joins the last two bools by `op`.
+    fn join(&mut self, op: u64) {
+        let (y, is_y) = self.bools.pop().expect("a bool");
+        let (x, is_x) = self.bools.pop().expect("two bools");
+        for (v, is) in [(x, &is_x), (y, &is_y)] {
+            if self.below(6) == 0 {
+                self.read(v, is);
+            }
+        }
+        let (mut p, q) = if self.below(2) == 0 { (x, y) } else { (y, x) };
+        // No bool any more, until joined with one.
+        if op == 0 && self.below(6) == 0 {
+            let k = self.pick(&[2, 4, 126, -2]);
+            let k = self.b.ins().iconst(I8, k);
+            p = match self.below(2) {
+                0 => self.b.ins().bor(p, k),
+                _ => self.b.ins().bxor(k, p),
+            };
+        }
+        let v = match op {
+            0 => self.b.ins().band(p, q),
+            1 => self.b.ins().bor(p, q),
+            _ => self.b.ins().bxor(p, q),
+        };
+        let is = (is_x.iter().zip(&is_y))
+            .map(|(&x, &y)| match op {
+                0 => x & y,
+                1 => x | y,
+                _ => x ^ y,
+            })
+            .collect();
+        self.bools.push((v, is));
+    }
+
+    /// Counts `v` in the result.
+    fn read(&mut self, v: Value, is: &[bool]) {
+        let w = self.b.ins().uextend(I64, v);
+        let s = self.b.ins().imul_imm(self.sum.0, 3);
+        self.sum.0 = self.b.ins().iadd(s, w);
+        for (s, &is) in self.sum.1.iter_mut().zip(is) {
+            *s = s.wrapping_mul(3).wrapping_add(i64::from(is));
+        }
+    }
+
+    /// Something between: the end of a block, or instructions that keep the
+    /// flags or do not.
+    fn filler(&mut self) {
+        match self.below(12) {
+            0 | 1 => {
+                let next = self.b.create_block();
+                if self.below(4) == 0 {
+                    self.b.set_cold_block(next);
+                }
+                self.b.ins().jump(next, &[]);
+                self.b.switch_to_block(next);
+            }
+            2 => {
+                self.sum.0 = self.b.ins().iadd(self.sum.0, self.params[0]);
+                for (s, i) in self.sum.1.iter_mut().zip(self.inputs) {
+                    *s = s.wrapping_add(i.0);
+                }
+            }
+            3 => {
+                let c = (self.b.ins()).icmp(IntCC::Slt, self.params[0], self.params[1]);
+                let [x, y] = [self.params[0], self.params[1]];
+                let v = self.b.ins().select(c, x, y);
+                self.sum.0 = self.b.ins().bxor(self.sum.0, v);
+                for (s, i) in self.sum.1.iter_mut().zip(self.inputs) {
+                    *s ^= i.0.min(i.1);
+                }
+            }
+            4 => {
+                // A branch that always goes one way.
+                let next = self.b.create_block();
+                let never = self.b.create_block();
+                let c = self.b.ins().icmp_imm(IntCC::Eq, self.params[4], 0);
+                self.b.ins().brif(c, never, &[], next, &[]);
+                self.cold.push(never);
+                self.b.switch_to_block(next);
+            }
+            5 => {
+                // The last bool, or whether it is false.
+                let (v, is) = self.bools.pop().expect("a bool");
+                let cc = self.pick(&[IntCC::Eq, IntCC::Ne]);
+                let v = self.b.ins().icmp_imm(cc, v, 0);
+                let is = is.iter().map(|&is| is == (cc == IntCC::Ne)).collect();
+                self.bools.push((v, is));
+            }
+            _ => {}
+        }
+    }
+
+    /// `if v == 3 || v == 5 { if v == 3 { … } else { … } } else { … }`, or with
+    /// `and` the other way around, where `x` is the first compare; with the
+    /// steps that may come between, and one block for two of the ways at times.
+    fn tags(&mut self, x: Value, is_x: &[bool]) {
+        while self.bools.len() > 1 {
+            let op = self.op();
+            self.join(op);
+        }
+        let (y, is_y) = self.bools.pop().expect("a bool");
+        let or = self.below(2) == 0;
+        let (p, q) = if self.below(2) == 0 { (x, y) } else { (y, x) };
+        let c = if or {
+            self.b.ins().bor(p, q)
+        } else {
+            self.b.ins().band(p, q)
+        };
+        let [side, one, two, three, join, detour] = [(); 6].map(|()| self.b.create_block());
+        let r = self.b.append_block_param(join, I64);
+        // A second way to the side block, at times: from where the other leads.
+        let twice = self.below(6) == 0;
+        let away = if twice { detour } else { three };
+        let (then, other) = if or { (side, away) } else { (away, side) };
+        self.b.ins().brif(c, then, &[], other, &[]);
+        let side_first = self.below(4) != 0;
+        let same = self.below(4) == 0;
+        let again = self.below(8) == 0;
+        let second = self.below(4) == 0;
+        let fill_side = |j: &mut Self| {
+            j.b.switch_to_block(side);
+            // Something else there, at times: the mark that the test looks for.
+            if again {
+                j.b.ins().store(j.params[4], j.params[5], 16);
+            }
+            // The first compare again, or the second.
+            let (t, e) = (one, if same { three } else { two });
+            j.b.ins().brif(if second { y } else { x }, t, &[], e, &[]);
+        };
+        if side_first {
+            fill_side(self);
+        }
+        for (at, k) in [(one, 3000), (two, 4000), (three, 5000)] {
+            self.b.switch_to_block(at);
+            let v = self.b.ins().iadd_imm(self.sum.0, k);
+            self.b.ins().jump(join, &[v]);
+        }
+        if !side_first {
+            fill_side(self);
+        }
+        self.b.switch_to_block(detour);
+        if twice {
+            let z = self.b.ins().icmp_imm(IntCC::Slt, self.params[0], 12);
+            self.b.ins().brif(z, side, &[], three, &[]);
+        } else {
+            self.b.ins().return_(&[self.params[4]]);
+        }
+        self.b.switch_to_block(join);
+        self.sum.0 = r;
+        for (k, (s, i)) in self.sum.1.iter_mut().zip(self.inputs).enumerate() {
+            let (x, y) = (is_x[k], is_y[k]);
+            let by_side = if or { x || y } else { !(x && y) } || twice && i.0 < 12;
+            self.marks[k] |= by_side && again;
+            // (1000 or 2000 for `x` is added below.)
+            let k = match (by_side, if second { y } else { x }) {
+                (true, true) => 3000,
+                (true, false) if !same => 4000,
+                _ => 5000,
+            };
+            *s = s.wrapping_add(k - if x { 1000 } else { 2000 });
+        }
+    }
+
+    fn function(&mut self) {
+        if self.below(4) == 0 {
+            self.crowd();
+        }
+        self.leaf();
+        for _ in 0..self.below(5) {
+            self.filler();
+            self.leaf();
+            self.filler();
+            // Two left to be joined later, at times.
+            while self.bools.len() > 1 && self.below(5) != 0 {
+                let op = self.op();
+                self.join(op);
+                self.filler();
+            }
+        }
+        while self.bools.len() > 1 {
+            let op = self.op();
+            self.join(op);
+        }
+        let last = self.below(3) == 0;
+        if last {
+            self.leaf();
+        }
+        let (v, is) = self.bools.pop().expect("a bool");
+        let end = self.below(6);
+        if last && self.below(2) == 0 {
+            self.leaf();
+            self.tags(v, &is);
+        } else if end < 4 {
+            // Arms with and without moves.
+            let [one, two, join] = [(); 3].map(|()| self.b.create_block());
+            let r = self.b.append_block_param(join, I64);
+            let [x, y] = [1000, 2000].map(|k| self.b.ins().iadd_imm(self.sum.0, k));
+            match end {
+                0 => self.b.ins().brif(v, one, &[], two, &[]),
+                1 => self.b.ins().brif(v, join, &[x], two, &[]),
+                2 => self.b.ins().brif(v, one, &[], join, &[y]),
+                _ => self.b.ins().brif(v, join, &[x], join, &[y]),
+            };
+            if self.below(4) == 0 {
+                let cold = self.pick(&[one, two]);
+                self.b.set_cold_block(cold);
+            }
+            for (at, v) in [(one, x), (two, y)] {
+                self.b.switch_to_block(at);
+                self.b.ins().jump(join, &[v]);
+            }
+            self.b.switch_to_block(join);
+            self.sum.0 = r;
+        } else {
+            let [x, y] = [1000, 2000].map(|k| self.b.ins().iadd_imm(self.sum.0, k));
+            self.sum.0 = self.b.ins().select(v, x, y);
+        }
+        for (s, &is) in self.sum.1.iter_mut().zip(&is) {
+            *s = s.wrapping_add(if is { 1000 } else { 2000 });
+        }
+        if end == 5 && self.bools.is_empty() {
+            self.read(v, &is);
+        }
+        self.finish();
+    }
+}
+
+fn compare(cc: IntCC, x: i64, y: i64) -> bool {
+    match cc {
+        IntCC::Eq => x == y,
+        IntCC::Ne => x != y,
+        IntCC::Slt => x < y,
+        IntCC::Sge => x >= y,
+        IntCC::Sgt => x > y,
+        IntCC::Sle => x <= y,
+        IntCC::Ult => (x as u64) < y as u64,
+        IntCC::Uge => x as u64 >= y as u64,
+        IntCC::Ugt => x as u64 > y as u64,
+        IntCC::Ule => x as u64 <= y as u64,
+    }
+}
+
+#[test]
+fn joined_bools() {
+    let some = [
+        0,
+        1,
+        3,
+        4,
+        11,
+        12,
+        19,
+        27,
+        31,
+        32,
+        48,
+        56,
+        -1,
+        -23,
+        -31,
+        -32,
+        4096,
+        4104,
+        1 << 40,
+        (1 << 40) + 3,
+        i64::MIN,
+        i64::MIN + 11,
+        i64::MAX,
+        (1 << 40) + 11,
+    ];
+    let floats = [(1.0, 2.0), (2.0, 1.0), (1.0, 1.0), (f64::NAN, 1.0)];
+    let mut inputs = Vec::new();
+    for (k, &x) in some.iter().enumerate() {
+        for j in [0, 1, 5, 12] {
+            let (f, g) = floats[(k + j) % 4];
+            inputs.push((x, some[(k + j) % some.len()], f, g));
+        }
+    }
+    let mut m = Module::new();
+    // Every two kinds with nothing between, 12 times; and random ones.
+    let two = (0..LEAVES * LEAVES * 12).map(|n| Some((n % LEAVES, n / LEAVES % LEAVES)));
+    for (seed, two) in (1u64..).zip(two.chain((0..3000).map(|_| None))) {
+        // Many in one module, which maps memory for each.
+        if seed % 200 == 0 {
+            m = Module::new();
+        }
+        let params = [I64, I64, F64, F64, I64, I64];
+        let mut want = Vec::new();
+        let (id, func) = build(&mut m, "f", &params, &[I64], |b, p| {
+            let mut j = Joins::new(b, p, seed, &inputs);
+            match two {
+                Some((first, second)) => j.two(first, second),
+                None => j.function(),
+            }
+            want = j.sum.1.into_iter().zip(j.marks).collect();
+        });
+        m.define_function(id, &func)
+            .unwrap_or_else(|e| panic!("{e}\n{func}"));
+        m.finalize().unwrap();
+        let p = m.get_function(id).unwrap();
+        // SAFETY: the signature is the one it was built with.
+        let f: extern "C" fn(i64, i64, f64, f64, i64, *mut i64) -> i64 =
+            unsafe { std::mem::transmute(p) };
+        for (&(x, y, p, q), &(want, mark)) in inputs.iter().zip(&want) {
+            let mut words = [x, y, 0];
+            let got = f(x, y, p, q, 1, words.as_mut_ptr());
+            let want = (want, [x, y, i64::from(mark)]);
+            assert_eq!(
+                (seed, x, y, p.to_bits(), q.to_bits(), (got, words)),
+                (seed, x, y, p.to_bits(), q.to_bits(), want),
+                "{func}"
+            );
+        }
+    }
+}

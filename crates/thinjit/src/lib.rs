@@ -46,6 +46,7 @@ mod divide;
 mod fold;
 pub mod ir;
 pub mod module;
+mod split;
 pub mod verify;
 #[cfg(target_arch = "x86_64")]
 mod x64;

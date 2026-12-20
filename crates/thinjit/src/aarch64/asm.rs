@@ -119,6 +119,25 @@ impl Cond {
     pub(crate) const fn invert(self) -> Cond {
         Cond(self.0 ^ 1)
     }
+
+    /// Flags (N, Z, C, V from bit 3 down) under which the condition is `truth`.
+    pub(crate) const fn nzcv(self, truth: bool) -> u32 {
+        const N: u32 = 8;
+        const Z: u32 = 4;
+        const C: u32 = 2;
+        const V: u32 = 1;
+        // For when it holds and when not, the even one of each two.
+        let (yes, no) = match self.0 >> 1 {
+            0 => (Z, 0),
+            1 => (C, 0),
+            2 => (N, 0),
+            3 => (V, 0),
+            4 => (C, 0),
+            5 => (0, N),
+            _ => (0, Z),
+        };
+        if truth == (self.0 & 1 == 0) { yes } else { no }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -374,6 +393,32 @@ impl Asm {
     #[inline]
     pub(crate) fn cmp_imm(&mut self, w64: bool, rn: Gpr, imm12: u32) {
         self.subs_imm(w64, XZR, rn, imm12, false);
+    }
+
+    /// `ccmn rn, #imm5, #nzcv, on`: compares with `-imm5` if `on` holds, else
+    /// sets the flags to `nzcv`, as `ccmp` does.
+    #[inline]
+    pub(crate) fn ccmn_imm(&mut self, w64: bool, rn: Gpr, imm5: u32, nzcv: u32, on: Cond) {
+        self.cond_compare(0x3a40_0800, w64, rn, imm5, nzcv, on);
+    }
+
+    /// `ccmp rn, rm, #nzcv, on`.
+    #[inline]
+    pub(crate) fn ccmp_reg(&mut self, w64: bool, rn: Gpr, rm: Gpr, nzcv: u32, on: Cond) {
+        self.cond_compare(0x7a40_0000, w64, rn, rm.0 as u32, nzcv, on);
+    }
+
+    #[inline]
+    fn cond_compare(&mut self, op: u32, w64: bool, rn: Gpr, y: u32, nzcv: u32, on: Cond) {
+        debug_assert!(y < 32 && nzcv < 16);
+        self.emit(sf(w64) | op | y << 16 | u32::from(on.0) << 12 | (rn.0 as u32) << 5 | nzcv);
+    }
+
+    /// `fccmp dn, dm, #nzcv, on`.
+    #[inline]
+    pub(crate) fn fccmp(&mut self, dn: Fpr, dm: Fpr, nzcv: u32, on: Cond) {
+        let regs = u32::from(dm.0) << 16 | u32::from(dn.0) << 5;
+        self.emit(0x1e60_0400 | u32::from(on.0) << 12 | regs | nzcv);
     }
 
     #[inline]
@@ -1459,14 +1504,40 @@ mod tests {
         u32::from_le_bytes(out.try_into().unwrap())
     }
 
+    /// `nzcv` against what each condition is of the flags.
+    #[test]
+    fn flags_that_make_a_condition() {
+        for code in 0..14 {
+            for truth in [false, true] {
+                let f = Cond(code).nzcv(truth);
+                let [v, c, z, n] = [0, 1, 2, 3].map(|bit| f >> bit & 1 == 1);
+                let even = match code >> 1 {
+                    0 => z,
+                    1 => c,
+                    2 => n,
+                    3 => v,
+                    4 => c && !z,
+                    5 => n == v,
+                    _ => !z && n == v,
+                };
+                assert_eq!((code, truth, even != (code & 1 == 1)), (code, truth, truth));
+            }
+        }
+    }
+
     /// The instructions of the instruction selection, against `llvm-mc`.
     #[test]
     fn selection_encodings() {
         type Emit<'a> = &'a dyn Fn(&mut Asm);
-        let cases: [(u32, Emit); 31] = [
+        let cases: [(u32, Emit); 36] = [
             (0x6d36_a7a8, &|a| a.fstp_off(D8, D9, FP, -152)), // stp d8, d9, [x29, #-152]
             (0x6d77_afaa, &|a| a.fldp_off(D10, D11, FP, -136)), // ldp d10, d11, [x29, #-136]
             (0x6d1f_bc2e, &|a| a.fstp_off(D14, D15, X1, 504)), // stp d14, d15, [x1, #504]
+            (0xfa5f_0824, &|a| a.ccmp_imm(true, X1, 31, 4, Cond::EQ)), // ccmp x1, #31, #4, eq
+            (0x3a41_b848, &|a| a.ccmn_imm(false, X2, 1, 8, Cond::LT)), // ccmn w2, #1, #8, lt
+            (0xfa44_8060, &|a| a.ccmp_reg(true, X3, X4, 0, Cond::HI)), // ccmp x3, x4, #0, hi
+            (0x7a46_10af, &|a| a.ccmp_reg(false, X5, X6, 15, Cond::NE)), // ccmp w5, w6, #15, ne
+            (0x1e62_c421, &|a| a.fccmp(D1, D2, 1, Cond::GT)), // fccmp d1, d2, #1, gt
             (0xaac1_f7e0, &|a| {
                 a.alu_shifted(ORR_SH, true, X0, XZR, X1, Shift::Ror, 61)
             }), // orr x0, xzr, x1, ror #61

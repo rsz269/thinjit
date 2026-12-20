@@ -68,6 +68,7 @@ use crate::compiled::{CompiledFunction, LOOP_ALIGN, Reloc, SeenCallees, SrcSpan}
 use crate::divide;
 use crate::fold::{fold_binary, fold_icmp, stored_const};
 use crate::ir::*;
+use crate::split::{self, Split};
 use crate::verify::for_each_operand;
 use asm::*;
 
@@ -264,6 +265,10 @@ pub struct Codegen {
     /// An instruction handled earlier (a paired division or an empty
     /// jump that passes flags to the next block).
     skip: Option<Inst>,
+    /// The branches made as two jumps, with their blocks; and the number of the
+    /// one that ends the block being emitted (or `NO_SPLIT`).
+    splits: Vec<(Block, Split)>,
+    split: usize,
     /// By block, including edges from unreachable blocks.
     entered: Vec<Incoming>,
     /// By block, where a branch to it goes: to itself, or, for a block that
@@ -415,6 +420,8 @@ fn float_cond(cc: FloatCC) -> Option<Cond> {
         FloatCC::Eq | FloatCC::Ne => None,
     }
 }
+
+const NO_SPLIT: usize = usize::MAX;
 
 /// What a branch tests in the flags.
 #[derive(Clone, Copy)]
@@ -886,7 +893,9 @@ impl Codegen {
                             konst[r.index()] = fold_binary(op, f.value_type(x), a, b);
                             no_code[inst.index()] = konst[r.index()].is_some();
                         } else if matches!(op, BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor)
-                            && (is_bit_const(f, y) || is_bit_const(f, x))
+                            && (is_bit_const(f, y)
+                                || is_bit_const(f, x)
+                                || f.value_type(x) == Type::I8)
                         {
                             bit_tests.push((b, inst_pos as u32));
                         }
@@ -1158,12 +1167,35 @@ impl Codegen {
     /// (`bit_tests`): one whose result only the next instruction uses, from
     /// the flags. Likewise off each that sets, clears or flips one bit
     /// (`changed_bit`). A constant with no other use makes no code.
+    ///
+    /// Also finds the branches on two compares joined that take two jumps
+    /// (`split::find`). The bools are then in the flags only.
     fn fold_bit_tests(&mut self, f: &Function) {
+        self.splits.clear();
         for &(b, k) in &self.bit_tests {
             let insts = &f.block_insts(b)[k as usize..];
             let InstData::Binary { op, args: [x, y] } = *f.inst(insts[0]) else {
                 continue;
             };
+            if f.value_type(x) == Type::I8
+                && let &[.., last] = insts
+                && let InstData::Brif { cond, .. } = *f.inst(last)
+                && cond == f.inst_results(insts[0])[0]
+                && let Some(s) = split::find(
+                    f,
+                    b,
+                    |i| !self.no_code[i.index()],
+                    |v| self.span[v.index()].uses,
+                    |b| self.entered[b.index()].count.into(),
+                )
+            {
+                for i in [s.first, s.second, s.join] {
+                    self.span[f.inst_results(i)[0].index()].uses = 0;
+                }
+                self.entered[b.index()].split = true;
+                self.splits.push((b, s));
+                continue;
+            }
             let (x, y) = self.mask_last(f, x, y);
             let r = f.inst_results(insts[0])[0];
             if self.no_code[insts[0].index()] || x == y || self.konst[x.index()].is_some() {
@@ -1205,6 +1237,10 @@ impl Codegen {
     ) -> Result<(), Error> {
         self.block = Some(block);
         self.ord = self.block_start[block.index()] + 1; // the block's start
+        self.split = NO_SPLIT;
+        if self.entered[block.index()].split {
+            self.split = self.split_of(block);
+        }
         for (k, &inst) in func.block_insts(block).iter().enumerate() {
             self.pos = k;
             // A new span where the source location changes: neighbours
@@ -1235,6 +1271,14 @@ impl Codegen {
             self.ord += 1;
         }
         Ok(())
+    }
+
+    /// The number of the branch that ends `block` in `splits`, which are in the
+    /// order of the layout.
+    #[inline(never)]
+    fn split_of(&self, block: Block) -> usize {
+        let start = |b: Block| self.block_start[b.index()];
+        (self.splits).partition_point(|s| start(s.0) < start(block))
     }
 
     /// The block that a jump to `to` goes back to, if that is the head of a
@@ -1313,6 +1357,11 @@ impl Codegen {
                         break;
                     }
                 }
+            }
+        }
+        for (_, s) in &self.splits {
+            if let Some(b) = s.past {
+                self.goto[b.index()] = s.to;
             }
         }
     }
@@ -2999,6 +3048,29 @@ impl Codegen {
         tests && matches!(f.inst(jump), InstData::Jump { .. }) && self.falls_into(f, self.block, to)
     }
 
+    /// After the flags for the compare `inst`, true if `test` holds: if it is
+    /// the first of the block's `split`, the jump it decides; if the second, its
+    /// flags are left to the `brif`. Gives whether it was one of them.
+    #[inline(never)]
+    fn split_compare(&mut self, f: &Function, inst: Inst, test: Test) -> bool {
+        let s = self.splits[self.split].1;
+        if inst == s.first {
+            let test = if s.when { test } else { test.invert() };
+            self.jump_if(test, self.labels[s.to.index()]);
+        } else if inst == s.second {
+            let cond = f.inst_results(s.join)[0];
+            match test {
+                Test::One(c) => self.flags = Some((cond, c)),
+                Test::Unequal(ne) => self.unequal = Some((cond, ne)),
+            }
+            self.skip = Some(s.join);
+        } else {
+            return false;
+        }
+        self.avail = None;
+        true
+    }
+
     /// Jumps to `l` if `test` holds.
     fn jump_if(&mut self, test: Test, l: Label) {
         match test {
@@ -3747,6 +3819,9 @@ impl Codegen {
                     int_cond(cc)
                 });
                 let r = result();
+                if self.split != NO_SPLIT && self.split_compare(f, inst, Test::One(c)) {
+                    return Ok(());
+                }
                 self.flags = Some((r, c));
                 if let Some(jump) = self.branch_past_jump(f, r, next) {
                     self.skip = Some(jump);
@@ -3763,6 +3838,15 @@ impl Codegen {
             InstData::Fcmp { cc, args: [x, y] } => {
                 let r = result();
                 self.float_flags(cc, x, y);
+                if self.split != NO_SPLIT {
+                    let test = match float_cond(cc) {
+                        Some(c) => Test::One(c),
+                        None => Test::Unequal(cc == FloatCC::Ne),
+                    };
+                    if self.split_compare(f, inst, test) {
+                        return Ok(());
+                    }
+                }
                 let jump = self.branch_past_jump(f, r, next);
                 if jump.is_some() || self.unread(f, r, true) {
                     let branch = jump.is_some()
@@ -4246,9 +4330,13 @@ impl Codegen {
             }
             InstData::Brif {
                 cond,
-                then_dest,
-                else_dest,
+                mut then_dest,
+                mut else_dest,
             } => {
+                if self.split != NO_SPLIT {
+                    let s = self.splits[self.split].1;
+                    (then_dest.block, else_dest.block) = (s.then_to, s.else_to);
+                }
                 let to = self.goto[then_dest.block.index()];
                 if to == self.goto[else_dest.block.index()]
                     && then_dest.args.is_empty()
@@ -5133,7 +5221,11 @@ impl Codegen {
         self.ord += (k_next - saved_pos) as u32;
         self.flags = Some((nr, c));
         self.zero_flags = None;
-        if self.unread(f, nr, true) {
+        if self.split != NO_SPLIT && self.split_compare(f, next_inst, Test::One(c)) {
+            // (Only the first of the two can follow what is folded into it.)
+            self.flags = None;
+            self.rax = None;
+        } else if self.unread(f, nr, true) {
             self.avail = None;
             self.rax = None;
         } else {
@@ -5767,6 +5859,8 @@ struct Incoming {
     /// Whether any other branch from after it, or from itself, does; or one to
     /// a block that only jumps there (`thread_jumps`).
     back_branch: bool,
+    /// The block ends in a branch made as two jumps (`splits`).
+    split: bool,
 }
 
 /// What an address is: a value; or, read from a stack slot, what the slot

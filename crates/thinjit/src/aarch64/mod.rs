@@ -23,6 +23,7 @@ use crate::compiled::{CompiledFunction, LOOP_ALIGN, Reloc, SeenCallees, SrcSpan}
 use crate::divide;
 use crate::fold::{fold_binary, fold_icmp, stored_const};
 use crate::ir::*;
+use crate::split::{self, Split};
 use crate::verify::for_each_operand;
 use asm::*;
 
@@ -175,16 +176,31 @@ enum Fold {
     Mul(Value, Value, Value),
     /// On a remainder: the `Value` is the quotient of the same operands.
     Rem(Value),
+    /// On a `band` or `bor` of bools: the flags say what it gives already
+    /// (`join_bools`).
+    InFlags,
+    /// On a `band` or `bor` of a bool in the flags and the bool `Value`:
+    /// joined in the flags, for the `brif` or `select` that reads it.
+    WithFlags(Value),
+    /// On an `icmp` or `fcmp`: compared only if the flags say the bool before
+    /// it is true, else false (the `and` of the two); or the other way around
+    /// for `or` (`true`).
+    OnFlags(bool),
+    /// On a `brif`: two branches, the number of them in `splits`.
+    Split(u32),
 }
 
 impl Fold {
     /// The operands it adds to the instruction's own.
     fn for_each(self, mut f: impl FnMut(Value)) {
         match self {
-            Fold::None | Fold::Slot(..) => {}
-            Fold::Reg(x, _) | Fold::Rot(x, _) | Fold::Ubfx(x, ..) | Fold::Fwd(x) | Fold::Rem(x) => {
-                f(x)
-            }
+            Fold::None | Fold::Slot(..) | Fold::InFlags | Fold::OnFlags(_) | Fold::Split(_) => {}
+            Fold::Reg(x, _)
+            | Fold::Rot(x, _)
+            | Fold::Ubfx(x, ..)
+            | Fold::Fwd(x)
+            | Fold::Rem(x)
+            | Fold::WithFlags(x) => f(x),
             Fold::Shifted(x, y, ..) | Fold::Index(x, y, _) | Fold::Tst(x, y) => {
                 f(x);
                 f(y);
@@ -467,6 +483,8 @@ pub(crate) struct Codegen {
     fused_as: Vec<Option<(Value, bool)>>,
     /// Integers known to be 0 or 1 in the whole register (a `cset`'s).
     is_bool: Vec<bool>,
+    /// The `brif`s made as two branches (`Fold::Split`).
+    splits: Vec<Split>,
     /// Per stack slot: addressed, or used other than whole.
     slot_bad: Vec<bool>,
     /// Per stack slot: its loads and stores (with code), and the loads
@@ -1536,6 +1554,7 @@ impl Codegen {
         self.slot_nstores.clear();
         self.slot_nstores.resize(ns, 0);
         self.fwd_cands.clear();
+        self.splits.clear();
         self.fwd_stores.clear();
         self.fwd_end.clear();
         self.fwd_end_at.clear();
@@ -1561,6 +1580,9 @@ impl Codegen {
                 (prev, before, last) = (None, None, None);
             }
             let mut quotient: Option<(BinaryOp, [Value; 2], Value)> = None;
+            // The last `band` or `bor` of bools that the flags do not make, and
+            // whether the block's branch is a `Split`.
+            let (mut joined, mut split) = (None, false);
             for &inst in func.block_insts(b) {
                 if self.no_code[inst.index()] {
                     continue;
@@ -1636,6 +1658,29 @@ impl Codegen {
                         }
                     }
                     InstData::StackAddr { slot, .. } => self.slot_bad[slot.index()] = true,
+                    InstData::Binary {
+                        op: op @ (BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor),
+                        args: [x, y],
+                    } if self.is_bool[x.index()] || self.is_bool[y.index()] => {
+                        let r = func.inst_results(inst)[0];
+                        let bit = |v: Value| match self.konst[v.index()] {
+                            Some(k) => matches!(k, 0 | 1),
+                            None => self.is_bool[v.index()],
+                        };
+                        if bit(x) && bit(y) {
+                            self.is_bool[r.index()] = true;
+                            if op == BinaryOp::Bxor {
+                            } else if self.find_split(func, b, r, [x, y]) {
+                                split = true;
+                            } else if let Some(p) = prev
+                                && self.join_bools(func, inst, op, [x, y], p, before)
+                            {
+                                prev = Some(inst);
+                            } else {
+                                joined = Some((r, inst));
+                            }
+                        }
+                    }
                     // With an operand shifted by a constant before it.
                     InstData::Binary {
                         op:
@@ -1651,6 +1696,7 @@ impl Codegen {
                     _ => {}
                 }
                 match *func.inst(inst) {
+                    InstData::Brif { .. } if split => {}
                     InstData::Load {
                         addr,
                         offset,
@@ -1672,6 +1718,7 @@ impl Codegen {
                     {
                         if let ValueDef::Result(d, 0) = func.value_def(x)
                             && !self.no_code[d.index()]
+                            && self.fold[d.index()] == Fold::None
                             && let InstData::Binary {
                                 op: BinaryOp::Band,
                                 args: [p, q],
@@ -1683,11 +1730,31 @@ impl Codegen {
                             self.fold[inst.index()] = Fold::Tst(p, q);
                         }
                     }
-                    // Of a `band`, which makes no bool: it is tested instead.
+                    // Of a bool in the flags and one that is not.
+                    InstData::Brif { cond, .. } | InstData::Select { cond, .. }
+                        if let Some((r, d)) = joined
+                            && r == cond
+                            && self.uses[cond.index()] == 1
+                            && let Some(p) = prev
+                            && let Some(b) = self.flag_bool(func, p)
+                            && self.uses[b.index()] == 1
+                            && let InstData::Binary { args: [x, y], .. } = *func.inst(d)
+                            && (x == b) != (y == b)
+                            && let other = if x == b { y } else { x }
+                            && self.konst[other.index()].is_none() =>
+                    {
+                        self.fold[d.index()] = Fold::WithFlags(other);
+                        self.fused[p.index()] = true;
+                        self.skip[b.index()] = true;
+                        self.fused[d.index()] = true;
+                        self.skip[cond.index()] = true;
+                    }
+                    // Of a `band`, which is tested instead.
                     InstData::Brif { cond, .. }
                         if self.uses[cond.index()] == 1
                             && let ValueDef::Result(d, 0) = func.value_def(cond)
                             && !self.no_code[d.index()]
+                            && self.fold[d.index()] == Fold::None
                             && let InstData::Binary {
                                 op: BinaryOp::Band,
                                 args: [p, q],
@@ -1702,13 +1769,7 @@ impl Codegen {
                         if self.uses[cond.index()] == 1 && prev.is_some() =>
                     {
                         let p = prev.expect("prev");
-                        let flag = |q: Inst| match *func.inst(q) {
-                            InstData::Icmp { .. } | InstData::Fcmp { .. } => {
-                                Some(func.inst_results(q)[0])
-                            }
-                            InstData::Overflow { .. } => Some(func.inst_results(q)[1]),
-                            _ => None,
-                        };
+                        let flag = |q: Inst| self.flag_bool(func, q);
                         // `icmp eq/ne x, 0` of the bool `x` the compare
                         // before made: the branch reads that compare's flags.
                         if flag(p) == Some(cond)
@@ -1750,6 +1811,91 @@ impl Codegen {
             self.fwd_end.extend_from_slice(&self.fwd_live);
             self.fwd_end_at[b.index()] = (lo, self.fwd_end.len() as u32);
         }
+    }
+
+    /// Whether the branch that ends `block` is better made two (`split::find`),
+    /// where `r`, of `args`, joins two bools: if a block after it would only
+    /// test the first one again. (Otherwise `join_bools` takes a branch less.)
+    fn find_split(&mut self, func: &Function, block: Block, r: Value, args: [Value; 2]) -> bool {
+        let uses = |v: Value| self.uses[v.index()];
+        if args.map(uses).iter().sum::<u32>() != 3 || uses(r) != 1 {
+            return false;
+        }
+        let code = |i: Inst| !self.no_code[i.index()];
+        let ways_in = |b: Block| self.preds[b.index()];
+        let Some(s) = split::find(func, block, code, uses, ways_in) else {
+            return false;
+        };
+        if s.past.is_none() || func.inst_results(s.join)[0] != r {
+            return false;
+        }
+        // Both compares are made by the branch.
+        for i in [s.first, s.second] {
+            self.fused[i.index()] = true;
+            self.adjacent[i.index()] = true;
+            self.skip[func.inst_results(i)[0].index()] = true;
+        }
+        self.skip[r.index()] = true;
+        let &brif = func.block_insts(block).last().expect("a branch");
+        self.fold[brif.index()] = Fold::Split(self.splits.len() as u32);
+        self.splits.push(s);
+        true
+    }
+
+    /// The bool that the flags say after `inst`, if they do.
+    #[inline(always)]
+    fn flag_bool(&self, func: &Function, inst: Inst) -> Option<Value> {
+        let results = func.inst_results(inst);
+        match *func.inst(inst) {
+            InstData::Icmp { .. } | InstData::Fcmp { .. } => Some(results[0]),
+            InstData::Overflow { .. } => Some(results[1]),
+            _ if matches!(self.fold[inst.index()], Fold::InFlags) => Some(results[0]),
+            _ => None,
+        }
+    }
+
+    /// `inst`, a `band` or `bor` of the bools `args`: lets the flags make it, if
+    /// it joins what they say after `p`, the last instruction that changes them,
+    /// with a constant that leaves that as it is, or with what they say after
+    /// `before`, the one before that. The compare `p` then depends on the one
+    /// before (`ccmp`). Gives whether the flags say it.
+    fn join_bools(
+        &mut self,
+        func: &Function,
+        inst: Inst,
+        op: BinaryOp,
+        args: [Value; 2],
+        p: Inst,
+        before: Option<Inst>,
+    ) -> bool {
+        let [x, y] = args;
+        let Some(b) = self.flag_bool(func, p) else {
+            return false;
+        };
+        if self.uses[b.index()] != 1 || (x == b) == (y == b) {
+            return false;
+        }
+        let a = if x == b { y } else { x };
+        let neutral = i64::from(op == BinaryOp::Band);
+        if self.konst[a.index()] == Some(neutral) {
+            // Nothing to add.
+        } else if let Some(q) = before
+            && self.flag_bool(func, q) == Some(a)
+            && matches!(func.inst(p), InstData::Icmp { .. } | InstData::Fcmp { .. })
+            && self.fold[p.index()] == Fold::None
+        {
+            self.fold[p.index()] = Fold::OnFlags(op == BinaryOp::Bor);
+            if self.uses[a.index()] == 1 {
+                self.fused[q.index()] = true;
+                self.skip[a.index()] = true;
+            }
+        } else {
+            return false;
+        }
+        self.fused[p.index()] = true;
+        self.skip[b.index()] = true;
+        self.fold[inst.index()] = Fold::InFlags;
+        true
     }
 
     /// Whether the code of the block before `bi` in the layout ends with a jump
@@ -2123,6 +2269,15 @@ impl Codegen {
         for e in &mut self.heads {
             let after = (func.layout()).partition_point(|b| self.block_start[b.index()] <= e.1);
             e.2 &= !self.left_out[func.layout()[after - 1].index()];
+        }
+        // What `splits` do themselves, and the blocks they go past.
+        for s in &self.splits {
+            for i in [s.first, s.second, s.join] {
+                self.no_code[i.index()] = true;
+            }
+            if let Some(b) = s.past {
+                self.left_out[b.index()] = true;
+            }
         }
     }
 
@@ -3420,13 +3575,27 @@ impl Codegen {
             | Fold::Ubfx(..)
             | Fold::Mul(..)
             | Fold::Rem(_)
+            | Fold::InFlags
+            | Fold::WithFlags(_)
+            | Fold::OnFlags(_)
+            | Fold::Split(_)
             | Fold::Fwd(_) => (self.load_gpr(addr, SCRATCH0), None, offset),
         }
     }
 
     /// Sets the flags to compare integers `a` and `b` (or to test the
-    /// `band` folded into `inst`); gives the condition true when `a cc b`.
-    fn int_flags(&mut self, func: &Function, inst: Inst, cc: IntCC, a: Value, b: Value) -> Cond {
+    /// `band` folded into `inst`); gives the condition true when `a cc b`. With
+    /// `on` (a condition and a bool), only if that holds of the flags before;
+    /// else they are set so that the condition given is the bool.
+    fn int_flags(
+        &mut self,
+        func: &Function,
+        inst: Inst,
+        cc: IntCC,
+        a: Value,
+        b: Value,
+        on: Option<(Cond, bool)>,
+    ) -> Cond {
         if let Fold::Tst(p, q) = self.fold[inst.index()] {
             self.tst(func.value_type(p), p, q);
             return if cc == IntCC::Eq { Cond::EQ } else { Cond::NE };
@@ -3451,6 +3620,19 @@ impl Codegen {
                 (Type::I32, _) => k as i32 as i64,
                 _ => k,
             };
+            if let Some((on, truth)) = on {
+                let c = int_cond(cc);
+                let nzcv = c.nzcv(truth);
+                match k {
+                    0..=31 => self.asm.ccmp_imm(w64, ra, k as u32, nzcv, on),
+                    -31..=-1 => self.asm.ccmn_imm(w64, ra, -k as u32, nzcv, on),
+                    _ => {
+                        self.asm.mov_imm64(SCRATCH1, k as u64);
+                        self.asm.ccmp_reg(w64, ra, SCRATCH1, nzcv, on);
+                    }
+                }
+                return c;
+            }
             // `cmp x, #k`, or `cmn x, #-k`, which sets the same flags.
             if let Some((imm, sh)) = arith_imm(k as u64) {
                 self.asm.subs_imm(w64, XZR, ra, imm, sh);
@@ -3463,9 +3645,38 @@ impl Codegen {
         } else {
             let rb = self.load_gpr(b, SCRATCH1);
             let rb = self.extend_narrow(ty, signed, rb, SCRATCH1);
-            self.asm.cmp_reg(w64, ra, rb);
+            if let Some((on, truth)) = on {
+                (self.asm).ccmp_reg(w64, ra, rb, int_cond(cc).nzcv(truth), on);
+            } else {
+                self.asm.cmp_reg(w64, ra, rb);
+            }
         }
         int_cond(cc)
+    }
+
+    /// For a compare with `Fold::OnFlags(or)`, after `flags`: when it is made,
+    /// and what it is if not.
+    fn on_flags(flags: Option<Flags>, or: bool) -> Option<(Cond, bool)> {
+        let Some(Flags::Cond(_, c)) = flags else {
+            unreachable!("the bool before it is in the flags");
+        };
+        Some((if or { c.invert() } else { c }, or))
+    }
+
+    /// The bool `r`, the result of `inst`, is the condition `c` of the flags:
+    /// keeps that for what reads it there, and puts it in its place if something
+    /// reads it from there.
+    fn flag_result(&mut self, inst: Inst, r: Value, c: Cond) {
+        self.flags = Some(match self.fused_as[inst.index()] {
+            Some((r, true)) => Flags::Cond(r, c.invert()),
+            Some((r, false)) => Flags::Cond(r, c),
+            None => Flags::Cond(r, c),
+        });
+        if self.fused_as[inst.index()].is_none() && !self.fused[inst.index()] {
+            let d = self.dst_gpr(r);
+            self.asm.cset(false, d, c);
+            self.finish_gpr(r, d);
+        }
     }
 
     /// The bit that the compare `inst` (`a cc b`) tells from, if it is one:
@@ -3525,7 +3736,11 @@ impl Codegen {
             return;
         }
         let rq = self.load_gpr(q, SCRATCH1);
-        if matches!(ty, Type::I8 | Type::I16) {
+        // (With a bool, only the lowest bit is left.)
+        if matches!(ty, Type::I8 | Type::I16)
+            && !self.is_bool[p.index()]
+            && !self.is_bool[q.index()]
+        {
             self.asm.and_reg(false, SCRATCH0, rp, rq);
             let imm = encode_logical_imm(false, mask).expect("mask");
             self.asm.logical_imm(ANDS_IMM, false, XZR, SCRATCH0, imm);
@@ -3695,6 +3910,22 @@ impl Codegen {
                     self.asm.msub(w64, d, rq, rb, ra);
                     self.finish_gpr(res[0], d);
                 }
+                Fold::InFlags => {
+                    let Some(Flags::Cond(_, c)) = self.flags else {
+                        unreachable!("{} is in the flags", res[0]);
+                    };
+                    self.flag_result(inst, res[0], c);
+                }
+                Fold::WithFlags(x) => {
+                    let Some(Flags::Cond(_, c)) = self.flags else {
+                        unreachable!("the other bool is in the flags");
+                    };
+                    let or = op == BinaryOp::Bor;
+                    let rx = self.load_gpr(x, SCRATCH0);
+                    let on = if or { c.invert() } else { c };
+                    self.asm.ccmp_imm(false, rx, 0, Cond::NE.nzcv(or), on);
+                    self.flag_result(inst, res[0], Cond::NE);
+                }
                 fold => self.emit_shift_fold(func, op, res[0], fold),
             },
             InstData::Unary { op, arg: x } => {
@@ -3710,9 +3941,12 @@ impl Codegen {
                 }
             }
             InstData::Icmp { cc, args: [a, b] } => {
-                if let Some((r, invert)) = self.fused_as[inst.index()] {
-                    let c = self.int_flags(func, inst, cc, a, b);
-                    self.flags = Some(Flags::Cond(r, if invert { c.invert() } else { c }));
+                if let Fold::OnFlags(or) = self.fold[inst.index()] {
+                    let c = self.int_flags(func, inst, cc, a, b, Self::on_flags(flags, or));
+                    self.flag_result(inst, res[0], c);
+                } else if self.fused_as[inst.index()].is_some() {
+                    let c = self.int_flags(func, inst, cc, a, b, None);
+                    self.flag_result(inst, res[0], c);
                 } else if self.fused[inst.index()] {
                     self.flags = Some(
                         if matches!(cc, IntCC::Eq | IntCC::Ne)
@@ -3726,34 +3960,25 @@ impl Codegen {
                         {
                             Flags::Bit(res[0], x, bit, matches!(cc, IntCC::Eq | IntCC::Sge))
                         } else {
-                            Flags::Cond(res[0], self.int_flags(func, inst, cc, a, b))
+                            Flags::Cond(res[0], self.int_flags(func, inst, cc, a, b, None))
                         },
                     );
                 } else {
-                    let c = self.int_flags(func, inst, cc, a, b);
-                    let d = self.dst_gpr(res[0]);
-                    self.asm.cset(false, d, c);
-                    self.finish_gpr(res[0], d);
-                    // A `select` or `brif` of the bool soon after can still
-                    // read the flags.
-                    self.flags = Some(Flags::Cond(res[0], c));
+                    let c = self.int_flags(func, inst, cc, a, b, None);
+                    self.flag_result(inst, res[0], c);
                 }
             }
             InstData::Fcmp { cc, args: [a, b] } => {
                 let fa = self.load_fpr(a, FSCRATCH0);
                 let fb = self.load_fpr(b, FSCRATCH1);
-                self.asm.fcmp(fa, fb);
-                if let Some((r, invert)) = self.fused_as[inst.index()] {
-                    let c = float_cond(cc);
-                    self.flags = Some(Flags::Cond(r, if invert { c.invert() } else { c }));
-                } else if self.fused[inst.index()] {
-                    self.flags = Some(Flags::Cond(res[0], float_cond(cc)));
+                let c = float_cond(cc);
+                if let Fold::OnFlags(or) = self.fold[inst.index()] {
+                    let (on, truth) = Self::on_flags(flags, or).expect("on flags");
+                    self.asm.fccmp(fa, fb, c.nzcv(truth), on);
                 } else {
-                    let d = self.dst_gpr(res[0]);
-                    self.asm.cset(false, d, float_cond(cc));
-                    self.finish_gpr(res[0], d);
-                    self.flags = Some(Flags::Cond(res[0], float_cond(cc)));
+                    self.asm.fcmp(fa, fb);
                 }
+                self.flag_result(inst, res[0], c);
             }
             InstData::Select { cond, args: [a, b] } => {
                 let cc = self.select_cond(func, cond, flags);
@@ -4102,6 +4327,24 @@ impl Codegen {
                 then_dest,
                 else_dest,
             } => {
+                // Of the two branches of a `Split`, the first.
+                let split = match self.fold[inst.index()] {
+                    Fold::Split(k) => Some(self.splits[k as usize]),
+                    _ => None,
+                };
+                let (mut cond, mut flags) = (cond, flags);
+                let (mut then_dest, mut else_dest) = (then_dest, else_dest);
+                if let Some(s) = split {
+                    let a = func.inst_results(s.first)[0];
+                    self.emit_inst(func, s.first, None)?;
+                    let first = self.flags.take();
+                    let first = self.branch_test(func, a, first);
+                    self.branch(first, s.when, self.goto[s.to.index()]);
+                    self.emit_inst(func, s.second, None)?;
+                    flags = self.flags.take();
+                    cond = func.inst_results(s.second)[0];
+                    (then_dest.block, else_dest.block) = (s.then_to, s.else_to);
+                }
                 let test = match self.fold[inst.index()] {
                     Fold::Tst(p, q) => match self.one_bit(func, p, q) {
                         Some((x, bit)) => Test::Bit(self.load_gpr(x, SCRATCH0), bit, false),

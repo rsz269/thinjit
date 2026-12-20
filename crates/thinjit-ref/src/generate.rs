@@ -722,6 +722,10 @@ pub fn generate_in(
                 b.ins().jump(to, &next_args);
             } else {
                 let other_args = g.args(&mut b, other);
+                if g.rng.below(8) == 0 {
+                    g.branch_twice(&mut b, (next, &next_args), (other, &other_args));
+                    continue;
+                }
                 // A byte poll or a comparison separated from its branch
                 // by a fall-through jump, as in the host's guard sequences.
                 let cond = match g.rng.below(12) {
@@ -999,12 +1003,72 @@ impl Gen<'_> {
                 _ => x,
             };
         }
-        let c = self.comparison(b);
+        let mut c = self.comparison(b);
+        // Joined with others, some read again later.
+        while self.rng.below(4) == 0 {
+            let d = match self.rng.below(8) {
+                0 => {
+                    let k = self.rng.pick(&[0, 1, 0, 1, 2, -1]);
+                    b.ins().iconst(Type::I8, k)
+                }
+                _ => self.comparison(b),
+            };
+            if self.rng.below(4) == 0 {
+                self.push(c);
+            }
+            c = self.join(b, c, d);
+        }
         if self.rng.below(3) == 0 {
             let cc = self.rng.pick(&[IntCC::Eq, IntCC::Ne]);
             b.ins().icmp_imm(cc, c, 0)
         } else {
             c
+        }
+    }
+
+    /// The bools `x` and `y` joined.
+    fn join(&mut self, b: &mut FunctionBuilder, x: Value, y: Value) -> Value {
+        let (x, y) = match self.rng.below(2) {
+            0 => (x, y),
+            _ => (y, x),
+        };
+        match self.rng.below(7) {
+            0..3 => b.ins().band(x, y),
+            3..6 => b.ins().bor(x, y),
+            _ => b.ins().bxor(x, y),
+        }
+    }
+
+    /// Ends the block with a branch on two comparisons joined, and another on
+    /// the first of them where it leads: to `one` or `two`, through blocks of
+    /// their own that pass on the arguments.
+    fn branch_twice(
+        &mut self,
+        b: &mut FunctionBuilder,
+        one: (thinjit::Block, &[Value]),
+        two: (thinjit::Block, &[Value]),
+    ) {
+        let x = self.comparison(b);
+        let y = self.comparison(b);
+        let c = self.join(b, x, y);
+        let [side, p, q, r] = [(); 4].map(|()| b.create_block());
+        match self.rng.below(2) {
+            0 => b.ins().brif(c, side, &[], p, &[]),
+            _ => b.ins().brif(c, p, &[], side, &[]),
+        };
+        for at in [side, p, q, r] {
+            if self.rng.below(8) == 0 {
+                b.set_cold_block(at);
+            }
+        }
+        b.switch_to_block(side);
+        match self.rng.below(2) {
+            0 => b.ins().brif(x, q, &[], r, &[]),
+            _ => b.ins().brif(x, r, &[], q, &[]),
+        };
+        for (at, (to, args)) in [(p, one), (q, two), (r, one)] {
+            b.switch_to_block(at);
+            b.ins().jump(to, args);
         }
     }
 
