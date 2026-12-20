@@ -93,6 +93,15 @@ Four changes to each backend, the same four, are not in the table. This is the V
 
 The runs are the lowest of 9, of 7 on the Cortex-A76. Cranelift was not run again. [design.md](design.md#the-four-x86-64-changes-on-server-processors-2026-12-20) says what the changes are and what each gives, [also for AArch64](design.md#aarch64-the-four-x86-64-changes-2026-12-20).
 
+What came after them is not in this table either: comparisons joined, and loops that end with one branch. Measured the same way, against the code right before:
+
+| | Run time | Compile time |
+|---|---:|---:|
+| Intel Core i7-13620H | 0.999 | 1.009 |
+| Cortex-A76 | 0.989 | 1.019 |
+
+The laptop's runs are the lowest of 21, the Cortex-A76's of 7. They save more instructions than time: 0.7% and 1.9% ([design.md](design.md#joined-comparisons-loops-that-end-with-one-branch-2026-12-20)).
+
 ## More
 
 [design.md](design.md#measurements) has further measurements: earlier figures, and changes that were tried, with what they gained or cost.

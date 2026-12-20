@@ -111,7 +111,8 @@ A value that lives across no call can have a register from either row. AArch64 n
 - **No frame pointer** in functions with an internal convention. Their frame is addressed from the stack pointer, which saves instructions in each call.
 - **Near calls.** `Module::with_code_near` places code within reach of the host's own (1 GiB on x86-64, 64 MiB on AArch64), so that its functions are called with one `call` or `bl`. Links are then called directly too, and rewritten in place when they change.
 - **Cold blocks** are placed after the rest of the code.
-- **Loops with one branch.** A short test at the head of a loop is repeated at its end, so a round takes one branch and not two.
+- **Loops with one branch.** A short test at the head of a loop is repeated at its end, so a round takes one branch and not two. A branch at the end of a loop goes back to its start itself, and jumps on only to leave.
+- **A comparison tested twice.** `if t == 3 || t == 5 { if t == 3 { … } else { … } }` is two comparisons, each with a branch to where control goes in the end. No bool is made.
 - **Innermost loops** start at a multiple of 64 bytes on x86-64, 32 on AArch64.
 
 ### Only on x86-64
@@ -128,6 +129,7 @@ Instruction selection:
 
 - **Memory operands.** A 32- or 64-bit load used once, by the next instruction, folds into a comparison, an integer operation or an `imul`; an `f64` load into float arithmetic. A byte load that only feeds a branch becomes `cmp byte ptr [m], 0`.
 - **Flags of arithmetic.** A comparison with zero uses the flags that `and`, `or`, `xor`, `add` or `sub` already set, also in the next block if nothing else goes there.
+- **Comparisons joined with `and` or `or`** right before a branch are two jumps on the flags, without making a bool.
 - **Float equality.** A branch on `==` or `!=` of floats is two jumps on the flags, the second for NaN, without making the bool.
 - **Division.** A quotient or remainder by a constant is computed in the result's own register. A remainder only compared with zero is not moved out of `rdx`, and by a constant is not computed at all.
 - **Short forms:** `test` for comparisons with zero, 8- and 16-bit `cmp` for narrow integers, and 2-byte backward branches.
@@ -149,6 +151,7 @@ Instruction selection:
 - **Zero** comes from `xzr` without loading a constant, and a branch on a comparison with zero is one `cbz` or `cbnz`.
 - **`select`** is `csel`, `cset` or `csinc`, depending on its constants.
 - **Single bits.** A branch on one bit or on the sign is a `tbz` or `tbnz`.
+- **Comparisons joined with `and` or `or`** are made in the flags: the second one is a `ccmp`, which depends on the first. This also works for chains of them, and for floats.
 - **`madd` and `msub`** do a multiplication and the addition or subtraction that uses it.
 - **Small jump tables,** up to four targets, are a chain of comparisons, which is easier to predict than an indirect branch.
 

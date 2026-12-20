@@ -902,6 +902,51 @@ The product has its low half computed first. With the high half first, `collatz`
 
 Of 16 bugs planted in the new code the tests catch 15. The other leaves out a check that the one next to it implies. Three went unseen at first, so the tests got new cases: products checked for overflow made in an operand's register, in loops; the second of two instructions in a cold block; and steps in the test of memory that a branch may go past.
 
+### Joined comparisons, loops that end with one branch (2026-12-20)
+
+From a count of what the host's 65 benchmarks run on AArch64. The first two are on x86-64 too. A fourth idea, pairs of loads and stores, was not kept (below).
+
+- **One branch back.** A branch at the end of a loop, where neither target comes next, was a conditional branch out of the loop and a jump back. Now the conditional branch goes back, and only leaving the loop takes the jump too. Likewise, of a cold and a normal target, the normal one gets the conditional branch.
+- **A comparison tested twice** (`split.rs`, on both). The host has many branches of the form `if t == 3 || t == 5 { if t == 3 { … } else { … } }`. Both comparisons were made into bools and joined, and the first was tested again in the block after. It is now two comparisons, each with a branch straight to where control goes in the end. The block that only tested again has no code. On x86-64 every `and` or `or` of two comparisons right before a branch becomes two jumps, also without such a block. On AArch64 the next one is better for those.
+- **Comparisons joined in the flags**, only on AArch64. The second comparison is a `ccmp`, `ccmn` or `fccmp`: it compares only if the first leaves the answer open, and sets fixed flags otherwise. The result is read by a branch, a `select` or another join, so chains work. A bool that is not in the flags joins one that is with `ccmp w, #0`.
+
+Each step against the one before it, on the Cortex-A76, 65 benchmarks, lowest of 5 runs, geometric mean (the last two steps with pairs in both builds). Below 1 is better:
+
+| Change | Cycles | Instructions |
+|---|---:|---:|
+| One branch back | 1.001 | 0.992 |
+| Comparisons joined in the flags | 0.996 | 0.991 |
+| A comparison tested twice | 0.998 | 0.997 |
+
+All together, run time and compile time:
+
+| Processor | Run time: cycles | Instructions | Compile time: cycles | Instructions |
+|---|---:|---:|---:|---:|
+| Cortex-A76 | 0.989 | 0.981 | 1.019 | 0.998 |
+| i7-13620H, the laptop | 0.999 | 0.993 | 1.009 | 1.008 |
+
+- **Less time is saved than instructions.** These processors run several instructions at once, and the ones saved were mostly not what they waited for.
+- On x86-64, 24 benchmarks run fewer instructions: 0.981×, and 0.987× the cycles. The other 41 run the same number and take 1.007× the cycles, so that much comes from where the code lies in memory. `generator_pipeline` is the worst, 1.13× with the same instructions. Twice as many of them come from the decoders instead of the cache of decoded instructions. Another build that makes the same machine code takes 1.02×.
+- Fewest instructions on x86-64: `match_classes` 0.93×, `binary_tree` 0.93×, `match_dispatch` 0.94×.
+- On the A76 `abstract_shapes` runs 0.87× the instructions and takes 0.94× the cycles; `binary_tree` 0.91× and 0.95×; `string_scan` 0.95× for both. `generator_pipeline` takes 1.10×, but one and the same build of it varied from 324 to 385 million cycles between runs.
+- The code of the host's functions is 0.978× the size on AArch64, 0.997× on x86-64.
+- Compiling got 1% slower on x86-64 and about 2% on the A76, where it runs no more instructions. At first it took 1.6% and 2.5% more instructions, counted with callgrind. Looking for the pattern only where two bools are joined brought it down.
+- Not measured on Axion or the server x86-64 processors yet.
+
+The tests: `joined_bools` (`tests/run.rs`) compiles 5,700 functions that join comparisons of every two kinds, with their results known. The random generator now makes joins, chains of them and the form that tests a comparison twice.
+
+Of 28 bugs planted in this, the tests catch 22. Four change nothing that a program can see, such as a mask that is not needed. Two took out checks that turned out not to be needed, and these are gone now. Five went unseen at first, so `joined_bools` got new cases: a comparison with a value in memory under register pressure, a constant other than 0 or 1 joined to a bool, a second way into the block that tests again, something else done in that block, and the second comparison tested again instead of the first.
+
+**Pairs: tried, not kept.** On AArch64 the assembler made two loads or two stores of neighbouring 8-byte words, one right after the other, one `ldp` or `stp`. That saved 1% of the instructions and made the benchmarks slower on the Cortex-A76 (5 runs, against the same code without pairs):
+
+| | Cycles | Instructions |
+|---|---:|---:|
+| Loads only | 1.005 | 0.993 |
+| Stores only | 1.003 | 0.997 |
+| Both | 1.007 | 0.990 |
+
+`properties` took 1.08× the cycles, `tak` 1.03× with 0.95× the instructions. A small test on the board says why. On this core one `ldp` takes as long as two `ldr`, and one `stp` as long as two `str`. And what an `stp` stored can be read back only about 2 cycles later than after two `str`, which counts where arguments are stored and read again at once. Pairs were not tried on Axion.
+
 ### Against current Cranelift (2026-12-13)
 
 `thinjit-ref` is built against Cranelift 0.138.1, the latest release, and `compare` also runs Cranelift with `regalloc_algorithm=single_pass`, its register allocator for compile speed ("1pass" below). Cranelift `main` (0.140.0-dev, wasmtime `b3e41b6`) was built in a separate worktree; it needed no change to the translation. The differential test passes 20,000 cases against both, with Cranelift's verifier on (`THINJIT_REF_VERIFY=1`) and off.
@@ -1079,7 +1124,8 @@ Measured with the host changed to use both (it builds each function into the las
   - frame-pointer chains;
   - `try_call` and `try_call_indirect` through a real unwinder, a few lines of inline assembly unwinding through a frame without a pad, 4,000 times over;
   - every atomic operation at every width, against Rust's;
-  - an atomic counter shared by four threads.
+  - an atomic counter shared by four threads;
+  - comparisons joined with `and`, `or` and `xor`, in every combination of kinds (`joined_bools`, 2026-12-20).
 - `crates/thinjit-ref/tests/differential.rs` compiles 400 random functions with both compilers and compares their results on ten inputs each (`THINJIT_DIFF_CASES=20000` for more; 20,000 passed on 2026-12-08). The random functions include jump tables, `try_call` on its normal path, atomics on the stack, rounding, and variables set and read in any block. Each function returns a mix of every value its last block can see: integers widened, floats by their bits. Before 2026-12-08 only the last few 64-bit integers counted, and a planted bug in `nearest` went unseen. Planted bugs were each caught within the default 400 functions:
   - unsigned `<` compiled as `<=`;
   - a jump table's bounds check off by one;
