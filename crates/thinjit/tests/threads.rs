@@ -216,3 +216,44 @@ fn install_checks_what_it_is_given() {
     let err = m.install(a, &wrong_callee).unwrap_err().to_string();
     assert!(err.contains("calls b with signature"), "{err}");
 }
+
+/// Each signature a function is called with is checked, not just the first, and
+/// nothing is left of a function compiled into the same `CompiledFunction`
+/// before.
+#[test]
+fn install_checks_every_signature_called() {
+    let mut m = Module::new();
+    let unary = Signature::new(&[I64], &[I64]);
+    let a = m.declare_function("a", unary.clone());
+    let b = m.declare_function("b", unary.clone());
+    // `a`, with a call of `b` for each signature given.
+    let calls = |sigs: &[&Signature]| {
+        let mut f = Function::new("a", unary.clone());
+        let mut fb = FunctionBuilder::new(&mut f);
+        let e = fb.create_block();
+        fb.append_block_params_for_function_params(e);
+        fb.switch_to_block(e);
+        let x = fb.block_params(e)[0];
+        for &sig in sigs {
+            let fr = fb.import_function(b, sig.clone());
+            fb.ins().call(fr, &vec![x; sig.params.len()]);
+        }
+        fb.ins().return_(&[x]);
+        f
+    };
+    let wrong = Signature::new(&[I64, I64], &[I64]);
+    let (mut compiler, mut out) = (Compiler::new(), CompiledFunction::default());
+    for (sigs, right) in [
+        (&[&unary][..], true),
+        (&[&unary, &wrong], false),
+        (&[&unary, &unary], true),
+        (&[&wrong, &unary], false),
+        (&[&unary, &wrong, &unary], false),
+        (&[], true),
+    ] {
+        compiler.compile_into(&calls(sigs), &mut out).unwrap();
+        let got = m.install(a, &out).map_err(|e| e.to_string());
+        assert_eq!((sigs, got.is_ok()), (sigs, right), "{got:?}");
+        assert!(right || got.unwrap_err().contains("calls b with signature"));
+    }
+}

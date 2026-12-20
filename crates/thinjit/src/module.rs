@@ -365,7 +365,7 @@ impl Module {
                 compiled.name
             )));
         }
-        for (callee, sig) in &compiled.callees {
+        for (callee, sig) in compiled.callees.iter() {
             let Some(cdecl) = self.decls.get(callee.index()) else {
                 return Err(Error::Define(format!(
                     "%{} calls {callee}, which was not declared in this module",

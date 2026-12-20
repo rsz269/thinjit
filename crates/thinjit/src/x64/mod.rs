@@ -64,7 +64,7 @@
 pub(crate) mod asm;
 
 use crate::Error;
-use crate::compiled::{CompiledFunction, LOOP_ALIGN, Reloc, SrcSpan};
+use crate::compiled::{CompiledFunction, LOOP_ALIGN, Reloc, SeenCallees, SrcSpan};
 use crate::divide;
 use crate::fold::{fold_binary, fold_icmp, stored_const};
 use crate::ir::*;
@@ -123,6 +123,7 @@ pub struct Codegen {
     pub sse41: bool,
     /// Which functions are called with `call rel32` (`Compiler::set_near_calls`).
     near: Vec<bool>,
+    seen_callees: SeenCallees,
     asm: Asm,
     labels: Vec<Label>,
     slot_disp: Vec<i32>,
@@ -558,6 +559,7 @@ impl Codegen {
     /// valid at any address once its relocations are patched.
     pub fn compile(&mut self, func: &Function, out: &mut CompiledFunction) -> Result<(), Error> {
         out.clear();
+        self.seen_callees.next_round();
         if func.signature.returns.len() > 1 {
             return Err(Error::Unsupported(format!(
                 "%{}: more than one return value is not supported yet",
@@ -5436,9 +5438,7 @@ impl Codegen {
                 self.asm.call(g);
             }
             Target::Func(func) => {
-                if !out.callees.iter().any(|(id, s)| *id == func && s == sig) {
-                    out.callees.push((func, sig.clone()));
-                }
+                out.callees.add(func, sig, &mut self.seen_callees);
                 let a = &mut self.asm;
                 let near = self.near.get(func.index()).copied().unwrap_or(false);
                 if near {

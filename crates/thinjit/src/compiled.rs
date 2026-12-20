@@ -59,6 +59,66 @@ pub const RETURN_ADDRESS_AT: u32 = 0;
 /// 28 bytes after a multiple of 32 took half as long again.)
 pub(crate) const LOOP_ALIGN: usize = if cfg!(target_arch = "x86_64") { 64 } else { 32 };
 
+/// The functions a function calls, with the signatures it calls them with.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Callees {
+    /// The first `len`; the rest is left from functions before, so that their
+    /// signatures' buffers are used again.
+    list: Vec<(FuncId, Signature)>,
+    len: usize,
+}
+
+impl Callees {
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &(FuncId, Signature)> {
+        self.list[..self.len].iter()
+    }
+
+    /// Adds `id`, called with `sig`, unless it is the same as the last time.
+    pub(crate) fn add(&mut self, id: FuncId, sig: &Signature, seen: &mut SeenCallees) {
+        let k = id.index();
+        if k >= seen.last.len() {
+            seen.last.resize(k + 1, (0, 0));
+        }
+        let (round, at) = seen.last[k];
+        if round == seen.round && self.list[at as usize].1 == *sig {
+            return;
+        }
+        seen.last[k] = (seen.round, self.len as u32);
+        match self.list.get_mut(self.len) {
+            Some((to, s)) => {
+                *to = id;
+                s.params.clone_from(&sig.params);
+                s.returns.clone_from(&sig.returns);
+                s.call_conv = sig.call_conv;
+            }
+            None => self.list.push((id, sig.clone())),
+        }
+        self.len += 1;
+    }
+}
+
+/// Where each function was last put in a `Callees`: in which round, and at what
+/// index.
+#[derive(Default)]
+pub(crate) struct SeenCallees {
+    last: Vec<(u32, u32)>,
+    round: u32,
+}
+
+impl SeenCallees {
+    /// For the next function to compile.
+    pub(crate) fn next_round(&mut self) {
+        self.round = self.round.checked_add(1).unwrap_or_else(|| {
+            self.last.clear();
+            1
+        });
+    }
+}
+
 /// A function's machine code, not yet installed in a module.
 #[derive(Clone, Debug, Default)]
 pub struct CompiledFunction {
@@ -66,7 +126,7 @@ pub struct CompiledFunction {
     pub(crate) signature: Signature,
     pub(crate) code: Vec<u8>,
     pub(crate) relocs: Vec<Reloc>,
-    pub(crate) callees: Vec<(FuncId, Signature)>,
+    pub(crate) callees: Callees,
     pub(crate) link_tests: Vec<(u32, FuncId)>,
     pub(crate) srclocs: Vec<SrcSpan>,
     pub(crate) data: Vec<(u32, u32)>,

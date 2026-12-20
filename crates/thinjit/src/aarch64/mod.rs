@@ -19,7 +19,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use crate::Error;
-use crate::compiled::{CompiledFunction, LOOP_ALIGN, Reloc, SrcSpan};
+use crate::compiled::{CompiledFunction, LOOP_ALIGN, Reloc, SeenCallees, SrcSpan};
 use crate::divide;
 use crate::fold::{fold_binary, fold_icmp, stored_const};
 use crate::ir::*;
@@ -343,6 +343,7 @@ pub(crate) struct Codegen {
     /// The pinned parameters that the last call lost and that are not back in
     /// their registers yet.
     pins_stale: [bool; 2],
+    seen_callees: SeenCallees,
     /// Which functions are called with `bl` (`Compiler::set_near_calls`).
     near: Vec<bool>,
     /// Where links are tested, for the module to rewrite.
@@ -517,6 +518,7 @@ impl Codegen {
         }
 
         out.clear();
+        self.seen_callees.next_round();
         out.name.push_str(&func.name);
         out.signature.params.clone_from(&func.signature.params);
         out.signature.returns.clone_from(&func.signature.returns);
@@ -767,9 +769,7 @@ impl Codegen {
         out.data.extend_from_slice(&self.data_ranges);
         for i in 0..func.num_func_refs() {
             let fref = func.func_ref(FuncRef::new(i));
-            if !out.callees.iter().any(|(id, _)| *id == fref.id) {
-                out.callees.push((fref.id, fref.sig.clone()));
-            }
+            (out.callees).add(fref.id, &fref.sig, &mut self.seen_callees);
         }
         (out.frame.return_at, out.frame.size) = match self.no_fp {
             true => (0, (self.frame + 8) as u32),
