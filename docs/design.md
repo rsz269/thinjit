@@ -4,7 +4,7 @@
 
 ## Goal
 
-A JIT compiler that turns a low-level IR into x86-64 machine code as fast as possible, for use as the JIT backend of a dynamic-language runtime. Its first user, called *the host* below, is a bytecode VM for a Python-like language that also has a Cranelift backend. Compile speed comes first and code quality second. The baseline is the current Cranelift: its latest release, now 0.138.1, with `main` checked as well. thinjit has to be competitive with it, both at `opt_level` `speed` and with Cranelift's fastest settings (`none`, `regalloc_algorithm=single_pass`).
+A JIT compiler that turns a low-level IR into x86-64 machine code as fast as possible, for use as the JIT backend of a dynamic-language runtime. Its first user, called *the host* below, is a bytecode VM for a Python-like language that also has a Cranelift backend. Compile speed comes first and code quality second. The baseline is the current Cranelift: its latest release, now 0.138.2, with `main` checked as well. thinjit has to be competitive with it, both at `opt_level` `speed` and with Cranelift's fastest settings (`none`, `regalloc_algorithm=single_pass`).
 
 Non-goals:
 
@@ -923,7 +923,10 @@ All together, run time and compile time:
 | Processor | Run time: cycles | Instructions | Compile time: cycles | Instructions |
 |---|---:|---:|---:|---:|
 | Cortex-A76 | 0.989 | 0.981 | 1.019 | 0.998 |
+| Google Axion (Neoverse V2) | 0.996 | 0.981 | 1.014 | 0.998 |
 | i7-13620H, the laptop | 0.999 | 0.993 | 1.009 | 1.008 |
+| Xeon 8581C (Emerald Rapids) | 0.994 | 0.993 | 1.015 | 1.008 |
+| EPYC 9B45 (Zen 5) | 0.991 | 0.993 | 1.002 | 1.008 |
 
 - **Less time is saved than instructions.** These processors run several instructions at once, and the ones saved were mostly not what they waited for.
 - On x86-64, 24 benchmarks run fewer instructions: 0.981×, and 0.987× the cycles. The other 41 run the same number and take 1.007× the cycles, so that much comes from where the code lies in memory. `generator_pipeline` is the worst, 1.13× with the same instructions. Twice as many of them come from the decoders instead of the cache of decoded instructions. Another build that makes the same machine code takes 1.02×.
@@ -931,7 +934,7 @@ All together, run time and compile time:
 - On the A76 `abstract_shapes` runs 0.87× the instructions and takes 0.94× the cycles; `binary_tree` 0.91× and 0.95×; `string_scan` 0.95× for both. `generator_pipeline` takes 1.10×, but one and the same build of it varied from 324 to 385 million cycles between runs.
 - The code of the host's functions is 0.978× the size on AArch64, 0.997× on x86-64.
 - Compiling got 1% slower on x86-64 and about 2% on the A76, where it runs no more instructions. At first it took 1.6% and 2.5% more instructions, counted with callgrind. Looking for the pattern only where two bools are joined brought it down.
-- Not measured on Axion or the server x86-64 processors yet.
+- On the server processors (lowest of 9 runs), the benchmarks that run fewer instructions take 0.979× the cycles on the EPYC, 0.988× on the Xeon and 0.996× on Axion. The others take 0.999×, 0.998× and 0.997×, so the slowdown of unchanged code seen on the laptop is not there.
 
 The tests: `joined_bools` (`tests/run.rs`) compiles 5,700 functions that join comparisons of every two kinds, with their results known. The random generator now makes joins, chains of them and the form that tests a comparison twice.
 
@@ -945,34 +948,46 @@ Of 28 bugs planted in this, the tests catch 22. Four change nothing that a progr
 | Stores only | 1.003 | 0.997 |
 | Both | 1.007 | 0.990 |
 
-`properties` took 1.08× the cycles, `tak` 1.03× with 0.95× the instructions. A small test on the board says why. On this core one `ldp` takes as long as two `ldr`, and one `stp` as long as two `str`. And what an `stp` stored can be read back only about 2 cycles later than after two `str`, which counts where arguments are stored and read again at once. Pairs were not tried on Axion.
+`properties` took 1.08× the cycles, `tak` 1.03× with 0.95× the instructions. A small test on the board says why. On this core one `ldp` takes as long as two `ldr`, and one `stp` as long as two `str`. And what an `stp` stored can be read back only about 2 cycles later than after two `str`, which counts where arguments are stored and read again at once.
 
-### Against current Cranelift (2026-12-13)
+On Axion they make no difference on the whole (9 runs, against the same code without pairs):
 
-`thinjit-ref` is built against Cranelift 0.138.1, the latest release, and `compare` also runs Cranelift with `regalloc_algorithm=single_pass`, its register allocator for compile speed ("1pass" below). Cranelift `main` (0.140.0-dev, wasmtime `b3e41b6`) was built in a separate worktree; it needed no change to the translation. The differential test passes 20,000 cases against both, with Cranelift's verifier on (`THINJIT_REF_VERIFY=1`) and off.
+| | Cycles | Instructions |
+|---|---:|---:|
+| Loads only | 1.001 | 0.993 |
+| Stores only | 0.998 | 0.997 |
+| Both | 0.998 | 0.990 |
 
-i7-13620H, one P-core, `-C target-cpu=native`, the builds alternating, mean of 3 runs. Compile time: how many times thinjit's time Cranelift takes (small / medium / large functions):
+With both, `sieve` takes 0.93× and `mandelbrot` 0.97×, but `list_build` 1.10× and `boxed_ints` 1.06×. So pairs stay out there too.
 
-| Cranelift setting | 0.138.1 | `main` |
+### Against current Cranelift (2026-12-20)
+
+`thinjit-ref` is built against Cranelift 0.138.2, the latest release, and `compare` also runs Cranelift with `regalloc_algorithm=single_pass`, its register allocator for compile speed ("1pass" below). Cranelift `main` (0.140.0-dev, wasmtime `150776e`) was built in a separate worktree; the translation needed one argument less. The differential test passes 20,000 cases against both.
+
+i7-13620H, one P-core, generic x86-64 builds, the two alternating, medians of 3 runs. Compile time: how many times thinjit's time Cranelift takes (small / medium / large functions):
+
+| Cranelift setting | 0.138.2 | `main` |
 |---|---|---|
-| `speed` | 17.7 / 14.3 / 9.1 | 17.2 / 13.9 / 8.8 |
-| `none` | 14.3 / 13.6 / 9.8 | 14.5 / 13.7 / 9.8 |
-| `speed`, 1pass | 13.1 / 10.0 / 6.3 | 12.6 / 9.6 / 6.0 |
-| `none`, 1pass | 7.6 / 5.7 / 4.0 | 7.8 / 5.8 / 4.0 |
+| `speed` | 12.1 / 8.9 / 8.4 | 11.9 / 8.4 / 7.6 |
+| `none` | 10.2 / 8.6 / 7.9 | 10.6 / 8.6 / 7.8 |
+| `speed`, 1pass | 8.7 / 6.0 / 5.2 | 8.5 / 5.8 / 4.8 |
+| `none`, 1pass | 5.2 / 3.8 / 3.4 | 5.4 / 3.9 / 3.4 |
 
-thinjit took 83 / 88 / 88 ns per IR instruction. Run time of the random functions, thinjit's time ÷ Cranelift's (below 1: thinjit's code is faster):
+thinjit took 129 / 145 / 135 ns per IR instruction. Run time of the random functions, thinjit's time ÷ Cranelift's (below 1: thinjit's code is faster):
 
-| Cranelift setting | 0.138.1 | `main` |
+| Cranelift setting | 0.138.2 | `main` |
 |---|---|---|
-| `speed` | 0.99 / 0.84 / 0.79 | 0.99 / 0.83 / 0.79 |
-| `none` | 0.76 / 0.71 / 0.74 | 0.77 / 0.70 / 0.73 |
-| `speed`, 1pass | 0.81 / 0.79 / 0.76 | 0.81 / 0.78 / 0.76 |
-| `none`, 1pass | 0.66 / 0.69 / 0.72 | 0.66 / 0.69 / 0.72 |
+| `speed` | 0.86 / 1.00 / 0.89 | 1.07 / 1.04 / 0.90 |
+| `none` | 0.65 / 0.83 / 0.86 | 0.92 / 0.90 / 0.85 |
+| `speed`, 1pass | 0.77 / 0.92 / 0.83 | 0.94 / 0.95 / 0.83 |
+| `none`, 1pass | 0.59 / 0.78 / 0.80 | 0.81 / 0.84 / 0.80 |
 
-- The gap is smallest on large functions at `speed`: 9× in compile time. Cranelift's code for them is half the size of thinjit's (2.4 bytes per IR instruction against 4.8), though it runs slower here.
-- Cranelift's fastest setting, `none` with `single_pass`, still takes 4.0–7.8 times thinjit's time, and its code runs 1.4–1.5 times as long.
-- `main` is within a few percent of 0.138.1 everywhere.
-- Open question: the random functions are programs no real front end writes. The host's benchmarks run against its own Cranelift backend, which is on an older release; they should be measured again once it moves to the current one.
+- **These figures are lower than those of 2026-12-13** (17.7 / 14.3 / 9.1 times at `speed`). The random functions are longer and more varied now. Apart from that, thinjit itself compiles the same random functions 6–14% slower than on 2026-12-15, and the code for them has not become faster. [benchmarks.md](benchmarks.md#results-by-machine) has the two parts. Open question: which of the optimizations since then cost the most on functions that do not profit.
+- **Cranelift's `main` makes faster code than the release,** at every setting: the small functions take 0.80× the time at `speed`, the medium ones 0.96×. On the small ones it is now 7% faster than thinjit's. The cause was not looked into.
+- `main` also compiles the large functions about 10% faster at `speed`.
+- Cranelift's fastest setting, `none` with `single_pass`, still takes 3.4–5.2 times thinjit's time, and its code runs 1.25–1.7 times as long.
+- Cranelift's `speed` code for large functions is half the size of thinjit's (3.5 bytes per IR instruction against 6.9), though it runs slower here.
+- The random functions are programs no real front end writes. The 27 workloads and the host's 65 benchmarks are in [benchmarks.md](benchmarks.md), both against 0.138.2. The host's own Cranelift backend is on 0.131.3; it was moved to 0.138.2 in a copy, only to measure this.
 
 ### Earlier measurements
 

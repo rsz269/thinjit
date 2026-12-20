@@ -9,10 +9,10 @@ publish = false
 [dependencies]
 thinjit = { path = "../thinjit" }
 # The Cranelift version thinjit is measured against: the latest release.
-cranelift-codegen = "0.138.1"
-cranelift-frontend = "0.138.1"
-cranelift-jit = "0.138.1"
-cranelift-module = "0.138.1"
-cranelift-native = "0.138.1"
+cranelift-codegen = "0.138.2"
+cranelift-frontend = "0.138.2"
+cranelift-jit = "0.138.2"
+cranelift-module = "0.138.2"
+cranelift-native = "0.138.2"
 # Disassembly for the `listing` tool: the x86 decoder and Intel formatter only.
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "intel"] }
