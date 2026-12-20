@@ -161,8 +161,8 @@ enum Fold {
     /// On an integer `iadd`, `isub`, `band`, `bor` or `bxor`: its operands
     /// are the first `Value` and the second shifted by a constant.
     Shifted(Value, Value, Shift, u8),
-    /// On a `stack_load`: the value stored to the slot last, which it takes
-    /// instead (`forward_loads`).
+    /// On a `stack_load` or `load`: the value stored there last, which it
+    /// takes instead (`forward_loads`, `take_known`).
     Fwd(Value),
     /// On an `iadd`, `bor` or `bxor` of opposite shifts: the `Value`
     /// rotated right.
@@ -195,6 +195,151 @@ impl Fold {
                 f(z);
             }
         }
+    }
+}
+
+/// A value known to be in 8 bytes of memory, at `offset` from a `Place`.
+#[derive(Clone, Copy)]
+struct Held {
+    place: Place,
+    offset: i32,
+    value: Value,
+    /// The slots, a bit each, that must be apart from the memory it is in and
+    /// that nothing else may write: the one the address was read from, and
+    /// those written since.
+    slots: u64,
+}
+
+/// What an address is: a value; or what a stack slot holds, as a front end may
+/// read a variable again for each access.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    Value(Value),
+    Slot(StackSlot),
+}
+
+/// What the instructions just before have stored in memory, or loaded
+/// (`take_known`).
+struct Known {
+    places: [Held; 8],
+    len: usize,
+    /// The one to give up next when there is no more room.
+    oldest: usize,
+    /// Values read from slots that hold them still.
+    reads: [(Value, StackSlot); 4],
+    num_reads: usize,
+    next_read: usize,
+}
+
+impl Default for Known {
+    fn default() -> Self {
+        let value = Value::from_index(0);
+        let none = Held {
+            place: Place::Value(value),
+            offset: 0,
+            value,
+            slots: 0,
+        };
+        Known {
+            places: [none; 8],
+            len: 0,
+            oldest: 0,
+            reads: [(value, StackSlot::from_index(0)); 4],
+            num_reads: 0,
+            next_read: 0,
+        }
+    }
+}
+
+impl Known {
+    /// Any memory may be written, or another way leads here.
+    fn clear(&mut self) {
+        (self.len, self.num_reads, self.next_read) = (0, 0, 0);
+    }
+
+    /// `v` is read from the whole of `slot`.
+    fn read(&mut self, slot: StackSlot, v: Value) {
+        if slot.index() < 64 {
+            self.reads[self.next_read] = (v, slot);
+            self.next_read = (self.next_read + 1) % self.reads.len();
+            self.num_reads = self.reads.len().min(self.num_reads + 1);
+        }
+    }
+
+    /// The place that `addr` points to.
+    fn place(&self, addr: Value) -> Place {
+        let mut reads = self.reads[..self.num_reads].iter();
+        match reads.find(|r| r.0 == addr) {
+            Some(&(_, slot)) => Place::Slot(slot),
+            None => Place::Value(addr),
+        }
+    }
+
+    fn find(&self, place: Place, offset: i32) -> Option<&Held> {
+        let mut places = self.places[..self.len].iter();
+        places.find(|p| p.offset == offset && p.place == place)
+    }
+
+    fn note(&mut self, place: Place, offset: i32, value: Value) {
+        let k = if self.len < self.places.len() {
+            self.len += 1;
+            self.len - 1
+        } else {
+            self.oldest = (self.oldest + 1) % self.places.len();
+            self.oldest
+        };
+        self.places[k] = Held {
+            place,
+            offset,
+            value,
+            slots: match place {
+                Place::Slot(slot) => 1 << slot.index(),
+                Place::Value(_) => 0,
+            },
+        };
+    }
+
+    fn keep(&mut self, mut which: impl FnMut(&mut Held) -> bool) {
+        let mut kept = 0;
+        for k in 0..self.len {
+            if which(&mut self.places[k]) {
+                self.places[kept] = self.places[k];
+                kept += 1;
+            }
+        }
+        self.len = kept;
+    }
+
+    /// `bytes` bytes are written: only what is beside them, at the same
+    /// address, is surely other memory.
+    fn written(&mut self, place: Place, offset: i32, bytes: u32) {
+        let (from, to) = (i64::from(offset), i64::from(offset) + i64::from(bytes));
+        self.keep(|p| {
+            let at = i64::from(p.offset);
+            p.place == place && (at >= to || at + 8 <= from)
+        });
+    }
+
+    fn slot_written(&mut self, slot: StackSlot) {
+        if slot.index() >= 64 {
+            self.len = 0;
+            return;
+        }
+        // (`num_reads` of them count, in any order.)
+        let mut k = 0;
+        while k < self.num_reads {
+            if self.reads[k].1 == slot {
+                self.num_reads -= 1;
+                self.reads[k] = self.reads[self.num_reads];
+            } else {
+                k += 1;
+            }
+        }
+        self.next_read = self.num_reads % self.reads.len();
+        self.keep(|p| {
+            p.slots |= 1 << slot.index();
+            p.place != Place::Slot(slot)
+        });
     }
 }
 
@@ -338,6 +483,11 @@ pub(crate) struct Codegen {
     fwd_cands: Vec<(Inst, Value)>,
     /// The stores to slots.
     fwd_stores: Vec<Inst>,
+    /// Loads that may take a value instead of reading memory, with the slots
+    /// that must not be addressed for that (`take_known`), and what is known
+    /// while looking for them.
+    taken: Vec<(Inst, Value, u64)>,
+    known: Known,
     /// Results of shifts by a constant and of products, for `fold_shifts`.
     is_shift: Vec<bool>,
     /// The pinned parameters that the last call lost and that are not back in
@@ -848,62 +998,6 @@ impl Codegen {
         self.fold.clear();
         self.fold.resize(ni, Fold::None);
 
-        // Defer integer constants that fit in 32 bits or take one instruction
-        // to build, so they emit no code at definition and fold as immediates
-        // at uses (or are built into scratch when needed). One built at every
-        // use costs more than a register in a loop.
-        // Narrow constants are kept sign-extended from 32 bits: their upper
-        // bits are unspecified. Arithmetic and compares of two constants that
-        // fit in 32 bits fold. The same walk counts uses.
-        for &b in func.layout() {
-            for &inst in func.block_insts(b) {
-                for_each_operand(func, inst, |v| {
-                    self.uses[v.index()] += 1;
-                });
-                if let Some((sig, args)) = call_of(func, inst) {
-                    let conv = sig.call_conv;
-                    self.loses_pins |= func.pins_lost(conv, args).contains(&true);
-                    if conv == CallConv::Pinned {
-                        self.sets_pins |= func.signature.call_conv != conv;
-                        // Made in its register by the call.
-                        if func.pinned_step(args).is_some_and(|k| k != 0) {
-                            self.uses[func.list(args)[1].index()] -= 1;
-                        }
-                    }
-                }
-                match *func.inst(inst) {
-                    InstData::Iconst { ty, imm } => {
-                        let c = stored_const(ty, imm);
-                        if i32::try_from(c).is_ok() || imm64_insts(c as u64) == 1 {
-                            self.konst[func.inst_results(inst)[0].index()] = Some(c);
-                            self.no_code[inst.index()] = true;
-                        }
-                    }
-                    InstData::Binary { op, args: [x, y] } => {
-                        if let (Some(a), Some(b)) = (self.konst[x.index()], self.konst[y.index()])
-                            && let (Ok(a), Ok(b)) = (i32::try_from(a), i32::try_from(b))
-                            && let Some(c) = fold_binary(op, func.value_type(x), a, b)
-                        {
-                            self.konst[func.inst_results(inst)[0].index()] = Some(c as i64);
-                            self.no_code[inst.index()] = true;
-                        }
-                    }
-                    InstData::Icmp { cc, args: [x, y] } => {
-                        if let (Some(a), Some(b)) = (self.konst[x.index()], self.konst[y.index()])
-                            && let (Ok(a), Ok(b)) = (i32::try_from(a), i32::try_from(b))
-                            && let Some(c) = fold_icmp(cc, func.value_type(x), a, b)
-                        {
-                            self.konst[func.inst_results(inst)[0].index()] = Some(c as i64);
-                            self.no_code[inst.index()] = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        self.drop_unused(func);
-
         // Dominance-order check (ignoring unreachable blocks).
         self.seen_from_before.clear();
         self.seen_from_before.resize(nb, false);
@@ -940,6 +1034,115 @@ impl Codegen {
             });
         }
 
+        // Defer integer constants that fit in 32 bits or take one instruction
+        // to build, so they emit no code at definition and fold as immediates
+        // at uses (or are built into scratch when needed). One built at every
+        // use costs more than a register in a loop.
+        // Narrow constants are kept sign-extended from 32 bits: their upper
+        // bits are unspecified. Arithmetic and compares of two constants that
+        // fit in 32 bits fold. The same walk counts uses, and finds the loads
+        // of what the code before has just stored or loaded (`take_known`).
+        let mut known = std::mem::take(&mut self.known);
+        // The slots whose address is taken, a bit each for the first 64.
+        let bit = |slot: StackSlot| 1u64.checked_shl(slot.index() as u32).unwrap_or(0);
+        let mut addressed = func.frame_slot.map_or(0, bit);
+        self.taken.clear();
+        for (bi, &b) in func.layout().iter().enumerate() {
+            // What is known holds on in a block that only the one before it
+            // leads to.
+            if self.preds[b.index()] != 1 || self.pred_pos[b.index()] as usize + 1 != bi {
+                known.clear();
+            }
+            for &inst in func.block_insts(b) {
+                for_each_operand(func, inst, |v| {
+                    self.uses[v.index()] += 1;
+                });
+                if let Some((sig, args)) = call_of(func, inst) {
+                    let conv = sig.call_conv;
+                    self.loses_pins |= func.pins_lost(conv, args).contains(&true);
+                    if conv == CallConv::Pinned {
+                        self.sets_pins |= func.signature.call_conv != conv;
+                        // Made in its register by the call.
+                        if func.pinned_step(args).is_some_and(|k| k != 0) {
+                            self.uses[func.list(args)[1].index()] -= 1;
+                        }
+                    }
+                    known.clear();
+                }
+                match *func.inst(inst) {
+                    InstData::Iconst { ty, imm } => {
+                        let c = stored_const(ty, imm);
+                        if i32::try_from(c).is_ok() || imm64_insts(c as u64) == 1 {
+                            self.konst[func.inst_results(inst)[0].index()] = Some(c);
+                            self.no_code[inst.index()] = true;
+                        }
+                    }
+                    InstData::Binary { op, args: [x, y] } => {
+                        if let (Some(a), Some(b)) = (self.konst[x.index()], self.konst[y.index()])
+                            && let (Ok(a), Ok(b)) = (i32::try_from(a), i32::try_from(b))
+                            && let Some(c) = fold_binary(op, func.value_type(x), a, b)
+                        {
+                            self.konst[func.inst_results(inst)[0].index()] = Some(c as i64);
+                            self.no_code[inst.index()] = true;
+                        }
+                    }
+                    InstData::Icmp { cc, args: [x, y] } => {
+                        if let (Some(a), Some(b)) = (self.konst[x.index()], self.konst[y.index()])
+                            && let (Ok(a), Ok(b)) = (i32::try_from(a), i32::try_from(b))
+                            && let Some(c) = fold_icmp(cc, func.value_type(x), a, b)
+                        {
+                            self.konst[func.inst_results(inst)[0].index()] = Some(c as i64);
+                            self.no_code[inst.index()] = true;
+                        }
+                    }
+                    InstData::StackAddr { slot, .. } => addressed |= bit(slot),
+                    InstData::StackLoad { ty, slot, offset } => {
+                        if ty == Type::I64 && offset == 0 {
+                            known.read(slot, func.inst_results(inst)[0]);
+                        }
+                    }
+                    InstData::StackStore { slot, .. } => known.slot_written(slot),
+                    InstData::Load {
+                        ty,
+                        access,
+                        addr,
+                        offset,
+                        ..
+                    } if access == ty && ty.bytes() == 8 => {
+                        let place = known.place(addr);
+                        match known.find(place, offset) {
+                            Some(held) if func.value_type(held.value) == ty => {
+                                self.taken.push((inst, held.value, held.slots));
+                            }
+                            _ => known.note(place, offset, func.inst_results(inst)[0]),
+                        }
+                    }
+                    InstData::Store {
+                        value,
+                        addr,
+                        offset,
+                        access,
+                    } => {
+                        let place = known.place(addr);
+                        known.written(place, offset, access.bytes());
+                        if access.bytes() == 8 && func.value_type(value) == access {
+                            known.note(place, offset, value);
+                        }
+                    }
+                    InstData::AtomicLoad { .. }
+                    | InstData::AtomicStore { .. }
+                    | InstData::AtomicRmw { .. }
+                    | InstData::AtomicCas { .. }
+                    | InstData::Fence => known.clear(),
+                    _ => {}
+                }
+            }
+        }
+        self.known = known;
+
+        self.take_known(func, addressed);
+        self.drop_unused(func);
+
         self.fold_insts(func);
         self.fold_shifts(func);
 
@@ -960,10 +1163,13 @@ impl Codegen {
                 }
                 let ord = pos;
                 pos += 1;
-                for_each_operand(func, inst, |v| {
-                    self.touch(v, ord, b.index() as u32);
-                });
                 let fold = self.fold[inst.index()];
+                // (A load that takes a value does not read its address.)
+                if !matches!(fold, Fold::Fwd(_)) {
+                    for_each_operand(func, inst, |v| {
+                        self.touch(v, ord, b.index() as u32);
+                    });
+                }
                 fold.for_each(|v| self.touch(v, ord, b.index() as u32));
                 for &r in func.inst_results(inst) {
                     self.touch(r, ord, b.index() as u32);
@@ -1217,6 +1423,23 @@ impl Codegen {
         }
     }
 
+    /// Has the loads in `taken` take the value known to be in their place: the
+    /// one the function has just stored there, or loaded from there, also in
+    /// the blocks before if only they lead here. Not where that rests on a
+    /// slot being apart from all other memory that is one of those `addressed`.
+    fn take_known(&mut self, func: &Function, addressed: u64) {
+        for k in 0..self.taken.len() {
+            let (load, v, slots) = self.taken[k];
+            if slots & addressed != 0 {
+                continue;
+            }
+            for_each_operand(func, load, |addr| self.uses[addr.index()] -= 1);
+            self.uses[v.index()] += 1;
+            self.fold[load.index()] = Fold::Fwd(v);
+            self.hint[func.inst_results(load)[0].index()] = Some(v);
+        }
+    }
+
     /// Marks the instructions whose results nothing uses, and which do nothing
     /// else, as making no code: the last first, as one may leave an earlier
     /// one's result unused. A store into a slot nothing reads is none either,
@@ -1229,10 +1452,13 @@ impl Codegen {
                         continue;
                     }
                     let res = func.inst_results(inst);
-                    if res.is_empty() || !is_pure(func.inst(inst)) {
+                    if res.is_empty() || res.iter().any(|v| self.uses[v.index()] != 0) {
                         continue;
                     }
-                    if res.iter().all(|v| self.uses[v.index()] == 0) {
+                    if let Fold::Fwd(v) = self.fold[inst.index()] {
+                        self.no_code[inst.index()] = true;
+                        self.uses[v.index()] -= 1;
+                    } else if is_pure(func.inst(inst)) {
                         self.no_code[inst.index()] = true;
                         for_each_operand(func, inst, |v| {
                             self.uses[v.index()] -= 1;
@@ -1417,7 +1643,9 @@ impl Codegen {
                         offset,
                         access,
                         ..
-                    } => self.fold_addr(func, inst, addr, offset, access),
+                    } if self.fold[inst.index()] == Fold::None => {
+                        self.fold_addr(func, inst, addr, offset, access)
+                    }
                     InstData::Store {
                         value,
                         addr,
@@ -3017,6 +3245,19 @@ impl Codegen {
         }
     }
 
+    /// Makes `v`, the result of a load, a copy of `x` (`Fold::Fwd`).
+    fn take(&mut self, func: &Function, v: Value, x: Value) {
+        if func.value_type(v).is_int() {
+            let d = self.dst_gpr(v);
+            self.load_gpr_into(x, d);
+            self.finish_gpr(v, d);
+        } else {
+            let d = self.dst_fpr(v);
+            self.load_fpr_into(x, d);
+            self.finish_fpr(v, d);
+        }
+    }
+
     /// Stores `src` into `v`'s allocated register or frame slot.
     fn store_gpr(&mut self, v: Value, src: Gpr) {
         if let Some(r) = self.gpr_of(v) {
@@ -3499,6 +3740,10 @@ impl Codegen {
             } => {
                 let v = res[0];
                 let ty = func.value_type(v);
+                if let Fold::Fwd(x) = self.fold[inst.index()] {
+                    self.take(func, v, x);
+                    return Ok(());
+                }
                 let (base, index, off) = self.mem_addr(inst, addr, offset, SCRATCH1);
                 if ty.is_int() {
                     let d = self.dst_gpr(v);
@@ -3559,15 +3804,7 @@ impl Codegen {
                 let (base, off) = self.frame_at(self.slot_disp[slot.index()] + offset);
                 let r = self.var_reg[slot.index()];
                 if let Fold::Fwd(x) = self.fold[inst.index()] {
-                    if ty.is_int() {
-                        let d = self.dst_gpr(v);
-                        self.load_gpr_into(x, d);
-                        self.finish_gpr(v, d);
-                    } else {
-                        let d = self.dst_fpr(v);
-                        self.load_fpr_into(x, d);
-                        self.finish_fpr(v, d);
-                    }
+                    self.take(func, v, x);
                 } else if r != NO_REG && ty.is_int() {
                     let d = self.dst_gpr(v);
                     self.asm.mov_reg(true, d, Gpr(r));
