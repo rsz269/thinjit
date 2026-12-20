@@ -1533,6 +1533,7 @@ impl Codegen {
         self.fwd_end_at.clear();
         self.fwd_end_at.resize(func.num_blocks(), (0, 0));
         let layout = func.layout();
+        let (mut prev, mut before, mut last): (Option<Inst>, _, _) = (None, None, None);
         for (bi, &b) in layout.iter().enumerate() {
             // A block reached only from one before it starts with the
             // stores that block ends with.
@@ -1543,10 +1544,12 @@ impl Codegen {
                 self.fwd_live
                     .extend_from_slice(&self.fwd_end[lo as usize..hi as usize]);
             }
-            let mut prev: Option<Inst> = None;
-            // The instruction that set the flags before `prev`.
-            let mut before: Option<Inst> = None;
-            let mut last: Option<Inst> = None;
+            // `prev` is the last compare, or other instruction that changes the
+            // flags, `before` the one before it, `last` the last instruction:
+            // in the block before too, if its code runs on into this one's.
+            if !self.follows(func, bi) {
+                (prev, before, last) = (None, None, None);
+            }
             let mut quotient: Option<(BinaryOp, [Value; 2], Value)> = None;
             for &inst in func.block_insts(b) {
                 if self.no_code[inst.index()] {
@@ -1722,7 +1725,11 @@ impl Codegen {
                     _ => {}
                 }
                 // The last compare stays the one the flags hold over
-                // instructions that leave them alone.
+                // instructions that leave them alone. (A jump is no code where
+                // that counts, `follows`.)
+                if matches!(func.inst(inst), InstData::Jump { .. }) {
+                    break;
+                }
                 if !keeps_flags(func.inst(inst)) {
                     before = prev;
                     prev = Some(inst);
@@ -1733,6 +1740,37 @@ impl Codegen {
             self.fwd_end.extend_from_slice(&self.fwd_live);
             self.fwd_end_at[b.index()] = (lo, self.fwd_end.len() as u32);
         }
+    }
+
+    /// Whether the code of the block before `bi` in the layout ends with a jump
+    /// to it that is no code, and nothing else goes there: the flags are then
+    /// as that left them.
+    fn follows(&self, func: &Function, bi: usize) -> bool {
+        let layout = func.layout();
+        let b = layout[bi];
+        self.preds[b.index()] == 1
+            && self.pred_pos[b.index()] as usize + 1 == bi
+            && func.is_cold(b) == func.is_cold(layout[bi - 1])
+            && matches!(
+                func.block_insts(layout[bi - 1]).last().map(|&i| func.inst(i)),
+                Some(InstData::Jump { dest }) if func.list(dest.args).is_empty()
+            )
+    }
+
+    /// Whether a jump to `to` without arguments is no code, the block `next`
+    /// coming next, and nothing else goes there or to a block between that is
+    /// left out.
+    fn runs_on(&self, func: &Function, mut to: Block, next: Option<Block>) -> bool {
+        while self.preds[to.index()] == 1 {
+            if next == Some(to) {
+                return true;
+            }
+            match func.block_insts(to).last().map(|&i| func.inst(i)) {
+                Some(InstData::Jump { dest }) if self.left_out[to.index()] => to = dest.block,
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// A load of a slot takes the value stored there last instead, when the
@@ -3528,6 +3566,8 @@ impl Codegen {
                 Test::Bit(self.load_gpr(x, SCRATCH0), bit, clear)
             }
             _ => {
+                // (Left out, it has no place: the flags must still say it.)
+                debug_assert!(!self.skip[cond.index()], "{cond} was not computed");
                 let ty = func.value_type(cond);
                 let rc = self.load_gpr(cond, SCRATCH0);
                 if matches!(ty, Type::I32 | Type::I64) || self.is_bool[cond.index()] {
@@ -4033,7 +4073,10 @@ impl Codegen {
                     return Ok(());
                 }
                 self.emit_edge(func, dest.block, dest.args, next_block);
-                if next_block == Some(dest.block) && func.list(dest.args).is_empty() {
+                if flags.is_some()
+                    && func.list(dest.args).is_empty()
+                    && self.runs_on(func, dest.block, next_block)
+                {
                     self.flags = flags;
                     self.fell_through = true;
                 }

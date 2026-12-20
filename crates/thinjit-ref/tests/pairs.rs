@@ -371,6 +371,10 @@ impl Pair<'_, '_> {
     fn gap(&mut self) {
         if self.rng.below(4) == 0 {
             let next = self.b.create_block();
+            // The rest is cold at times, and so laid out elsewhere.
+            if self.rng.below(4) == 0 {
+                self.b.set_cold_block(next);
+            }
             self.b.ins().jump(next, &[]);
             self.b.switch_to_block(next);
         }

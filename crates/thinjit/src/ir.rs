@@ -1092,6 +1092,12 @@ impl Function {
         }
     }
 
+    /// Whether the code of `block` is among the cold blocks' (`cold_last`).
+    #[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+    pub(crate) fn is_cold(&self, block: Block) -> bool {
+        !self.code_order.is_empty() && !self.hot[block.index()]
+    }
+
     /// Lays the code of these blocks out last, in the order they had: the
     /// blocks marked cold and those only they lead to, which are the blocks
     /// not reached from the entry through blocks not marked. The hot path
