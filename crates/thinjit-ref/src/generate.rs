@@ -1239,6 +1239,7 @@ impl Gen<'_> {
             Some(next) => next,
             None => self.next_count(b, count),
         };
+        self.accumulate(b, head, &mut again);
         b.ins().jump(head, &again);
         self.pool.truncate(outside);
         b.switch_to_block(after);
@@ -1292,6 +1293,7 @@ impl Gen<'_> {
             }
         }
         again[0] = self.next_count(b, count);
+        self.accumulate(b, body, &mut again);
         let limit = 1 + self.rng.below(3) as i64;
         if self.rng.below(2) == 0 {
             let more = b.ins().icmp_imm(IntCC::Slt, again[0], limit);
@@ -1303,6 +1305,34 @@ impl Gen<'_> {
         b.switch_to_block(after);
         let got = b.block_params(after).to_vec();
         self.pool.extend(got);
+    }
+
+    /// At times, one of a loop's values for the next round is made from the
+    /// one it has now, with a check for overflow, at the round's end: so it
+    /// may be made in that one's register.
+    fn accumulate(&mut self, b: &mut FunctionBuilder, head: thinjit::Block, again: &mut [Value]) {
+        if again.len() < 2 || self.rng.below(2) == 0 {
+            return;
+        }
+        let k = 1 + self.rng.below(again.len() - 1);
+        let x = b.block_params(head)[k];
+        let ty = b.value_type(x);
+        if !matches!(ty, Type::I32 | Type::I64) {
+            return;
+        }
+        let y = self.value(b, ty);
+        let (x, y) = match self.rng.below(2) {
+            0 => (x, y),
+            _ => (y, x),
+        };
+        let (r, o) = match self.rng.below(4) {
+            0 => b.ins().sadd_overflow(x, y),
+            1 => b.ins().ssub_overflow(x, y),
+            _ => b.ins().smul_overflow(x, y),
+        };
+        let o = b.ins().uextend(Type::I64, o);
+        b.ins().stack_store(o, self.slot, 8);
+        again[k] = r;
     }
 
     /// The next value of a loop's counter, which is below 8; sometimes the

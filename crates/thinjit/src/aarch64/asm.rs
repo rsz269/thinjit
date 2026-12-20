@@ -749,6 +749,11 @@ impl Asm {
     }
 
     #[inline]
+    pub(crate) fn umull(&mut self, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(0x9ba0_7c00 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32);
+    }
+
+    #[inline]
     pub(crate) fn smulh(&mut self, rd: Gpr, rn: Gpr, rm: Gpr) {
         self.emit(0x9b40_7c00 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32);
     }

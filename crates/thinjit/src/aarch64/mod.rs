@@ -4709,15 +4709,17 @@ impl Codegen {
                     add,
                     neg,
                 } => {
+                    let mut shift = shift;
                     if w64 {
                         self.const_into(SCRATCH2, magic as u64);
                         self.asm.smulh(SCRATCH2, x, SCRATCH2);
                     } else {
-                        // The high half of the 64-bit product.
-                        self.asm.sxtw(SCRATCH1, x);
-                        self.asm.mov_imm64(SCRATCH2, magic as u64);
-                        self.asm.mul(true, SCRATCH2, SCRATCH1, SCRATCH2);
-                        self.asm.asr_imm(true, SCRATCH2, SCRATCH2, 32);
+                        // The high half of the 64-bit product, shifted too if
+                        // nothing comes between.
+                        self.asm.mov_imm32(SCRATCH2, magic as u32);
+                        self.asm.smull(SCRATCH2, x, SCRATCH2);
+                        let n = if add { 0 } else { std::mem::take(&mut shift) };
+                        self.asm.asr_imm(true, SCRATCH2, SCRATCH2, 32 + n as u8);
                     }
                     if add {
                         if neg {
@@ -4754,10 +4756,11 @@ impl Codegen {
                         self.const_into(SCRATCH2, magic);
                         self.asm.umulh(SCRATCH2, x, SCRATCH2);
                     } else {
-                        self.asm.mov_reg(false, SCRATCH1, x);
-                        self.asm.mov_imm64(SCRATCH2, magic as u32 as u64);
-                        self.asm.mul(true, SCRATCH2, SCRATCH1, SCRATCH2);
-                        self.asm.lsr_imm(true, SCRATCH2, SCRATCH2, 32);
+                        self.asm.mov_imm32(SCRATCH2, magic as u32);
+                        self.asm.umull(SCRATCH2, x, SCRATCH2);
+                        let n = if add { 0 } else { shift as u8 };
+                        self.asm
+                            .lsr_imm(true, if add { SCRATCH2 } else { q }, SCRATCH2, 32 + n);
                     }
                     if add {
                         // ((x - q) >> 1) + q
@@ -4772,7 +4775,9 @@ impl Codegen {
                             1,
                         );
                     }
-                    self.asm.lsr_imm(w64, q, SCRATCH2, shift as u8);
+                    if w64 || add {
+                        self.asm.lsr_imm(w64, q, SCRATCH2, shift as u8);
+                    }
                 }
             }
         }
@@ -4880,17 +4885,21 @@ impl Codegen {
             OverflowOp::Smul => {
                 let ra = self.load_gpr(a, SCRATCH0);
                 let rb = self.load_gpr(b, SCRATCH1);
-                if w64 {
-                    self.asm.mul(true, SCRATCH2, ra, rb);
-                    self.asm.smulh(SCRATCH1, ra, rb);
-                    self.asm
-                        .cmp_shifted(true, SCRATCH1, SCRATCH2, Shift::Asr, 63);
+                if !w64 {
+                    self.asm.smull(d, ra, rb);
+                    self.asm.cmp_extended_sxtw(d, d);
                 } else {
-                    self.asm.smull(SCRATCH2, ra, rb);
-                    self.asm.cmp_extended_sxtw(SCRATCH2, SCRATCH2);
-                }
-                if d != SCRATCH2 {
-                    self.asm.mov_reg(w64, d, SCRATCH2);
+                    // The low half first, as more waits for it, and the high
+                    // one keeps the multiplier busy for longer: where it is to
+                    // go, unless that is the register of an operand.
+                    let low = if d == ra || d == rb { SCRATCH2 } else { d };
+                    let high = if low == SCRATCH2 { SCRATCH1 } else { SCRATCH2 };
+                    self.asm.mul(true, low, ra, rb);
+                    self.asm.smulh(high, ra, rb);
+                    self.asm.cmp_shifted(true, high, low, Shift::Asr, 63);
+                    if low != d {
+                        self.asm.mov_reg(true, d, low);
+                    }
                 }
                 Cond::NE
             }

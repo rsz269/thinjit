@@ -5785,6 +5785,95 @@ fn values_passed_on_to_the_next_round() {
     }
 }
 
+/// Arithmetic checked for overflow whose result is made in the register of an
+/// operand, the loop's value of the round before.
+#[test]
+fn overflow_checked_in_the_register_of_an_operand() {
+    use thinjit::ir::OverflowOp::{self, *};
+    fn check<T: Copy + PartialEq + std::fmt::Debug>(
+        m: &mut Module,
+        ty: Type,
+        values: &[T],
+        op: OverflowOp,
+        rust: impl Fn(T, T) -> (T, bool),
+    ) {
+        for swapped in [false, true] {
+            // Rounds of `x = x op y` (or `y op x`) until one overflows, ten at
+            // most; gives `x`, and writes the number of rounds.
+            let p = compile(m, &[ty, ty, I64], &[ty], |b, p| {
+                let (head, out) = (b.create_block(), b.create_block());
+                let (x, n) = (
+                    b.append_block_param(head, ty),
+                    b.append_block_param(head, I64),
+                );
+                let last = b.append_block_param(out, ty);
+                let ten = b.ins().iconst(I64, 10);
+                b.ins().jump(head, &[p[0], ten]);
+                b.switch_to_block(head);
+                let left = b.ins().iadd_imm(n, -1);
+                b.ins().store(left, p[2], 0);
+                let (l, r) = if swapped { (p[1], x) } else { (x, p[1]) };
+                let (made, over) = match op {
+                    Sadd => b.ins().sadd_overflow(l, r),
+                    Ssub => b.ins().ssub_overflow(l, r),
+                    _ => b.ins().smul_overflow(l, r),
+                };
+                let stop = b.ins().icmp_imm(IntCC::Eq, left, 0);
+                let over = b.ins().bor(over, stop);
+                b.ins().brif(over, out, &[made], head, &[made, left]);
+                b.switch_to_block(out);
+                b.ins().return_(&[last]);
+            });
+            // SAFETY: it was built with this signature.
+            let f: extern "C" fn(T, T, *mut i64) -> T = unsafe { std::mem::transmute(p) };
+            for (&x, &y) in values
+                .iter()
+                .flat_map(|x| values.iter().map(move |y| (x, y)))
+            {
+                let (mut want, mut left) = (x, 10);
+                loop {
+                    left -= 1;
+                    let (made, over) = if swapped {
+                        rust(y, want)
+                    } else {
+                        rust(want, y)
+                    };
+                    want = made;
+                    if over || left == 0 {
+                        break;
+                    }
+                }
+                let mut rest = 0;
+                let got = f(x, y, &mut rest);
+                assert_eq!(
+                    (ty, op, swapped, x, y, got, rest),
+                    (ty, op, swapped, x, y, want, left)
+                );
+            }
+        }
+    }
+    let mut m = Module::new();
+    let words = [
+        0,
+        1,
+        -1,
+        3,
+        -7,
+        1 << 31,
+        1 << 33,
+        3037000500,
+        i64::MAX,
+        i64::MIN,
+    ];
+    check(&mut m, I64, &words, Sadd, i64::overflowing_add);
+    check(&mut m, I64, &words, Ssub, i64::overflowing_sub);
+    check(&mut m, I64, &words, Smul, i64::overflowing_mul);
+    let halves = [0, 1, -1, 3, -7, 1 << 15, 46341, 1 << 17, i32::MAX, i32::MIN];
+    check(&mut m, I32, &halves, Sadd, i32::overflowing_add);
+    check(&mut m, I32, &halves, Ssub, i32::overflowing_sub);
+    check(&mut m, I32, &halves, Smul, i32::overflowing_mul);
+}
+
 /// Sums and differences with a product, and a remainder next to its quotient.
 #[test]
 fn products_added_and_remainders_of_quotients() {
