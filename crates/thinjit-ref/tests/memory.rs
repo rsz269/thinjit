@@ -96,7 +96,13 @@ impl Gen<'_, '_> {
     }
 
     fn step(&mut self) {
-        match self.rng.below(24) {
+        let what = self.rng.below(24);
+        self.step_of(what);
+    }
+
+    /// One of the kinds of step, the last of which go on in another block.
+    fn step_of(&mut self, what: usize) {
+        match what {
             0..=4 => {
                 let at = self.address();
                 let off = self.offset(I64);
@@ -198,8 +204,28 @@ impl Gen<'_, '_> {
     /// Goes on in another block.
     fn gap(&mut self) {
         let next = self.b.create_block();
-        match self.rng.below(8) {
+        match self.rng.below(9) {
             0..=2 => {
+                self.b.ins().jump(next, &[]);
+            }
+            // After some steps that a branch may go past.
+            8 => {
+                let inside = self.b.create_block();
+                let c = self.int();
+                match self.rng.below(2) {
+                    0 => self.b.ins().brif(c, inside, &[], next, &[]),
+                    _ => self.b.ins().brif(c, next, &[], inside, &[]),
+                };
+                self.b.switch_to_block(inside);
+                // (What is made here does not reach the block after.)
+                let (n, d, m) = (self.ints.len(), self.doubles.len(), self.made.len());
+                for _ in 0..1 + self.rng.below(4) {
+                    let what = self.rng.below(20);
+                    self.step_of(what);
+                }
+                self.ints.truncate(n);
+                self.doubles.truncate(d);
+                self.made.truncate(m);
                 self.b.ins().jump(next, &[]);
             }
             // By way of a block laid out at the end.
@@ -394,6 +420,10 @@ fn run(seed: u64, cases: usize) {
 
 #[test]
 fn memory_is_what_cranelift_makes_it() {
+    // One module alone, to look into a failure.
+    if let Ok(seed) = std::env::var("THINJIT_MEMORY_SEED") {
+        return run(seed.parse().unwrap(), 250);
+    }
     let cases = std::env::var("THINJIT_MEMORY_CASES")
         .ok()
         .and_then(|s| s.parse().ok())

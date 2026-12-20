@@ -4744,41 +4744,31 @@ impl Codegen {
         addr: Gpr,
         val: Gpr,
     ) {
-        // Need distinct registers for `addr`, `val`, `old`, `new`, `status`
-        // (ARMv8 requires `stlxr Ws, Xt, [Xn]` to have `Ws != Xt` and `Ws != Xn`).
-        // Use a dedicated temp on the stack? No — we can use `X0`/`X1`? No, live regs!
-        // Wait: `SCRATCH0` (X16), `SCRATCH1` (X17), `SCRATCH2` (X8) are 3 scratch regs.
-        // If `addr` or `val` is in a live allocated GPR, it's NOT one of X16/X17/X8!
-        // The only case we could run short is if BOTH `addr` and `val` were spilled
-        // (so both are in scratch regs). Let's handle that cleanly by saving `addr`/`val`
-        // or picking a non-overlapping triple:
-        // Wait: `X16`, `X17`, `X8` = 3 scratch regs.
-        // For `stlxr Ws, Xt, [Xn]`, we only need 3 distinct regs AT THE TIME OF `stlxr`:
-        // `Xn` (addr), `Xt` (new), `Ws` (status)!
-        // We can save `old` into `res`'s slot/reg? Not if `res` aliases `addr` or `val`!
-        // Simple, 100% alias-free solution: save `X0, X1`? No, better: push `X0, X1`?
-        // Actually, `old` is only needed AFTER the loop! During the loop:
-        //   - If `res` has a register `d` that != `addr` and != `val`, use `d` for `old`!
-        //   - Otherwise, we only need 1 extra register: `stp x0, x1, [sp, #-16]!` is 2 insns
-        //     and guarantees `x0` and `x1` are free scratch regs!
-        // Even better: check if we need the temp pair.
-        let need_spill_pair = addr == SCRATCH0
-            || addr == SCRATCH1
-            || addr == SCRATCH2
-            || val == SCRATCH0
-            || val == SCRATCH1
-            || val == SCRATCH2;
+        // The loop needs five registers: the address and the operand, and three
+        // that it writes, which are the scratch registers. (`stlxr` must not
+        // write its status over the address or what it stores.) An address or
+        // operand in one of those, as it was in the frame, goes to `x0` or
+        // `x1`, which are saved around the loop.
+        let scratch = |r: Gpr| r == SCRATCH0 || r == SCRATCH1 || r == SCRATCH2;
+        let need_spill_pair = scratch(addr) || scratch(val);
         if need_spill_pair {
             self.asm.stp_pre(X0, X1, SP, -16);
-            self.asm.mov_reg(true, X0, addr);
-            self.asm.mov_reg(true, X1, val);
+            // One of the two may be in `x0` or `x1` itself: a value in the
+            // frame that the register keeps still (`kept`). The other one is
+            // in a scratch register then, so one order is always right.
+            if val == X0 {
+                self.asm.mov_reg(true, X1, val);
+                self.asm.mov_reg(true, X0, addr);
+            } else {
+                self.asm.mov_reg(true, X0, addr);
+                self.asm.mov_reg(true, X1, val);
+            }
         }
         let (r_addr, r_val) = if need_spill_pair {
             (X0, X1)
         } else {
             (addr, val)
         };
-        // Now X16 (old), X17 (new), X8 (status) are all 100% disjoint from `r_addr` and `r_val`!
         let r_old = SCRATCH0;
         let r_new = SCRATCH1;
         let r_st = SCRATCH2;

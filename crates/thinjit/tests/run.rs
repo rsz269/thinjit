@@ -5396,6 +5396,68 @@ fn a_frame_slot_lies_under_the_frame_pointer() {
     assert_eq!(f(1), 7035 + 20 + 190 + 1);
 }
 
+/// A call's result, in its register still and in the frame too as it is
+/// needed after the next call, is the operand of an atomic operation whose
+/// address is in the frame only. The more values live around it, the fewer
+/// registers are left for the two.
+#[test]
+fn atomics_on_what_a_call_returned() {
+    use thinjit::ir::AtomicRmwOp;
+    extern "C" fn triple(x: i64) -> i64 {
+        x * 3
+    }
+    let mut m = Module::new();
+    let word = Signature::new(&[I64], &[I64]);
+    let h = m.declare_extern("triple", word.clone(), triple as *const u8);
+    for (live, cas, result_first) in
+        (0..16).flat_map(|n| [(false, false), (false, true), (true, false)].map(|(c, r)| (n, c, r)))
+    {
+        let f = jit!(
+            &mut m,
+            fn(*mut i64, i64) -> i64,
+            &[I64, I64],
+            &[I64],
+            |b, p| {
+                let triple = b.import_function(h, word.clone());
+                let many: Vec<_> = (0..live).map(|k| b.ins().iadd_imm(p[1], k)).collect();
+                let at = b.ins().iadd_imm(p[0], 8);
+                let c = b.ins().call(triple, &[p[1]]);
+                let v = b.inst_results(c)[0];
+                let old = if cas {
+                    let ten = b.ins().iconst(I64, 10);
+                    b.ins().atomic_cas(at, v, ten)
+                } else {
+                    b.ins().atomic_rmw(AtomicRmwOp::Sub, at, v)
+                };
+                let c = b.ins().call(triple, &[old]);
+                let mut sum = b.inst_results(c)[0];
+                // Values for all registers that calls overwrite, so that none
+                // of those is left to keep the address in.
+                let short: Vec<_> = (0..16).map(|_| b.ins().load(I64, p[0], 16)).collect();
+                for &x in many.iter().chain(&short) {
+                    sum = b.ins().iadd(sum, x);
+                }
+                // What is read last has no register, if any has none.
+                let now = b.ins().load(I64, at, 0);
+                let (x, y) = if result_first { (v, now) } else { (now, v) };
+                let t = b.ins().iadd(sum, x);
+                let t = b.ins().iadd(t, y);
+                let t = b.ins().iadd(t, at);
+                let t = b.ins().isub(t, p[0]);
+                b.ins().return_(&[t]);
+            }
+        );
+        let mut cells = [1, 21, 3];
+        let got = f(cells.as_mut_ptr(), 7);
+        let now = if cas { 10 } else { 0 };
+        let want = 63 + (0..live).map(|k| 7 + k).sum::<i64>() + 16 * 3 + now + 21 + 8;
+        assert_eq!(
+            (live, cas, result_first, got, cells),
+            (live, cas, result_first, want, [1, now, 3])
+        );
+    }
+}
+
 /// `CallConv::Pinned` keeps the first two parameters in general registers.
 #[test]
 fn the_pinned_convention_takes_two_integers_first() {
