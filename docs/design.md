@@ -982,7 +982,7 @@ thinjit took 129 / 145 / 135 ns per IR instruction. Run time of the random funct
 | `speed`, 1pass | 0.77 / 0.92 / 0.83 | 0.94 / 0.95 / 0.83 |
 | `none`, 1pass | 0.59 / 0.78 / 0.80 | 0.81 / 0.84 / 0.80 |
 
-- **These figures are lower than those of 2026-12-13** (17.7 / 14.3 / 9.1 times at `speed`). The random functions are longer and more varied now. Apart from that, thinjit itself compiled the same random functions 6–14% slower than on 2026-12-15, and the code for them has not become faster. [benchmarks.md](benchmarks.md#results-by-machine) has the two parts. Most of that is won back now (next section); the figures here are from before.
+- **These figures are lower than those of 2026-12-13** (17.7 / 14.3 / 9.1 times at `speed`). The random functions are longer and more varied now. Apart from that, thinjit itself compiled the same random functions 6–14% slower than on 2026-12-15, and the code for them has not become faster. [benchmarks.md](benchmarks.md#results-by-machine) has the two parts. Most of that is won back now (next section); the figures here are from before. With `3836e77` thinjit takes 118 / 134 / 124 ns per IR instruction, and Cranelift 0.138.2 takes 13.3 / 9.6 / 9.1 times as long at `speed`, 11.2 / 9.3 / 8.5 at `none`, 9.6 / 6.5 / 5.6 at `speed` with 1pass and 5.7 / 4.1 / 3.6 at `none` with 1pass.
 - **Cranelift's `main` makes faster code than the release,** at every setting: the small functions take 0.80× the time at `speed`, the medium ones 0.96×. On the small ones it is now 7% faster than thinjit's. The cause was not looked into.
 - `main` also compiles the large functions about 10% faster at `speed`.
 - Cranelift's fastest setting, `none` with `single_pass`, still takes 3.4–5.2 times thinjit's time, and its code runs 1.25–1.7 times as long.
@@ -1020,6 +1020,8 @@ Counted on the laptop's P-core (cycles and instructions per IR instruction, medi
 | 2026-12-15 (`6f10534`) | 363 / 385 / 365 | 785 / 727 / 672 | 5.09 / 6.31 / 5.76 |
 | `a812bdf` | 404 / 435 / 384 (1.11 / 1.13 / 1.05×) | 860 / 800 / 687 | 5.56 / 7.16 / 6.12 |
 | now | 366 / 393 / 361 (1.01 / 1.02 / 0.99×) | 761 / 696 / 602 | 5.10 / 6.51 / 5.85 |
+
+By the wall clock, with `compare` (medians of 3 runs, alternating): 97 / 103 / 97 ns per IR instruction on 2026-12-15, 109 / 116 / 103 at `a812bdf`, 99 / 106 / 97 now. On today's random functions, which use more of the new optimizations, 128 / 145 / 133 ns at `a812bdf` and 118 / 134 / 124 now (0.92 / 0.92 / 0.93×).
 
 - **What is left is not in instructions.** It now runs fewer than on 2026-12-15, but takes as many cycles. The extra slots are nearly all in the front end. The code that compiling one small function touches grew from 64 KB to 82 KB with the new optimizations, and is 81 KB now. At `a812bdf` 16% more of the micro-ops came from the legacy decoders instead of the cache of decoded instructions. Two tries to use less memory per value (`Span` of 48 bytes instead of 52, and refilled with `fill`) gave nothing measurable, and were not kept.
 - **The host's functions compile in 0.970× the cycles** (0.953× the instructions) than at `a812bdf`: the 278 functions that its 65 benchmarks compile, replayed, with the same code.

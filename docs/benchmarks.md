@@ -68,10 +68,10 @@ Part of the lead is the calling convention. thinjit's bodies have its internal o
 | Instruction set | x86-64 | x86-64 | x86-64 | AArch64 | AArch64 | AArch64 | AArch64 |
 | Machine | laptop, one P-core | Google Cloud `c4d-highcpu-2` | Google Cloud `c4-highcpu-2` | Cubie single-board computer (Allwinner sun60iw2) | Google Cloud `c4a-highcpu-2` | Qualcomm reference design, Windows 11 | Qualcomm reference design (X2E88100), Windows 11, one Prime core |
 | Measured on, against Cranelift | 2026-12-20, 0.138.2 | 2026-12-20, 0.138.2 | 2026-12-20, 0.138.2 | 2026-12-20, 0.138.2 | 2026-12-20, 0.138.2 | 2026-12-13, 0.131.3 | 2026-12-13, 0.131.3 |
-| Compile time, ns per IR instruction (small / medium / large functions) | 129 / 145 / 135 | 111 / 125 / 114 | 115 / 134 / 120 | 301 / 328 / 494 | 114 / 130 / 139 | 100 / 105 / 103 | 71 / 75 / 74 |
-| … times faster than Cranelift `speed` | 12.1 / 8.9 / 8.4 | 12.0 / 9.0 / 8.7 | 12.2 / 8.8 / 8.8 | 13.2 / 10.3 / 7.8 | 13.7 / 10.9 / 9.6 | 13.2 / 12.4 / 11.1 | 13.3 / 12.6 / 11.3 |
-| … times faster than Cranelift `none` | 10.2 / 8.6 / 7.9 | 9.8 / 8.7 / 8.0 | 10.3 / 8.6 / 8.4 | 10.9 / 10.2 / 6.7 | 11.4 / 10.4 / 8.2 | 11.8 / 11.7 / 9.5 | 11.7 / 11.9 / 9.6 |
-| … times faster than Cranelift `none` with `single_pass`, its fastest setting | 5.2 / 3.8 / 3.4 | 5.0 / 3.8 / 3.5 | 5.2 / 3.7 / 3.4 | 6.2 / 4.5 / 2.9 | 6.4 / 4.5 / 3.7 | not measured | not measured |
+| Compile time, ns per IR instruction (small / medium / large functions) | 118 / 134 / 124 | 111 / 125 / 114 | 115 / 134 / 120 | 301 / 328 / 494 | 114 / 130 / 139 | 100 / 105 / 103 | 71 / 75 / 74 |
+| … times faster than Cranelift `speed` | 13.3 / 9.6 / 9.1 | 12.0 / 9.0 / 8.7 | 12.2 / 8.8 / 8.8 | 13.2 / 10.3 / 7.8 | 13.7 / 10.9 / 9.6 | 13.2 / 12.4 / 11.1 | 13.3 / 12.6 / 11.3 |
+| … times faster than Cranelift `none` | 11.2 / 9.3 / 8.5 | 9.8 / 8.7 / 8.0 | 10.3 / 8.6 / 8.4 | 10.9 / 10.2 / 6.7 | 11.4 / 10.4 / 8.2 | 11.8 / 11.7 / 9.5 | 11.7 / 11.9 / 9.6 |
+| … times faster than Cranelift `none` with `single_pass`, its fastest setting | 5.7 / 4.1 / 3.6 | 5.0 / 3.8 / 3.5 | 5.2 / 3.7 / 3.4 | 6.2 / 4.5 / 2.9 | 6.4 / 4.5 / 3.7 | not measured | not measured |
 | Run time of random functions, × Cranelift `speed` | 0.86 / 1.00 / 0.89 | 0.74 / 1.14 / 0.84 | 1.04 / 0.99 / 0.91 | 1.69 / 2.53 / 1.77 | 1.83 / 1.50 / 1.32 | 0.84 / 0.64 / 0.58 (see below) | 1.32 / 1.34 / 1.13 |
 | Code, bytes per IR instruction (thinjit / Cranelift `speed`) | 6.6 / 5.0, 6.9 / 3.9, 6.9 / 3.5 | as on the i7 | as on the i7 | 5.6 / 3.6, 6.5 / 2.7, 7.2 / 2.4 | as on the Cortex-A76 | 5.7 / 3.8, 5.9 / 3.4, 5.8 / 3.1 | as on the X Elite |
 | A bytecode VM's 65 benchmarks: Cranelift's time ÷ thinjit's (geometric mean) | **1.29** | **1.26** | **1.29** | **1.19** | **1.17** | **1.10** | **1.09** |
@@ -82,12 +82,14 @@ Part of the lead is the calling convention. thinjit's bodies have its internal o
 | Random functions of | thinjit of | thinjit, ns per IR instruction | Times faster than `speed` | Run time, × `speed` |
 |---|---|---|---|---|
 | 2026-12-15 | 2026-12-15 | 97 / 103 / 97 | 15.2 / 12.2 / 8.9 | 0.99 / 0.81 / 0.80 |
-| 2026-12-15 | 2026-12-20 | 111 / 116 / 103 | 13.3 / 10.8 / 8.4 | 0.99 / 0.80 / 0.80 |
-| 2026-12-20 | 2026-12-20 | 129 / 145 / 135 | 12.1 / 8.9 / 8.4 | 0.86 / 1.00 / 0.89 |
+| 2026-12-15 | 2026-12-20, `a812bdf` | 111 / 116 / 103 | 13.3 / 10.8 / 8.4 | 0.99 / 0.80 / 0.80 |
+| 2026-12-15 | 2026-12-20, `3836e77` | 99 / 106 / 97 | 14.9 / 11.9 / 8.9 | 0.97 / 0.81 / 0.79 |
+| 2026-12-20 | 2026-12-20, `a812bdf` | 129 / 145 / 135 | 12.1 / 8.9 / 8.4 | 0.86 / 1.00 / 0.89 |
+| 2026-12-20 | 2026-12-20, `3836e77` | 118 / 134 / 124 | 13.3 / 9.6 / 9.1 | 0.84 / 1.00 / 0.88 |
 
 So on the same random functions thinjit compiled 6–14% slower than it did on 2026-12-15, and its code ran as fast as before. The work since then was on patterns found in the host's code. On these functions it changes neither the size nor the speed of the code, only the compile time.
 
-Most of that is won back since (2026-12-20, [design.md](design.md#compile-time-won-back-on-functions-that-do-not-profit-2026-12-20)). Counted in cycles on the i7, thinjit now takes 1.01 / 1.02 / 0.99 times as long as on 2026-12-15 for these functions, and 0.91 / 0.91 / 0.94 times as long as in the table, with the same code. The host's functions compile in 0.97 times the cycles. The i7's column above is from before; it was not measured again, as the laptop ran on battery, where its clock changes during a run.
+Most of that was then won back (`3836e77`, [design.md](design.md#compile-time-won-back-on-functions-that-do-not-profit-2026-12-20)), with the same code: the last row of each pair. On the functions of 2026-12-15 thinjit now takes 1.02 / 1.03 / 1.00 times as long as on 2026-12-15 (1.01 / 1.02 / 0.99 times the cycles), and on today's 0.92 / 0.92 / 0.93 times as long as at `a812bdf`. The host's functions compile in 0.97 times the cycles. The i7's column above is with `3836e77`, the other machines' with `a812bdf`; its run time of random functions is from `a812bdf` too, as the code is the same.
 
 **The VM's figures.** About half of thinjit's lead is compile time. On the i7, 13% of the cycles with Cranelift go to compiling, and 2% with thinjit (means over the benchmarks). Without them the 1.29 is 1.13. This share comes from profiles and counts no memory allocation, so it is a lower bound. In the short benchmarks it is much more: 52% in `match_dispatch`, where Cranelift takes 2.71 times as long in all and 1.45 times without compiling. In `fib`, which does little but call itself, it is 4% of 2.1 times. Without compiling, Cranelift's code is faster in 4 of the 65, most of all in `matrix` (0.83). The VM has been developed with thinjit since 2026-12-13, and its Cranelift backend is kept only for its tests. Its calls between compiled functions are links that thinjit writes into the code, while Cranelift's code reads each target from memory. So the figure says what a host gets from a backend it is built around, not only how good the code is. It was 1.09–1.14 on 2026-12-13, against Cranelift 0.131.3. Since then the VM, thinjit and the Cranelift release have all changed, and how much each adds was not measured.
 
