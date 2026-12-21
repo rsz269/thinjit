@@ -108,6 +108,14 @@ impl<'f> FunctionBuilder<'f> {
     /// Finishes the function: lays out the cold blocks last.
     pub fn finalize(self) {
         self.func.cold_last();
+        if option_env!("THINJIT_PROMOTE").is_some() && crate::promote::promote(self.func) {
+            self.func.cold_last();
+            if std::env::var_os("PROMOTE_VERIFY").is_some()
+                && let Err(e) = crate::verify::verify(self.func)
+            {
+                eprintln!("promote broke {:?}: {e}", self.func.name);
+            }
+        }
     }
 
     /// Goes on appending to `block`. The first block switched to is the entry

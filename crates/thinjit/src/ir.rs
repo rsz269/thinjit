@@ -1015,6 +1015,26 @@ impl Function {
         inst
     }
 
+    /// Adds an instruction to `block` at `pos` in its list (`promote`).
+    pub(crate) fn insert_inst(
+        &mut self,
+        block: Block,
+        pos: usize,
+        data: InstData,
+        result_types: &[Type],
+        srcloc: SourceLoc,
+    ) -> Inst {
+        let inst = self.append_inst(block, data, result_types, srcloc);
+        let insts = &mut self.blocks[block.index()].insts;
+        insts.pop();
+        insts.insert(pos, inst);
+        inst
+    }
+
+    pub(crate) fn list_mut(&mut self, list: ValueList) -> &mut [Value] {
+        &mut self.pool[list.start as usize..(list.start + list.len) as usize]
+    }
+
     pub fn list(&self, list: ValueList) -> &[Value] {
         &self.pool[list.start as usize..(list.start + list.len) as usize]
     }
