@@ -2295,15 +2295,21 @@ impl Codegen {
                 self.xreg[v.index()] = 8 + k as u8;
                 continue;
             }
+            let mut arrives = NO_REG;
             // Callee-saved registers only (`REGS[2..7]`) across a call; the
             // argument registers where nothing writes them over the whole
             // interval, its end included (a call's arguments), and not for
-            // the parameters, which arrive in them. `rdx` is also kept out
-            // where `rdx_clobbers` meets the interval.
+            // the parameters, which arrive in them, but their own. `rdx` is
+            // also kept out where `rdx_clobbers` meets the interval.
             let allowed: u16 = if crosses {
                 CALLEE_SAVED_BITS
             } else if clobber <= hi || entry_param(v) {
-                0x7f
+                // (An entry's parameter, if nothing writes argument registers
+                // before its end: `arrives` checks, this is quicker.)
+                if clobber >= hi {
+                    arrives = self.arrives(f, v, clobber, rdx_clobbered);
+                }
+                0x7f | 1u16.checked_shl(u32::from(arrives)).unwrap_or(0)
             } else if rdx_clobbered {
                 0x7ff
             } else {
@@ -2336,6 +2342,10 @@ impl Codegen {
             };
             let r = if let Some(r) = dying {
                 taken[r] = lo;
+                r
+            } else if arrives != NO_REG && free & (1 << arrives) != 0 {
+                let r = usize::from(arrives);
+                free &= !(1 << r);
                 r
             } else if let Some(r) = call_arg_reg {
                 free &= !(1 << r);
@@ -6086,6 +6096,76 @@ fn pins_of(conv: CallConv) -> usize {
         CallConv::Pinned => PINS.len(),
         _ => 0,
     }
+}
+
+impl Codegen {
+    /// The argument register `v` may stay in, as its index in `place_values`'
+    /// `REGS`, or `NO_REG`. An entry's parameter may stay in the one it
+    /// arrives in, where nothing writes that over its interval, or only a call
+    /// at its end that it is that argument of: the prologue moves the others
+    /// out, in order, and no other is given one.
+    #[inline(never)]
+    fn arrives(&self, f: &Function, v: Value, clobber: u32, rdx_clobbered: bool) -> u8 {
+        let (hint_r, hint_ord) = self.span[v.index()].arg_hint;
+        let hi = self.span[v.index()].hi;
+        if clobber < hi
+            || clobber == hi && hint_ord != hi
+            || !matches!(f.value_def(v), ValueDef::Param(b, _) if f.is_entry(b))
+        {
+            return NO_REG;
+        }
+        match arrives_in(f, v) {
+            11 if rdx_clobbered => NO_REG,
+            r if clobber > hi || hint_r == r => r,
+            _ => NO_REG,
+        }
+    }
+}
+
+/// The argument register an entry's parameter `v` arrives in, as its index in
+/// `place_values`' `REGS` (`rdi`, `rsi`, `rdx`, `r8` or `r9`), as the prologue
+/// takes them; or `NO_REG`.
+fn arrives_in(f: &Function, v: Value) -> u8 {
+    let ValueDef::Param(b, k) = f.value_def(v) else {
+        return NO_REG;
+    };
+    let first = f.layout()[0] == b;
+    let sig = if first {
+        &f.signature
+    } else {
+        match f.entries().iter().find(|e| e.0 == b) {
+            Some((_, sig)) => sig,
+            None => return NO_REG,
+        }
+    };
+    let (mut param, mut ints) = (0, 0);
+    for (n, &t) in sig.params.iter().enumerate() {
+        let pin = f.pinned_params().contains(&n);
+        // An entry besides the first has no parameter for the pinned one.
+        if pin && !first {
+            if sig.call_conv != CallConv::Pinned && t != Type::F64 {
+                ints += 1;
+            }
+            continue;
+        }
+        if param == k {
+            return match (t, ints, pin && sig.call_conv == CallConv::Pinned) {
+                (Type::F64, ..) | (_, _, true) => NO_REG,
+                // `REGS` indices: RDI=8, RSI=7, RDX=11, R8=9, R9=10.
+                (_, 0, _) => 8,
+                (_, 1, _) => 7,
+                (_, 2, _) => 11,
+                (_, 4, _) => 9,
+                (_, 5, _) => 10,
+                _ => NO_REG,
+            };
+        }
+        param += 1;
+        if t != Type::F64 && !(pin && sig.call_conv == CallConv::Pinned) {
+            ints += 1;
+        }
+    }
+    NO_REG
 }
 
 /// Records the ABI register (`REGS` index for `rdi`/`rsi`/`r8`/`r9`) for

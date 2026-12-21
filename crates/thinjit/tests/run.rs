@@ -7560,3 +7560,71 @@ fn a_try_call_may_write_memory() {
     let mut x = 0i64;
     assert_eq!(f(&raw mut x as i64), 9);
 }
+
+/// Six parameters, which may stay in the registers they arrive in: read after
+/// a division, which writes `rdx`, and passed to calls in the same places or
+/// in others.
+#[test]
+fn parameters_stay_where_they_arrive() {
+    extern "C" fn mix(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+        a.wrapping_mul(3)
+            ^ b.wrapping_mul(5)
+            ^ c.wrapping_mul(7)
+            ^ d.wrapping_mul(11)
+            ^ e.wrapping_mul(13)
+            ^ f.wrapping_mul(17)
+    }
+    let sig = Signature::new(&[I64; 6], &[I64]);
+    for case in 0..4 {
+        let mut m = Module::new();
+        let h = m.declare_extern("mix", sig.clone(), mix as *const u8);
+        let (id, func) = build(&mut m, "f", &[I64; 6], &[I64], |b, p| {
+            let h = b.import_function(h, sig.clone());
+            let r = match case {
+                // In the same places, read again after the call.
+                0 => {
+                    let c = b.ins().call(h, p);
+                    let r = b.inst_results(c)[0];
+                    let s = b.ins().iadd(r, p[2]);
+                    b.ins().iadd(s, p[5])
+                }
+                // In others.
+                1 => {
+                    let c = b.ins().call(h, &[p[5], p[0], p[1], p[2], p[3], p[4]]);
+                    b.inst_results(c)[0]
+                }
+                // After a division, which writes `rdx`.
+                2 => {
+                    let one = b.ins().iconst(I64, 1);
+                    let d = b.ins().bor(p[1], one);
+                    let q = b.ins().sdiv(p[0], d);
+                    let s = b.ins().iadd(q, p[2]);
+                    let s = b.ins().isub(s, p[3]);
+                    let s = b.ins().bxor(s, p[4]);
+                    b.ins().imul(s, p[5])
+                }
+                // Each but one passed in its own place, and one twice.
+                _ => {
+                    let c = b.ins().call(h, &[p[0], p[1], p[2], p[0], p[4], p[5]]);
+                    let r = b.inst_results(c)[0];
+                    b.ins().isub(r, p[3])
+                }
+            };
+            b.ins().return_(&[r]);
+        });
+        m.define_function(id, &func).unwrap();
+        m.finalize().unwrap();
+        type F = extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64;
+        // SAFETY: `f` has six integer parameters and one result.
+        let f: F = unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
+        for (a, b, c, d, e, g) in [(1, 2, 3, 4, 5, 6), (-7, 100, i64::MIN, 9, -1, 1 << 40)] {
+            let want = match case {
+                0 => mix(a, b, c, d, e, g).wrapping_add(c).wrapping_add(g),
+                1 => mix(g, a, b, c, d, e),
+                2 => (a.wrapping_div(b | 1).wrapping_add(c).wrapping_sub(d) ^ e).wrapping_mul(g),
+                _ => mix(a, b, c, a, e, g).wrapping_sub(d),
+            };
+            assert_eq!((case, a, f(a, b, c, d, e, g)), (case, a, want));
+        }
+    }
+}
