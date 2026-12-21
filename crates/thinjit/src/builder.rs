@@ -110,6 +110,7 @@ impl<'f> FunctionBuilder<'f> {
         self.func.cold_last();
         if option_env!("THINJIT_PROMOTE").is_some() && crate::promote::promote(self.func) {
             self.func.cold_last();
+            self.func.promoted = true;
             if std::env::var_os("PROMOTE_VERIFY").is_some()
                 && let Err(e) = crate::verify::verify(self.func)
             {

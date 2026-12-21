@@ -601,7 +601,8 @@ impl Codegen {
             let l = self.asm.new_label();
             self.labels.push(l);
         }
-        self.exact.on = !ralloc::old_allocator();
+        self.exact.on = !ralloc::old_allocator()
+            && (func.promoted || std::env::var_os("TJ_RA_ALL").is_some());
         self.exact.emitting = false;
         self.analyze(func);
         self.layout_frame(func)?;

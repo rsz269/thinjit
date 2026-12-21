@@ -728,6 +728,8 @@ pub struct ExtFunc {
 pub struct Function {
     pub name: String,
     pub signature: Signature,
+    /// (Prototype) Whether `promote` changed it.
+    pub(crate) promoted: bool,
     pub(crate) insts: Vec<InstData>,
     pub(crate) results: Vec<ValueList>,
     /// Each instruction's source location.
@@ -795,6 +797,7 @@ impl Function {
         self.name.clear();
         self.name.push_str(name);
         self.signature = signature;
+        self.promoted = false;
         self.insts.clear();
         self.results.clear();
         self.srclocs.clear();
