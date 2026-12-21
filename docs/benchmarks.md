@@ -89,7 +89,7 @@ Part of the lead is the calling convention. thinjit's bodies have its internal o
 
 So on the same random functions thinjit compiled 6–14% slower than it did on 2026-12-15, and its code ran as fast as before. The work since then was on patterns found in the host's code. On these functions it changes neither the size nor the speed of the code, only the compile time.
 
-Most of that was then won back (`3836e77`, [design.md](design.md#compile-time-won-back-on-functions-that-do-not-profit-2026-12-20)), with the same code: the last row of each pair. On the functions of 2026-12-15 thinjit now takes 1.02 / 1.03 / 1.00 times as long as on 2026-12-15 (1.01 / 1.02 / 0.99 times the cycles), and on today's 0.92 / 0.92 / 0.93 times as long as at `a812bdf`. The host's functions compile in 0.97 times the cycles. The i7's column above is with `3836e77`, the other machines' with `a812bdf`; its run time of random functions is from `a812bdf` too, as the code is the same.
+Most of that was then won back (`3836e77`), with the same code: the last row of each pair. On the functions of 2026-12-15 thinjit now takes 1.02 / 1.03 / 1.00 times as long as on 2026-12-15 (1.01 / 1.02 / 0.99 times the cycles), and on today's 0.92 / 0.92 / 0.93 times as long as at `a812bdf`. The host's functions compile in 0.97 times the cycles. The i7's column above is with `3836e77`, the other machines' with `a812bdf`; its run time of random functions is from `a812bdf` too, as the code is the same.
 
 **The VM's figures.** About half of thinjit's lead is compile time. On the i7, 13% of the cycles with Cranelift go to compiling, and 2% with thinjit (means over the benchmarks). Without them the 1.29 is 1.13. This share comes from profiles and counts no memory allocation, so it is a lower bound. In the short benchmarks it is much more: 52% in `match_dispatch`, where Cranelift takes 2.71 times as long in all and 1.45 times without compiling. In `fib`, which does little but call itself, it is 4% of 2.1 times. Without compiling, Cranelift's code is faster in 4 of the 65, most of all in `matrix` (0.83). The VM has been developed with thinjit since 2026-12-13, and its Cranelift backend is kept only for its tests. Its calls between compiled functions are links that thinjit writes into the code, while Cranelift's code reads each target from memory. So the figure says what a host gets from a backend it is built around, not only how good the code is. It was 1.09–1.14 on 2026-12-13, against Cranelift 0.131.3. Since then the VM, thinjit and the Cranelift release have all changed, and how much each adds was not measured.
 
@@ -101,7 +101,7 @@ On the Snapdragon X Elite, `compare` was not pinned to a core, and Cranelift's c
 
 The VM with thinjit after a change against the VM with thinjit right before it, so below 1 is faster. Geometric means over the 65 benchmarks, in cycles, compiling included. Compile time alone is the VM's own functions, compiled by themselves.
 
-**Four changes to each backend, the same four** ([x86-64](design.md#the-four-x86-64-changes-on-server-processors-2026-12-20), [AArch64](design.md#aarch64-the-four-x86-64-changes-2026-12-20)):
+**Four changes to each backend, the same four:** compiling the host's functions faster, results made in the registers where they live, flags kept into the next block, and loads of what was just stored:
 
 | | Run time | Compile time | Machine |
 |---|---:|---:|---|
@@ -114,7 +114,7 @@ The VM with thinjit after a change against the VM with thinjit right before it, 
 
 The runs are the lowest of 9, of 7 on the Cortex-A76.
 
-**After those, comparisons joined, and loops that end with one branch** ([design.md](design.md#joined-comparisons-loops-that-end-with-one-branch-2026-12-20)):
+**After those, comparisons joined, and loops that end with one branch:**
 
 | | Run time | Instructions | Compile time |
 |---|---:|---:|---:|
@@ -128,4 +128,4 @@ The laptop's runs are the lowest of 21, the Cortex-A76's of 7, the others' of 9.
 
 ## More
 
-[design.md](design.md#measurements) has further measurements: earlier figures, and changes that were tried, with what they gained or cost.
+Earlier figures, and what each change gained or cost, are in the history of `docs/design.md` up to commit `e70b56e` (2026-12-20), and in the commit messages.

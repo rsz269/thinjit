@@ -6,7 +6,7 @@ Review and proposals, 2026-12-15. x86-64 on an Intel Core i7-13620H. thinjit `f5
 
 Use the geometric mean of candidate ÷ baseline cycles, one vote per case. Lower is better. Check whole programs separately, including startup and compilation. Report the sum of cycles and individual regressions on the same successful programs. Check the compilation limit on the host's IR and the random workloads too.
 
-The host baseline and assembly examples below predate experiment 1. [Design](design.md) records the implementation and measurements. [Benchmarks](benchmarks.md) gives the earlier comparison across machines.
+The host baseline and assembly examples below predate experiment 1. [Design](design.md) describes the implementation. [Benchmarks](benchmarks.md) gives the earlier comparison across machines.
 
 ## Host baseline
 
@@ -77,7 +77,7 @@ jmp     head
 
 The new backend replaces the middle two instructions with `cmp byte ptr [r10], 0` for a single-use unsigned byte load immediately tested by a branch. The pointer load stays. The byte read keeps its width, source location and ordering.
 
-**Experiment 1 (2026-12-15).** Together with passing flags through an empty edge, shortening register mask tests and removing redundant jumps, this reduced execution cycles by 1.0% across the standalone suite. Compilation cycles rose 1.1%. Whole-program cycles were flat. The standalone `collatz` saved 11.2% of cycles, while the host version took about 4% more despite retiring 17% fewer instructions. [Follow-up measurements](design.md#regression-checks-2026-12-15) reproduced the slowdowns on two cores. In one executable with switchable folds, the losses in `set_membership` and `star_args` disappeared within repeat variation. The `collatz` result changed sign when the JIT entry moved by 16 bytes. Its high branch-miss counts tracked the location of the parity branch modulo 32. Include a placement check before extending these folds. See [measurements and limitations](design.md#x86-64-loop-polls-and-guards-2026-12-15).
+**Experiment 1 (2026-12-15).** Together with passing flags through an empty edge, shortening register mask tests and removing redundant jumps, this reduced execution cycles by 1.0% across the standalone suite. Compilation cycles rose 1.1%. Whole-program cycles were flat. The standalone `collatz` saved 11.2% of cycles, while the host version took about 4% more despite retiring 17% fewer instructions. Follow-up measurements (`docs/design.md` up to commit `e70b56e`, "Regression checks") reproduced the slowdowns on two cores. In one executable with switchable folds, the losses in `set_membership` and `star_args` disappeared within repeat variation. The `collatz` result changed sign when the JIT entry moved by 16 bytes. Its high branch-miss counts tracked the location of the parity branch modulo 32. Include a placement check before extending these folds. The measurements and limitations are in the same version of `docs/design.md`.
 
 ### 2. Reduce the cost of entering, calling and resuming compiled code
 
@@ -396,7 +396,7 @@ cargo run --release -p thinjit-ref --bin compare
 cargo run --release -p thinjit-ref --bin listing -- --no-color 1 3 6
 ```
 
-Update [design.md](design.md) with dated measurements when a change lands. Record negative results and update the gap table for new features.
+Put measurements in [benchmarks.md](benchmarks.md) and the commit message when a change lands. Update [design.md](design.md) for the design, negative results ("Tried and not kept") and what is missing.
 
 ### Work to defer
 
