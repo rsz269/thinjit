@@ -20,7 +20,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId as ClFuncId, Linkage, Module};
-use thinjit::ir::{AtomicRmwOp, BinaryOp, ConvertOp, InstData, OverflowOp, UnaryOp};
+use thinjit::ir::{AtomicRmwOp, BinaryOp, ConvertOp, InstData, OverflowOp, TryDestsData, UnaryOp};
 use thinjit::{FloatCC, Function, IntCC, Signature, Type};
 
 /// A Cranelift JIT module that mirrors a thinjit module's declarations: declare
@@ -30,6 +30,9 @@ pub struct Reference {
     ctx: cranelift_codegen::Context,
     fctx: FunctionBuilderContext,
     ids: Vec<ClFuncId>,
+    /// For each of `ids`, whether a `try_call` of it lands at its pad when the
+    /// result is a multiple of 4 (`declare_raising_extern`).
+    raising: Vec<bool>,
     externs: Vec<(String, usize)>,
 }
 
@@ -84,6 +87,7 @@ impl Reference {
             ctx,
             fctx: FunctionBuilderContext::new(),
             ids: Vec::new(),
+            raising: Vec::new(),
             externs: externs
                 .iter()
                 .map(|&(n, a)| (n.to_string(), a as usize))
@@ -109,6 +113,7 @@ impl Reference {
                 .declare_function(name, Linkage::Local, &s)
                 .unwrap(),
         );
+        self.raising.push(false);
         thinjit::FuncId::from_index(self.ids.len() - 1)
     }
 
@@ -124,6 +129,15 @@ impl Reference {
                 .declare_function(name, Linkage::Import, &s)
                 .unwrap(),
         );
+        self.raising.push(false);
+    }
+
+    /// `declare_extern`, of a function that thinjit's code calls in a raising
+    /// form (`generate::declare_raising_helpers`): a `try_call` of it goes to
+    /// the landing pad when the result is a multiple of 4.
+    pub fn declare_raising_extern(&mut self, name: &str, sig: &Signature) {
+        self.declare_extern(name, sig);
+        *self.raising.last_mut().unwrap() = true;
     }
 
     /// Translates `func` and compiles it as function number `id`; gives the size
@@ -498,22 +512,29 @@ impl Reference {
                         b.ins().br_table(x, jt);
                         vec![]
                     }
-                    // Nothing raises in the functions compared, so a try_call is a
-                    // call and a jump to its normal destination.
+                    // A try_call is a call and a jump to its normal destination;
+                    // of a raising function, a branch to the pad if the result
+                    // is a multiple of 4 (`declare_raising_extern`).
                     InstData::TryCall {
                         func: f,
                         args,
                         dests,
                     } => {
-                        let normal = func.try_dests(dests).normal;
+                        let TryDestsData { normal, pad } = func.try_dests(dests);
                         let c = b.ins().call(frefs[f.index()], &list(&vals, args));
-                        let mut a: Vec<BlockArg> = b
-                            .inst_results(c)
-                            .iter()
-                            .map(|&r| BlockArg::Value(r))
-                            .collect();
+                        let results = b.inst_results(c).to_vec();
+                        let mut a: Vec<BlockArg> =
+                            results.iter().map(|&r| BlockArg::Value(r)).collect();
                         a.extend(bargs(&vals, normal.args));
-                        b.ins().jump(blocks[normal.block.index()], &a);
+                        if self.raising[func.func_ref(f).id.index()] {
+                            let low = b.ins().band_imm_u(results[0], 3);
+                            let pad_args = bargs(&vals, pad.args);
+                            let (to, at) =
+                                (blocks[normal.block.index()], blocks[pad.block.index()]);
+                            b.ins().brif(low, to, &a, at, &pad_args);
+                        } else {
+                            b.ins().jump(blocks[normal.block.index()], &a);
+                        }
                         vec![]
                     }
                     InstData::TryCallIndirect {

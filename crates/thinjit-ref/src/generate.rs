@@ -13,6 +13,7 @@
 //! bit patterns (NaNs are replaced by one constant before their bits are read).
 //! Everything else must give identical results.
 
+use std::cell::Cell;
 use thinjit::ir::BinaryOp;
 use thinjit::{
     CallConv, FloatCC, FuncId, Function, FunctionBuilder, IntCC, Module, Signature, StackSlot,
@@ -117,7 +118,10 @@ pub fn helper_pinned_signature() -> Signature {
 // overwrites the rest. Cranelift, which knows no such conventions, calls
 // `clobbering_helper` for all. `enter_pinned` calls a function with the pinned
 // convention from Rust, and stops the program if it does not give the two
-// registers back. They are named through `sym` operands,
+// registers back. `raising_helper`, `raising_internal_helper` and
+// `raising_pinned_helper` call the three, and if the result is a multiple of
+// 4, unwind to the landing pad of the `try_call` that called them
+// (`unwind_to_pad`) instead of returning. They are named through `sym` operands,
 // which give them the leading underscore Mach-O names have on macOS.
 #[cfg(target_arch = "aarch64")]
 std::arch::global_asm!(
@@ -242,11 +246,41 @@ std::arch::global_asm!(
     "ret",
     "2:",
     "brk #1",
+    ".globl {rc}",
+    "{rc}:",
+    "stp x29, x30, [sp, #-16]!",
+    "mov x29, sp",
+    "bl {c}",
+    "b 3f",
+    ".globl {ri}",
+    "{ri}:",
+    "stp x29, x30, [sp, #-16]!",
+    "mov x29, sp",
+    "bl {i}",
+    "b 3f",
+    ".globl {rp}",
+    "{rp}:",
+    "stp x29, x30, [sp, #-16]!",
+    "mov x29, sp",
+    "bl {p}",
+    "3:",
+    "tst x0, #3",
+    "b.eq 4f",
+    "ldp x29, x30, [sp], #16",
+    "ret",
+    "4:",
+    "mov x0, sp",
+    "bl {u}",
+    "brk #1",
     h = sym helper,
     c = sym thinjit_ref_clobbering_helper,
     i = sym thinjit_ref_internal_helper,
     p = sym thinjit_ref_pinned_helper,
     e = sym thinjit_ref_enter_pinned,
+    rc = sym thinjit_ref_raising_helper,
+    ri = sym thinjit_ref_raising_internal_helper,
+    rp = sym thinjit_ref_raising_pinned_helper,
+    u = sym unwind_to_pad,
 );
 #[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
@@ -337,11 +371,38 @@ std::arch::global_asm!(
     "ret",
     "2:",
     "ud2",
+    ".globl {rc}",
+    "{rc}:",
+    "sub rsp, 8",
+    "call {c}",
+    "jmp 3f",
+    ".globl {ri}",
+    "{ri}:",
+    "sub rsp, 8",
+    "call {i}",
+    "jmp 3f",
+    ".globl {rp}",
+    "{rp}:",
+    "sub rsp, 8",
+    "call {p}",
+    "3:",
+    "test al, 3",
+    "jz 4f",
+    "add rsp, 8",
+    "ret",
+    "4:",
+    "mov rdi, rsp",
+    "call {u}",
+    "ud2",
     h = sym helper,
     c = sym thinjit_ref_clobbering_helper,
     i = sym thinjit_ref_internal_helper,
     p = sym thinjit_ref_pinned_helper,
     e = sym thinjit_ref_enter_pinned,
+    rc = sym thinjit_ref_raising_helper,
+    ri = sym thinjit_ref_raising_internal_helper,
+    rp = sym thinjit_ref_raising_pinned_helper,
+    u = sym unwind_to_pad,
 );
 
 unsafe extern "C" {
@@ -349,6 +410,99 @@ unsafe extern "C" {
     fn thinjit_ref_internal_helper(a: i64, b: i64) -> i64;
     fn thinjit_ref_pinned_helper(a: i64, b: i64) -> i64;
     fn thinjit_ref_enter_pinned(code: *const u8, a: i64, b: i64) -> i64;
+    fn thinjit_ref_raising_helper(a: i64, b: i64) -> i64;
+    fn thinjit_ref_raising_internal_helper(a: i64, b: i64) -> i64;
+    fn thinjit_ref_raising_pinned_helper(a: i64, b: i64) -> i64;
+}
+
+thread_local! {
+    /// The module whose code the raising helpers unwind to (`raise_in`).
+    static RAISE_IN: Cell<*const Module> = const { Cell::new(std::ptr::null()) };
+    /// How many times they have, on this thread.
+    static RAISED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many times the raising helpers have gone to a landing pad on this
+/// thread.
+pub fn pads_reached() -> usize {
+    RAISED.with(|r| r.get())
+}
+
+/// Lets the raising helpers (`declare_raising_helpers`) unwind to a landing pad
+/// in `module`'s code, which is what this thread runs until it is called
+/// again. `None` before `module` goes away.
+pub fn raise_in(module: Option<&Module>) {
+    RAISE_IN.with(|m| m.set(module.map_or(std::ptr::null(), |m| m as *const Module)));
+}
+
+/// What a runtime's unwinder does, from a raising helper whose frame record is
+/// at `fp` (its return address 8 bytes above): goes on at the landing pad of
+/// the `try_call` that called it, in its caller's frame.
+extern "C" fn unwind_to_pad(fp: usize) -> ! {
+    let module = RAISE_IN.with(|m| m.get());
+    assert!(!module.is_null(), "raise_in was not called");
+    RAISED.with(|r| r.set(r.get() + 1));
+    // SAFETY: `raise_in` was given the module, which is still there.
+    let module = unsafe { &*module };
+    let at = fp + 8;
+    // SAFETY: the helper's frame record, with its return address.
+    let ret = unsafe { *(at as *const usize) };
+    let frame = module.frame_at(ret).expect("called by compiled code");
+    let pad = module.landing_pad(ret).expect("called by a try_call");
+    // SAFETY: the pad belongs to the frame of the caller, which is live.
+    unsafe { resume(at + frame.size as usize - frame.return_at as usize, pad) }
+}
+
+/// Jumps to `pc` with the frame pointer set to `fp`; the pad sets the stack
+/// pointer itself. The registers a callee keeps are clobbered, as frames
+/// abandoned on the way might have left them, and so are `r10` and `r11`.
+#[cfg(target_arch = "x86_64")]
+unsafe fn resume(fp: usize, pc: usize) -> ! {
+    // SAFETY: the caller's: `pc` is a landing pad of the live frame `fp`.
+    unsafe {
+        std::arch::asm!(
+            "mov rbx, -1",
+            "mov r12, -2",
+            "mov r13, -3",
+            "mov r14, -4",
+            "mov r15, -5",
+            "mov r10, -6",
+            "mov r11, -7",
+            "mov rbp, rdi",
+            "mov rsp, rdi",
+            "jmp rsi",
+            in("rdi") fp,
+            in("rsi") pc,
+            options(noreturn)
+        )
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn resume(fp: usize, pc: usize) -> ! {
+    // SAFETY: the caller's: `pc` is a landing pad of the live frame `fp`.
+    unsafe {
+        std::arch::asm!(
+            "mov x19, #-1",
+            "mov x20, #-2",
+            "mov x21, #-3",
+            "mov x22, #-4",
+            "mov x23, #-5",
+            "mov x24, #-6",
+            "mov x25, #-7",
+            "mov x26, #-8",
+            "mov x27, #-9",
+            "mov x28, #-10",
+            "mov x9, #-11",
+            "mov x10, #-12",
+            "mov x29, x0",
+            "mov sp, x0",
+            "br x1",
+            in("x0") fp,
+            in("x1") pc,
+            options(noreturn)
+        )
+    }
 }
 
 /// Calls `code` with `a` and `b`. Stops the program if `code` does not give
@@ -363,39 +517,74 @@ pub unsafe fn enter_pinned(code: *const u8, a: i64, b: i64) -> i64 {
     unsafe { thinjit_ref_enter_pinned(code, a, b) }
 }
 
+/// The externs generated functions call, by name: `helper` and the same with
+/// the internal and the pinned convention; then those that `try_call`s call.
+const HELPERS: [&str; 6] = [
+    "helper",
+    "helper_internal",
+    "helper_pinned",
+    "raising",
+    "raising_internal",
+    "raising_pinned",
+];
+
 /// Declares the externs generated functions call in a thinjit module, first
 /// in it: `helper` (whose id is returned, for `generate`) and right after it
-/// `helper_internal` and `helper_pinned`.
+/// the others of `HELPERS`. The ones `try_call`s call return as the others do.
 pub fn declare_helpers(m: &mut Module) -> FuncId {
-    let h = m.declare_extern(
-        "helper",
+    declare_helpers_raising(m, false)
+}
+
+/// `declare_helpers`, with `try_call`s that land at their pads when the result
+/// is a multiple of 4: `raise_in` must have been given the module. Use with
+/// `declare_raising_reference_helpers`.
+pub fn declare_raising_helpers(m: &mut Module) -> FuncId {
+    declare_helpers_raising(m, true)
+}
+
+fn declare_helpers_raising(m: &mut Module, raising: bool) -> FuncId {
+    let code: [unsafe extern "C" fn(i64, i64) -> i64; 6] = [
+        thinjit_ref_clobbering_helper,
+        thinjit_ref_internal_helper,
+        thinjit_ref_pinned_helper,
+        thinjit_ref_raising_helper,
+        thinjit_ref_raising_internal_helper,
+        thinjit_ref_raising_pinned_helper,
+    ];
+    let sigs = [
         helper_signature(),
-        thinjit_ref_clobbering_helper as *const u8,
-    );
-    m.declare_extern(
-        "helper_internal",
         helper_internal_signature(),
-        thinjit_ref_internal_helper as *const u8,
-    );
-    m.declare_extern(
-        "helper_pinned",
         helper_pinned_signature(),
-        thinjit_ref_pinned_helper as *const u8,
-    );
-    h
+    ];
+    let ids = (0..6).map(|n| {
+        let at = if raising || n < 3 { n } else { n - 3 };
+        m.declare_extern(HELPERS[n], sigs[n % 3].clone(), code[at] as *const u8)
+    });
+    ids.collect::<Vec<_>>()[0]
 }
 
 /// The externs for `Reference::new`: all are `clobbering_helper` there.
-pub fn reference_externs() -> [(&'static str, *const u8); 3] {
-    let h = thinjit_ref_clobbering_helper as *const u8;
-    [("helper", h), ("helper_internal", h), ("helper_pinned", h)]
+pub fn reference_externs() -> [(&'static str, *const u8); 6] {
+    HELPERS.map(|n| (n, thinjit_ref_clobbering_helper as *const u8))
 }
 
 /// Declares the externs in a reference module, as `declare_helpers` does.
 pub fn declare_reference_helpers(r: &mut Reference) {
-    r.declare_extern("helper", &helper_signature());
-    r.declare_extern("helper_internal", &helper_signature());
-    r.declare_extern("helper_pinned", &helper_signature());
+    for n in HELPERS {
+        r.declare_extern(n, &helper_signature());
+    }
+}
+
+/// Declares the externs in a reference module, as `declare_raising_helpers`
+/// does: a `try_call` of one of the last three goes to its pad when the result
+/// is a multiple of 4.
+pub fn declare_raising_reference_helpers(r: &mut Reference) {
+    for (k, n) in HELPERS.into_iter().enumerate() {
+        match k {
+            0..3 => r.declare_extern(n, &helper_signature()),
+            _ => r.declare_raising_extern(n, &helper_signature()),
+        }
+    }
 }
 
 const INTS: [Type; 4] = [Type::I8, Type::I16, Type::I32, Type::I64];
@@ -701,6 +890,7 @@ pub fn generate_in(
                     *last = g.fresh(&mut b, *last);
                 }
                 let h = g.one_of(h);
+                let h = g.raising(&mut b, h);
                 match callee {
                     None => b.ins().try_call(h, &[x, y], next, &rest, other, &pad_args),
                     Some((sig, callee)) => b.ins().try_call_indirect(
@@ -1185,6 +1375,20 @@ impl Gen<'_> {
             _ => CallConv::SystemV,
         };
         b.import_signature(sig)
+    }
+
+    /// The helper that `try_call`s call in place of `h`, of `helper` and
+    /// `others` (`declare_helpers`): it may land at the pad.
+    fn raising(&mut self, b: &mut FunctionBuilder, h: thinjit::FuncRef) -> thinjit::FuncRef {
+        let ext = b.func.func_ref(h);
+        let (id, sig) = (ext.id.index(), ext.sig.clone());
+        let k = match self.others {
+            Some([i, _]) if h == i => 1,
+            Some([_, p]) if h == p => 2,
+            _ => 0,
+        };
+        let first = id - k;
+        b.import_function(FuncId::from_index(first + 3 + k), sig)
     }
 
     /// Helper `h`, or with another convention.

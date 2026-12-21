@@ -1,13 +1,14 @@
 //! Random functions compiled by thinjit and by Cranelift must compute the same
 //! results. `THINJIT_DIFF_CASES` sets how many functions (default 400). Each
 //! is compiled twice by thinjit: calling its helpers through their addresses,
-//! and directly from code placed near them (`Module::with_code_near`).
+//! and directly from code placed near them (`Module::with_code_near`). A
+//! quarter of the direct `try_call`s land at their pads (`declare_raising_helpers`).
 
 use thinjit::{CallConv, Function, Module};
 use thinjit_ref::Reference;
 use thinjit_ref::generate::{
-    Rng, Shape, declare_helpers, declare_reference_helpers, enter_pinned, generate_in,
-    reference_externs, signature,
+    Rng, Shape, declare_raising_helpers, declare_raising_reference_helpers, enter_pinned,
+    generate_in, pads_reached, raise_in, reference_externs, signature,
 };
 
 type F = extern "C" fn(i64, i64) -> i64;
@@ -21,9 +22,9 @@ fn same_results_as_cranelift() {
     let mut ours = Module::new();
     let mut near = Module::with_code_near(reference_externs()[0].1);
     let mut theirs = Reference::new("speed", &reference_externs());
-    let h = declare_helpers(&mut ours);
-    declare_helpers(&mut near);
-    declare_reference_helpers(&mut theirs);
+    let h = declare_raising_helpers(&mut ours);
+    declare_raising_helpers(&mut near);
+    declare_raising_reference_helpers(&mut theirs);
     let mut funcs = Vec::new();
     let mut rng = Rng::new(1);
     for seed in 0..cases {
@@ -90,7 +91,8 @@ fn same_results_as_cranelift() {
             let pinned = func.signature.call_conv == CallConv::Pinned;
             // SAFETY: each entry has the signature `F`, in the function's
             // convention, and the offset is where it starts in its code.
-            let call = |code: *const u8, at: u32, x, y| unsafe {
+            let call = |m: &Module, code: *const u8, at: u32, x, y| unsafe {
+                raise_in(Some(m));
                 let code = code.add(at as usize);
                 match pinned {
                     true => enter_pinned(code, x, y),
@@ -100,7 +102,11 @@ fn same_results_as_cranelift() {
             // SAFETY: Cranelift's has the signature `F`.
             let b: F = unsafe { std::mem::transmute(theirs.get(theirs_id)) };
             for &(x, y) in &inputs {
-                let (got, got_near, want) = (call(a, at, x, y), call(n, near_at, x, y), b(x, y));
+                let (got, got_near, want) = (
+                    call(&ours, a, at, x, y),
+                    call(&near, n, near_at, x, y),
+                    b(x, y),
+                );
                 assert_eq!(
                     (got, got_near),
                     (want, want),
@@ -111,6 +117,10 @@ fn same_results_as_cranelift() {
             entered += usize::from(e > 0);
         }
     }
-    // Functions with a second entry are among them.
+    raise_in(None);
+    // Functions with a second entry are among them, and landing pads are
+    // reached.
     assert!(cases < 40 || entered > 0 || cfg!(not(target_arch = "x86_64")));
+    assert!(cases < 40 || pads_reached() > 0);
+    eprintln!("{} landing pads reached", pads_reached());
 }
