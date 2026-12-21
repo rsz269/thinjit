@@ -1196,7 +1196,19 @@ fn jump_tables() {
             b.ins().return_(&[darg]);
         });
         let bits = index_type.bits();
-        for x in [0i64, 1, 2, 3, 4, 5, -1, 256, 1 << 32, i64::MIN] {
+        for x in [
+            0i64,
+            1,
+            2,
+            3,
+            4,
+            5,
+            -1,
+            256,
+            1 << 32,
+            (1 << 32) + 2,
+            i64::MIN,
+        ] {
             // The index is unsigned, of the index type's width.
             let i = if bits == 64 {
                 x as u64
@@ -1205,6 +1217,49 @@ fn jump_tables() {
             };
             let want = if i < 4 { 10 * (i as i64 + 1) } else { -1 };
             assert_eq!((index_type, x, f(x)), (index_type, x, want));
+        }
+    }
+}
+
+/// Jump tables of 0 to 5 targets, which may be compares and branches, with
+/// the default, the last target or the first laid out after the branch.
+#[test]
+fn small_jump_tables_go_where_the_index_says() {
+    for n in 0..=5 {
+        for next in ["default", "last", "first"] {
+            let mut m = Module::new();
+            let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+                let default = b.create_block();
+                let cases: Vec<_> = (0..n).map(|_| b.create_block()).collect();
+                let targets: Vec<(thinjit::Block, &[Value])> =
+                    cases.iter().map(|&c| (c, &[][..])).collect();
+                let jt = b.create_jump_table((default, &[]), &targets);
+                let index = b.ins().ireduce(I32, p[0]);
+                b.ins().br_table(index, jt);
+                let mut order: Vec<(thinjit::Block, i64)> = cases
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &c)| (c, 100 + k as i64))
+                    .collect();
+                match next {
+                    "default" => order.insert(0, (default, -1)),
+                    "last" => {
+                        order.reverse();
+                        order.push((default, -1));
+                    }
+                    _ => order.push((default, -1)),
+                }
+                for (c, v) in order {
+                    b.switch_to_block(c);
+                    let v = b.ins().iconst(I64, v);
+                    b.ins().return_(&[v]);
+                }
+            });
+            for x in [0i64, 1, 2, 3, 4, 5, 6, -1, 1 << 32, (1 << 32) + 2] {
+                let i = x as u32 as i64;
+                let want = if i < n { 100 + i } else { -1 };
+                assert_eq!((n, next, x, f(x)), (n, next, x, want));
+            }
         }
     }
 }
