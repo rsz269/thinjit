@@ -1962,6 +1962,14 @@ impl Codegen {
                     return reg(x);
                 }
                 match op {
+                    // By a constant, the dividend is read last by the `sub`
+                    // that makes the remainder, and its register is not
+                    // written before (`divide_by_const`).
+                    BinaryOp::Srem | BinaryOp::Urem
+                        if self.konst[y.index()].is_some_and(|c| c != 0) =>
+                    {
+                        reg(x)
+                    }
                     BinaryOp::Sdiv | BinaryOp::Srem | BinaryOp::Udiv | BinaryOp::Urem => None,
                     _ => reg(x).or_else(|| if commutes(op) { reg(y) } else { None }),
                 }
@@ -5012,7 +5020,12 @@ impl Codegen {
                 if shift > 0 {
                     a.shift_imm(w, Shift::Sar, RDX, shift as u8);
                 }
-                a.mov_load(Size::S64, qd, RDX);
+                // Plus one if the quotient is negative. For a divisor above
+                // 0 that is when `x` is, which is known before the product.
+                let src = if neg { RDX } else { n };
+                if qd != src {
+                    a.mov_load(Size::S64, qd, src);
+                }
                 a.shift_imm(w, Shift::Shr, qd, sign);
                 a.alu(w, Alu::Add, qd, RDX);
                 if rem.is_some() {

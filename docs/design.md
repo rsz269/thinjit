@@ -145,7 +145,7 @@ Instruction selection:
 - **Comparisons joined with `and` or `or`** right before a branch are two jumps on the flags, without making a bool.
 - **Float equality.** A branch on `==` or `!=` of floats is two jumps on the flags, the second for NaN, without making the bool.
 - **Bits.** `x & c` read only by a branch is `test`; with one bit set too high for an immediate, `bt`. A constant with one bit set or clear, too high for an immediate, used by `and`, `or` or `xor`, is a `btr`, `bts` or `btc` (`changed_bit`). In those cases the constant itself makes no code. `(x & m) == c`, with all bits of `c` in `m`, is `((x - c) & m) == 0`: a `lea` and a `test` where `x` would have to be copied (`masked_equal`).
-- **Division.** A quotient or remainder by a constant is computed in the result's own register. A remainder only compared with zero is not moved out of `rdx`, and by a power of two is not computed at all: a `test` of the low bits stands for it. A divisor in a register or slot is used directly.
+- **Division.** A quotient or remainder by a constant is computed in the result's own register, and a remainder can take over the register of a dividend that dies there. Rounding towards zero adds 1 to a negative quotient: for a divisor above 0 the sign comes from the dividend, which is ready before the product, not from the quotient after it. A remainder only compared with zero is not moved out of `rdx`, and by a power of two is not computed at all: a `test` of the low bits stands for it. A divisor in a register or slot is used directly.
 - **`select`** between constants 1, 2, 4 or 8 apart is `movzx; lea`.
 - **Short forms:** `test` for comparisons with zero, 8- and 16-bit `cmp` for narrow integers, and 2-byte backward branches. Forward branches stay long.
 

@@ -126,6 +126,19 @@ The runs are the lowest of 9, of 7 on the Cortex-A76.
 
 The laptop's runs are the lowest of 21, the Cortex-A76's of 7, the others' of 9.
 
+**x86-64, remainders by a constant (2026-12-21):** the sign from the dividend, and the dividend's register for the remainder. Only the laptop was measured. Over the 65 benchmarks, instructions are 0.9975; compile time is unchanged and the code 0.04% smaller. Run time in cycles, the median of interleaved runs on a quiet core:
+
+| Benchmark | P-core | E-core |
+|---|---:|---:|
+| tuple_unpack | 0.945 | 0.928 |
+| boxed_ints | 0.987 | 0.971 |
+| closures | 0.988 | 0.979 |
+| threads_cpu | 0.989 | 0.995 |
+| builtins_mix | 0.993 | 1.003 |
+| fizzbuzz | 1.021 | 0.936 |
+
+The E-core figures are medians of 6 runs, which differ by up to 6%. On the P-core, fizzbuzz's tight loop gets slower although it runs fewer instructions and no more uops. The cycles lost are cycles with only two or three ports busy; why was not found. On the E-core it is 6% faster.
+
 ## More
 
 Earlier figures, and what each change gained or cost, are in the history of `docs/design.md` up to commit `e70b56e` (2026-12-20), and in the commit messages.
