@@ -62,6 +62,7 @@
 //! `lea rbp, [rsp + N]`: an unwinder may have set it on the way.
 
 pub(crate) mod asm;
+mod ralloc;
 
 use crate::Error;
 use crate::compiled::{CompiledFunction, LOOP_ALIGN, Reloc, SeenCallees, SrcSpan};
@@ -115,6 +116,11 @@ const PINS: [Gpr; 2] = [RBX, R15];
 
 /// `Codegen::reg` of a value without a register.
 const NO_REG: u8 = u8::MAX;
+/// The registers values may have. The callee-saved ones are `REGS[2..7]`;
+/// `REGS[7..11]` are argument registers, for values that no call or atomic
+/// meets (`clobbers`); `REGS[11]` is `rdx`, also excluded across
+/// `rdx_clobbers`.
+const REGS: [Gpr; 12] = [R10, R11, RBX, R12, R13, R14, R15, RSI, RDI, R8, R9, RDX];
 const FLOAT_ARGS: usize = 8;
 
 /// A code generator, kept between functions to reuse its allocations.
@@ -365,6 +371,8 @@ pub struct Codegen {
     join_blocks: Vec<Block>,
     /// Scratch for `drop_joins`.
     joins_bad: Vec<usize>,
+    /// Live ranges and registers by them (`ralloc`).
+    exact: ralloc::Exact,
 }
 
 /// The bits of `var_bit` for variables in `xmm` registers.
@@ -593,8 +601,11 @@ impl Codegen {
             let l = self.asm.new_label();
             self.labels.push(l);
         }
+        self.exact.on = !ralloc::old_allocator();
+        self.exact.emitting = false;
         self.analyze(func);
         self.layout_frame(func)?;
+        self.exact.emitting = true;
         self.var_liveness(func);
         self.thread_jumps(func);
         self.ord = 0;
@@ -654,7 +665,10 @@ impl Codegen {
                 let first = func.block_insts(block).first();
                 let loc = first.map_or(SourceLoc::default(), |&i| func.srcloc(i));
                 self.starts.push((self.asm.pos() as u32, loc));
+                // (Its positions are not the block's: no check of what is live.)
+                self.exact.emitting = false;
                 self.prologue(func, block, sig)?;
+                self.exact.emitting = true;
             }
             let insts = func.block_insts(block);
             self.returned = self.returned(func, insts, next);
@@ -662,6 +676,8 @@ impl Codegen {
             self.block_code(func, block, next, out)?;
         }
         // Landing stubs: an unwinder resumes here with this frame's `rbp`.
+        // (At no position: no check of what is live.)
+        self.exact.emitting = false;
         for n in 0..self.pad_stubs.len() {
             let (label, inst) = self.pad_stubs[n];
             let (InstData::TryCall { dests, .. } | InstData::TryCallIndirect { dests, .. }) =
@@ -2082,7 +2098,11 @@ impl Codegen {
                 self.early.push(v as u32);
             }
         }
-        self.join_params(f);
+        if self.exact.on {
+            self.joined.clear();
+        } else {
+            self.join_params(f);
+        }
         // The frame and stack pointers are in their own registers throughout.
         for &i in &self.pointers {
             let r = f.inst_results(i)[0];
@@ -2118,10 +2138,6 @@ impl Codegen {
             sorted
         };
         // Registers for values, and what holds each: (interval's end, value).
-        // The callee-saved ones are `REGS[2..7]`; `REGS[7..11]` are argument
-        // registers, for values that no call or atomic meets (`clobbers`);
-        // `REGS[11]` is `rdx`, also excluded across `rdx_clobbers`.
-        const REGS: [Gpr; 12] = [R10, R11, RBX, R12, R13, R14, R15, RSI, RDI, R8, R9, RDX];
         const CALLEE_SAVED_BITS: u16 = 0x7c;
         // A register's place in `REGS`, by its number.
         const REG_NUMBER: [usize; 16] = [0, 0, 11, 2, 0, 0, 7, 8, 9, 10, 0, 1, 3, 4, 5, 6];
@@ -2180,7 +2196,19 @@ impl Codegen {
         // which is read there: it cannot be taken from it at that position.
         let mut taken = [UNSEEN; 12];
         let mut x_taken = [UNSEEN; 8];
-        for &v in &order {
+        if self.exact.on {
+            self.exact_liveness(f);
+            self.place_exact(f, free, xmms, &mut used, &mut unplaced);
+            let span = &self.span;
+            unplaced.sort_unstable_by_key(|&v| (span[v as usize].lo, v));
+        } else if ralloc::shadow() {
+            let (reg, xreg) = (self.reg.clone(), self.xreg.clone());
+            let (mut u, mut un) = (used, Vec::new());
+            self.exact_liveness(f);
+            self.place_exact(f, free, xmms, &mut u, &mut un);
+            (self.reg, self.xreg) = (reg, xreg);
+        }
+        for &v in order.iter().take(if self.exact.on { 0 } else { usize::MAX }) {
             let v = Value::new(v as usize);
             // It goes where its parameter is, which comes before it: if that
             // is a register. (A value in a slot would be read back from it.)
@@ -2612,12 +2640,16 @@ impl Codegen {
 
     fn reg_of(&self, v: Value) -> Option<Gpr> {
         let g = self.reg[v.index()];
+        #[cfg(debug_assertions)]
+        self.check_live(v);
         (g != NO_REG).then_some(Gpr(g))
     }
 
     /// The `xmm` register double `v` lives in, if it has one.
     fn xreg_of(&self, v: Value) -> Option<Xmm> {
         let x = self.xreg[v.index()];
+        #[cfg(debug_assertions)]
+        self.check_live(v);
         (x != NO_REG).then_some(Xmm(x))
     }
 
@@ -2643,7 +2675,10 @@ impl Codegen {
 
     /// Sets double `v` to `x`: its register or its slot.
     fn fdef(&mut self, v: Value, x: Xmm) {
-        match self.xreg_of(v) {
+        // (Not `xreg_of`: a write, which comes before the result's position
+        // where an instruction is made with the one before it.)
+        let at = self.xreg[v.index()];
+        match (at != NO_REG).then_some(Xmm(at)) {
             Some(r) if r != x => self.asm.movaps(r, x),
             Some(_) => {}
             None if self.span[v.index()].uses == 0 => {}
@@ -2653,10 +2688,12 @@ impl Codegen {
 
     /// Sets `v`, an integer just computed in `src`: its register or its slot.
     fn def(&mut self, v: Value, src: Gpr) {
-        match self.reg_of(v) {
+        // (Not `reg_of`, as in `fdef`.)
+        let (at, x) = (self.reg[v.index()], self.xreg[v.index()]);
+        match (at != NO_REG).then_some(Gpr(at)) {
             Some(g) if g == src => {}
             Some(g) => self.asm.mov_load(Size::S64, g, src),
-            None => match self.xreg_of(v) {
+            None => match (x != NO_REG).then_some(Xmm(x)) {
                 Some(x) => self.asm.movq_to_xmm(x, src),
                 None if self.span[v.index()].uses == 0 => {}
                 None => self.asm.store64(slot!(self, v), src),
@@ -5163,7 +5200,8 @@ impl Codegen {
                         BinaryOp::Fdiv => 0x5e,
                         _ => return false,
                     };
-                    let d = self.xreg_of(nr).unwrap_or(XMM0);
+                    let d = self.xreg[nr.index()];
+                    let d = if d == NO_REG { XMM0 } else { Xmm(d) };
                     self.fload(d, x);
                     self.asm.sse(opcode, d, m);
                     self.fdef(nr, d);
@@ -5352,10 +5390,29 @@ impl Codegen {
 
     /// Copies each of `args` to the parameter in the same place, all at once.
     fn moves(&mut self, args: &[Value], params: &[Value]) {
-        let overlap = args
-            .iter()
-            .zip(params)
-            .any(|(&x, &p)| x != p && params.contains(&x));
+        // With registers by exact ranges, an argument and a parameter that
+        // are different values may share a register: compare places.
+        let overlap = if self.exact.on {
+            // A register by its number, `xmm` ones from 16; none for the rest.
+            let at = |v: Value| match self.konst[v.index()] {
+                Some(_) => None,
+                None if self.reg[v.index()] != NO_REG => Some(u16::from(self.reg[v.index()])),
+                None if self.xreg[v.index()] != NO_REG => {
+                    Some(16 + u16::from(self.xreg[v.index()]))
+                }
+                None => None,
+            };
+            args.iter().zip(params).any(|(&x, &p)| {
+                let dst = at(p);
+                x != p
+                    && dst.is_some()
+                    && args.iter().zip(params).any(|(&y, &q)| q != p && y != q && at(y) == dst)
+            }) || args.iter().zip(params).any(|(&x, &p)| x != p && params.contains(&x))
+        } else {
+            args.iter()
+                .zip(params)
+                .any(|(&x, &p)| x != p && params.contains(&x))
+        };
         if !overlap {
             for (&x, &p) in args.iter().zip(params) {
                 if x != p && !self.same_place(x, p) {
