@@ -80,7 +80,7 @@ A value's interval runs from the first to the last position that defines, reads 
 - A value used in one block only is never widened.
 - A value met in several blocks is widened over the loops it may be live around. If every block comes after its dominators in the layout, which one pass over the edges checks, a value defined inside a loop is not live around it: from the loop's head every path to a use passes the definition. So it is widened only over the loops that start after it is first met. Otherwise it is widened over every loop it overlaps. Unreachable blocks do not count for the check.
 - Values are taken in the order of their intervals' starts. The few that start before they are first met (widened backwards) are sorted and merged into the rest; all others come in order from `analyze`, so no sort is needed.
-- An interval is one range in layout order, so it may hold calls the value is not live across, such as those on a slow path that goes elsewhere. `live_across_calls` asks, for each call in the interval, whether the value is read on a way on from it. The search goes breadth-first to the block of the value's last use and stops there; it skips blocks outside the interval and the one that defines the value, and gives up after 128 instructions with the answer "live". A value met in one block only is live across every call in its interval, which is answered at once.
+- An interval is one range in layout order, so it may hold calls the value is not live across, such as those on a slow path that goes elsewhere. `live_across_calls` asks, for each call in the interval, whether the value is read on a way on from it. The search goes breadth-first to the block of the value's last use and stops there; it skips blocks outside the interval and the one that defines the value, and gives up after 128 instructions with the answer "live". A value met in one block only is live across every call in its interval, which is answered at once. This is on x86-64 only (see "Tried and not kept").
 
 Exact liveness (walking back from each use to the definition) was built and dropped (2026-12-09). With the dominance check it gave no faster code, and it cost 15–25% of the host's compile time.
 
@@ -134,7 +134,7 @@ Each instruction reads its operands into fixed scratch registers where it must (
 Register allocation:
 
 - **The value to evict** is the one used least, counting uses in loops eight times. A tie goes to the one that ends last.
-- **Two-operand instructions.** A result takes over the register of an operand no longer needed, so `t = x | y` is one `or`. When both stay live, `lea` and three-operand `imul` avoid a move.
+- **Two-operand instructions.** As a result takes over the register of an operand that dies there (`dying`, on both), `t = x | y` is one `or`. When both stay live, `lea` and three-operand `imul` avoid a move.
 - **`rax`** carries a result straight into the next instruction, or to the `return`, without a move through another register. A result read only by the next instruction, from `rax` or the flags, is never stored (`unread`).
 - **Floats and their stack slots.** A float just stored to a stack slot, or loaded from one, is read again from its register (`xmm_slot`). A store of what the slot already holds is left out.
 
@@ -145,7 +145,7 @@ Instruction selection:
 - **Comparisons joined with `and` or `or`** right before a branch are two jumps on the flags, without making a bool.
 - **Float equality.** A branch on `==` or `!=` of floats is two jumps on the flags, the second for NaN, without making the bool.
 - **Bits.** `x & c` read only by a branch is `test`; with one bit set too high for an immediate, `bt`. A constant with one bit set or clear, too high for an immediate, used by `and`, `or` or `xor`, is a `btr`, `bts` or `btc` (`changed_bit`). In those cases the constant itself makes no code. `(x & m) == c`, with all bits of `c` in `m`, is `((x - c) & m) == 0`: a `lea` and a `test` where `x` would have to be copied (`masked_equal`).
-- **Division.** A quotient or remainder by a constant is computed in the result's own register. A remainder only compared with zero is not moved out of `rdx`, and by a constant is not computed at all. A divisor in a register or slot is used directly.
+- **Division.** A quotient or remainder by a constant is computed in the result's own register. A remainder only compared with zero is not moved out of `rdx`, and by a power of two is not computed at all: a `test` of the low bits stands for it. A divisor in a register or slot is used directly.
 - **`select`** between constants 1, 2, 4 or 8 apart is `movzx; lea`.
 - **Short forms:** `test` for comparisons with zero, 8- and 16-bit `cmp` for narrow integers, and 2-byte backward branches. Forward branches stay long.
 
@@ -183,6 +183,14 @@ Each was built, measured and dropped. The numbers are in the git history.
 - **Padding loop heads to 16 bytes,** and other padding for particular benchmarks: where code lands moves single benchmarks by ±5–15% either way, and no general rule came out of it.
 - **`movsd` for floats moved between slots on edges:** store forwarding of `xmm` registers was slower.
 - **Pairs of loads and stores** (`ldp`, `stp`) on AArch64: fewer instructions, slower on the Cortex-A76, no gain on Axion.
+- **What each backend does alone, tried on the other (2026-12-21).** Kept: an entry's parameter staying in the register it arrives in, on x86-64. Not kept:
+  - `pad_reads` on x86-64: the same code for the host, and its walk took up to 4% more compile time.
+  - Small jump tables as chains of comparisons on x86-64: the dispatch benchmark took 1.12 times the cycles, and the host gained nothing.
+  - `live_across_calls` on AArch64: nearly every value it frees crosses an internal call, since callee-saved registers rarely run out. 0.2–0.5% fewer instructions on the host, for 1.2–2% more compile time.
+  - Eviction by uses and loops on AArch64: the same code in all of the host's programs and benchmarks, as evictions are rare with 27 registers.
+- **Checked and not built (2026-12-21),** as the code they help is not there:
+  - On x86-64, `kept_regs`: 173 reads of a slot whose value a register still held, in all of the host's code, only 11 of them in functions with a caller-saved register to spare. Rotations: the host's opposite shifts are by 62 and 3, which is not one.
+  - On AArch64, a remainder by a power of two compared with zero as a `tst`: the host and the benchmarks divide by no power of two. Flags of `adds` or `subs` for a comparison with zero: about 21 places in the host's code, as `cbz`, `tbz` and `tst` cover the rest. The extended-register `cmp` for 8- and 16-bit comparisons: the host compares no two such registers.
 
 ### Keeping compile time down
 
