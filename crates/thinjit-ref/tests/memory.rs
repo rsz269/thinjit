@@ -204,8 +204,33 @@ impl Gen<'_, '_> {
     /// Goes on in another block.
     fn gap(&mut self) {
         let next = self.b.create_block();
-        match self.rng.below(9) {
+        match self.rng.below(10) {
             0..=2 => {
+                self.b.ins().jump(next, &[]);
+            }
+            // A `try_call` of the function that writes memory, and some steps
+            // in the block it returns to, laid out next. Its landing pad,
+            // never reached, goes on to the block after.
+            9 => {
+                let ok = self.b.create_block();
+                let r = self.b.append_block_param(ok, I64);
+                let pad = self.b.create_block();
+                let at = self.address();
+                let v = self.int();
+                let f = self.b.import_function(self.swap, signature());
+                self.b.ins().try_call(f, &[at, v], ok, &[], pad, &[]);
+                self.far.push((pad, next));
+                self.b.switch_to_block(ok);
+                // (What is made here does not reach the block after.)
+                let (n, d, m) = (self.ints.len(), self.doubles.len(), self.made.len());
+                self.ints.push(r);
+                for _ in 0..1 + self.rng.below(4) {
+                    let what = self.rng.below(20);
+                    self.step_of(what);
+                }
+                self.ints.truncate(n);
+                self.doubles.truncate(d);
+                self.made.truncate(m);
                 self.b.ins().jump(next, &[]);
             }
             // After some steps that a branch may go past.

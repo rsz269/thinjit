@@ -975,6 +975,7 @@ impl Codegen {
                     | InstData::AtomicStore { .. }
                     | InstData::Fence => known.clear(),
                     InstData::TryCall { func, args, dests } => {
+                        known.clear();
                         try_calls.push(ord);
                         clobbers.push(ord);
                         let conv = f.func_ref(func).sig.call_conv;
@@ -996,6 +997,7 @@ impl Codegen {
                         args,
                         dests,
                     } => {
+                        known.clear();
                         try_calls.push(ord);
                         clobbers.push(ord);
                         let conv = f.sig_ref(sig).call_conv;

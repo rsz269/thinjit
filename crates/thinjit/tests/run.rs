@@ -7471,3 +7471,37 @@ fn joined_bools() {
         }
     }
 }
+
+/// A load after a `try_call` reads memory again: the callee may have written
+/// it, though the function stored there just before.
+#[test]
+fn a_try_call_may_write_memory() {
+    extern "C" fn write9(p: i64) -> i64 {
+        // SAFETY: `p` is the address of the test's own `i64`.
+        unsafe { *(p as *mut i64) = 9 };
+        0
+    }
+    let mut m = Module::new();
+    let sig = Signature::new(&[I64], &[I64]);
+    let w = m.declare_extern("write9", sig.clone(), write9 as *const u8);
+    let (id, func) = build(&mut m, "f", &[I64], &[I64], |b, p| {
+        let callee = b.import_function(w, sig.clone());
+        let ok = b.create_block();
+        b.append_block_param(ok, I64);
+        let pad = b.create_block();
+        let five = b.ins().iconst(I64, 5);
+        b.ins().store(five, p[0], 0);
+        b.ins().try_call(callee, &[p[0]], ok, &[], pad, &[]);
+        b.switch_to_block(ok);
+        let got = b.ins().load(I64, p[0], 0);
+        b.ins().return_(&[got]);
+        b.switch_to_block(pad);
+        b.ins().return_(&[five]);
+    });
+    m.define_function(id, &func).unwrap();
+    m.finalize().unwrap();
+    // SAFETY: `f` is `(i64) -> i64` and `m` outlives the call.
+    let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
+    let mut x = 0i64;
+    assert_eq!(f(&raw mut x as i64), 9);
+}
