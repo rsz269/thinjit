@@ -213,9 +213,10 @@ impl Verifier<'_> {
                 Some("is an entry already".to_string())
             } else if sig.returns != f.signature.returns || sig.call_conv != f.signature.call_conv {
                 Some("must return what the function does, in its calling convention".to_string())
-            } else if (f.pinned_params().iter())
-                .any(|&k| sig.params.get(k).is_none_or(|t| !t.is_int()))
-            {
+            } else if (f.pinned_params().iter()).any(|&k| {
+                sig.params.get(k) != f.signature.params.get(k)
+                    || sig.params.get(k).is_none_or(|t| !t.is_int())
+            }) {
                 Some(
                     "must take the pinned parameter, an integer, where the function does"
                         .to_string(),

@@ -896,7 +896,9 @@ impl Function {
             return None;
         };
         match *self.inst(c) {
-            InstData::Iconst { imm, .. } if x == own => i32::try_from(imm).ok(),
+            InstData::Iconst { imm, .. } if x == own => {
+                i32::try_from(imm).ok().filter(|&k| k != i32::MIN)
+            }
             _ => None,
         }
     }
@@ -955,8 +957,8 @@ impl Function {
     }
 
     /// The bytes the frame slot takes, if there is one.
-    pub(crate) fn frame_slot_size(&self) -> i32 {
-        (self.frame_slot).map_or(0, |s| ((self.stack_slot_size(s) + 7) & !7) as i32)
+    pub(crate) fn frame_slot_size(&self) -> i64 {
+        (self.frame_slot).map_or(0, |s| (i64::from(self.stack_slot_size(s)) + 7) & !7)
     }
 
     /// The stack slots zeroed on entry.

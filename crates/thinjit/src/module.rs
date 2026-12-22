@@ -267,6 +267,18 @@ impl Module {
             None => 0,
         };
         let decl = &mut self.decls[link.index()];
+        if to != 0 {
+            let unreachable = decl.sites.iter().any(|&(at, site)| {
+                matches!(site, Site::Call)
+                    && (to.abs_diff(at) >= 2 * WINDOW - 8
+                        || (cfg!(target_arch = "aarch64") && (to | at) & 3 != 0))
+            });
+            if unreachable {
+                return Err(Error::Memory(std::io::Error::other(
+                    "link target is out of reach of a direct call",
+                )));
+            }
+        }
         if decl.cell.swap(to, Ordering::Release) != to {
             rewrite(&mut decl.sites, to).map_err(Error::Memory)?;
         }
@@ -820,9 +832,14 @@ impl Near {
     /// anchor; `None` if no more can be reserved there.
     fn take(&mut self, len: usize) -> Option<*mut u8> {
         let room = (self.chunks.last()).is_some_and(|&(_, size, used)| size - used >= len);
-        if !room && (self.full || self.grow(len).is_none()) {
-            self.full = true;
-            return None;
+        if !room {
+            if len >= 2 * WINDOW {
+                return None;
+            }
+            if self.full || self.grow(len).is_none() {
+                self.full = true;
+                return None;
+            }
         }
         let (start, _, used) = self.chunks.last_mut().expect("a chunk was reserved");
         // Within the chunk: `used + len <= size`.
@@ -837,7 +854,10 @@ impl Near {
     /// then every multiple of `CHUNK` in it from the ends inward, below the
     /// anchor first: the host's `brk` heap grows up from just above its code.
     fn grow(&mut self, len: usize) -> Option<()> {
-        let len = len.next_multiple_of(CHUNK);
+        let len = len.checked_next_multiple_of(CHUNK)?;
+        if len >= 2 * WINDOW || 2 * WINDOW - len < ALIGN {
+            return None;
+        }
         let span = (2 * WINDOW - len) / ALIGN;
         let lowest = self.anchor.saturating_sub(WINDOW).next_multiple_of(ALIGN);
         let mut random = random_seed();
@@ -857,7 +877,9 @@ impl Near {
             };
             let start = ptr as usize;
             if start.abs_diff(self.anchor) <= WINDOW
-                && (start + len).abs_diff(self.anchor) <= WINDOW
+                && start
+                    .checked_add(len)
+                    .is_some_and(|end| end.abs_diff(self.anchor) <= WINDOW)
             {
                 self.chunks.push((ptr, len, 0));
                 return Some(());
@@ -939,10 +961,14 @@ fn rewrite(sites: &mut [(usize, Site)], target: usize) -> std::io::Result<()> {
         // As many as are on pages next to each other.
         let start = first & !(page - 1);
         let (mut end, mut n) = (start, 0);
-        while let Some(&(at, _)) = rest.get(n)
+        let site_len = |site: Site| match site {
+            Site::Call => 4,
+            Site::Test(_) => NOP.len(),
+        };
+        while let Some(&(at, site)) = rest.get(n)
             && at & !(page - 1) <= end
         {
-            end = (at + 5).next_multiple_of(page);
+            end = end.max((at + site_len(site)).next_multiple_of(page));
             n += 1;
         }
         let run;

@@ -225,7 +225,11 @@ impl Asm {
             self.buf[at as usize..at as usize + 4].copy_from_slice(&rel.to_le_bytes());
         }
         for &(at, table, target) in &self.entries {
-            let rel = self.labels[target.0 as usize] as i32 - self.labels[table.0 as usize] as i32;
+            let tbl = self.labels[table.0 as usize];
+            let tgt = self.labels[target.0 as usize];
+            debug_assert_ne!(tbl, UNBOUND, "a jump table entry with an unbound table");
+            debug_assert_ne!(tgt, UNBOUND, "a jump table entry with an unbound target");
+            let rel = tgt as i32 - tbl as i32;
             self.buf[at as usize..at as usize + 4].copy_from_slice(&rel.to_le_bytes());
         }
     }

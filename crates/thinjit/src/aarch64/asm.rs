@@ -417,6 +417,7 @@ impl Asm {
     /// `fccmp dn, dm, #nzcv, on`.
     #[inline]
     pub(crate) fn fccmp(&mut self, dn: Fpr, dm: Fpr, nzcv: u32, on: Cond) {
+        debug_assert!(nzcv < 16);
         let regs = u32::from(dm.0) << 16 | u32::from(dn.0) << 5;
         self.emit(0x1e60_0400 | u32::from(on.0) << 12 | regs | nzcv);
     }
@@ -462,6 +463,7 @@ impl Asm {
 
     #[inline]
     pub(crate) fn orr_imm_raw(&mut self, w64: bool, rd: Gpr, rn: Gpr, n: u8, immr: u8, imms: u8) {
+        debug_assert!((w64 || n == 0) && n < 2 && immr < 64 && imms < 64);
         self.emit(
             sf(w64)
                 | 0x3200_0000
@@ -487,6 +489,11 @@ impl Asm {
         shift: Shift,
         amount: u8,
     ) {
+        debug_assert!(amount < if w64 { 64 } else { 32 });
+        debug_assert!(
+            shift != Shift::Ror || !matches!(base, ADD_SH | SUB_SH | 0x6b00_0000),
+            "ROR is unallocated for ADD/SUB/CMP shifted register"
+        );
         self.emit(
             sf(w64)
                 | base
@@ -534,6 +541,7 @@ impl Asm {
         rn: Gpr,
         (n, immr, imms): (u8, u8, u8),
     ) {
+        debug_assert!((w64 || n == 0) && n < 2 && immr < 64 && imms < 64);
         self.emit(
             sf(w64)
                 | base
@@ -633,6 +641,7 @@ impl Asm {
 
     #[inline]
     pub(crate) fn movz(&mut self, w64: bool, rd: Gpr, imm16: u16, hw: u8) {
+        debug_assert!(hw < if w64 { 4 } else { 2 });
         self.emit(
             sf(w64) | 0x5280_0000 | ((hw as u32) << 21) | ((imm16 as u32) << 5) | rd.0 as u32,
         );
@@ -640,6 +649,7 @@ impl Asm {
 
     #[inline]
     pub(crate) fn movn(&mut self, w64: bool, rd: Gpr, imm16: u16, hw: u8) {
+        debug_assert!(hw < if w64 { 4 } else { 2 });
         self.emit(
             sf(w64) | 0x1280_0000 | ((hw as u32) << 21) | ((imm16 as u32) << 5) | rd.0 as u32,
         );
@@ -647,6 +657,7 @@ impl Asm {
 
     #[inline]
     pub(crate) fn movk(&mut self, w64: bool, rd: Gpr, imm16: u16, hw: u8) {
+        debug_assert!(hw < if w64 { 4 } else { 2 });
         self.emit(
             sf(w64) | 0x7280_0000 | ((hw as u32) << 21) | ((imm16 as u32) << 5) | rd.0 as u32,
         );
@@ -752,10 +763,13 @@ impl Asm {
                 self.sub_imm(true, rd, rd, lo, false);
             }
         } else {
+            debug_assert!(scratch != SP && rn != scratch);
             self.mov_imm64(scratch, offset as u64);
-            // Note: `add_reg` does not accept SP as rn; callers with SP use
-            // frame sizes < 16 MiB which hit the two-step branch above.
-            self.add_reg(true, rd, rn, scratch);
+            // Extended-register `add rd, rn, scratch, uxtx` so `rd`/`rn == 31`
+            // always refers to `SP`, never `XZR`.
+            self.emit(
+                0x8b20_6000 | ((scratch.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32,
+            );
         }
     }
 
@@ -847,6 +861,8 @@ impl Asm {
 
     #[inline]
     pub(crate) fn ubfm(&mut self, w64: bool, rd: Gpr, rn: Gpr, immr: u8, imms: u8) {
+        let limit = if w64 { 64 } else { 32 };
+        debug_assert!(immr < limit && imms < limit);
         let n = if w64 { 1 << 22 } else { 0 };
         self.emit(
             sf(w64)
@@ -861,6 +877,8 @@ impl Asm {
 
     #[inline]
     pub(crate) fn sbfm(&mut self, w64: bool, rd: Gpr, rn: Gpr, immr: u8, imms: u8) {
+        let limit = if w64 { 64 } else { 32 };
+        debug_assert!(immr < limit && imms < limit);
         let n = if w64 { 1 << 22 } else { 0 };
         self.emit(
             sf(w64)
@@ -1033,7 +1051,7 @@ impl Asm {
     /// `ldp rt1, rt2, [rn], #offset` (64-bit, post-indexed, `offset` multiple of 8 in -512..=504).
     #[inline]
     pub(crate) fn ldp_post(&mut self, rt1: Gpr, rt2: Gpr, rn: Gpr, offset: i32) {
-        debug_assert!(offset % 8 == 0 && (-512..=504).contains(&offset));
+        debug_assert!(rt1 != rt2 && offset % 8 == 0 && (-512..=504).contains(&offset));
         let imm7 = ((offset / 8) as u32) & 0x7f;
         self.emit(
             0xa8c0_0000
@@ -1061,7 +1079,7 @@ impl Asm {
     /// `ldp rt1, rt2, [rn, #offset]` (64-bit, signed offset multiple of 8 in -512..=504).
     #[inline]
     pub(crate) fn ldp_off(&mut self, rt1: Gpr, rt2: Gpr, rn: Gpr, offset: i32) {
-        debug_assert!(offset % 8 == 0 && (-512..=504).contains(&offset));
+        debug_assert!(rt1 != rt2 && offset % 8 == 0 && (-512..=504).contains(&offset));
         let imm7 = ((offset / 8) as u32) & 0x7f;
         self.emit(
             0xa940_0000
@@ -1091,7 +1109,7 @@ impl Asm {
     /// `ldp dt1, dt2, [rn, #offset]` (signed offset multiple of 8 in -512..=504).
     #[inline]
     pub(crate) fn fldp_off(&mut self, dt1: Fpr, dt2: Fpr, rn: Gpr, offset: i32) {
-        debug_assert!(offset % 8 == 0 && (-512..=504).contains(&offset));
+        debug_assert!(dt1 != dt2 && offset % 8 == 0 && (-512..=504).contains(&offset));
         let imm7 = ((offset / 8) as u32) & 0x7f;
         self.emit(
             0x6d40_0000
@@ -1246,6 +1264,7 @@ impl Asm {
 
     #[inline]
     pub(crate) fn stlxr(&mut self, size: Size, rs: Gpr, rt: Gpr, rn: Gpr) {
+        debug_assert!(rs != rt && rs != rn);
         self.emit(
             ((size as u32) << 30)
                 | 0x0800_fc00
@@ -1305,6 +1324,7 @@ impl Asm {
     /// `tbz rt, #bit, target` (`clear`), or `tbnz`.
     #[inline]
     pub(crate) fn tbz(&mut self, rt: Gpr, bit: u8, clear: bool, target: Label) {
+        debug_assert!(bit < 64);
         self.fixups.push(Fixup {
             at: self.pos(),
             target,
@@ -1318,14 +1338,7 @@ impl Asm {
     /// `ccmp rn, #imm5, #nzcv, cc`: if `cc` holds, compares; else the flags
     /// are `nzcv`.
     pub(crate) fn ccmp_imm(&mut self, w64: bool, rn: Gpr, imm5: u32, nzcv: u32, cc: Cond) {
-        self.emit(
-            sf(w64)
-                | 0x7a40_0800
-                | imm5 << 16
-                | u32::from(cc.0) << 12
-                | u32::from(rn.0) << 5
-                | nzcv,
-        );
+        self.cond_compare(0x7a40_0800, w64, rn, imm5, nzcv, cc);
     }
 
     /// Short backward `cbnz` with a known negative word offset (for LL/SC loops).
@@ -1382,6 +1395,7 @@ impl Asm {
 
     /// Pads with `nop` up to a multiple of `to` bytes.
     pub(crate) fn align_code(&mut self, to: u32) {
+        debug_assert!(to > 0 && to.is_multiple_of(4));
         while !self.pos().is_multiple_of(to) {
             self.nop();
         }

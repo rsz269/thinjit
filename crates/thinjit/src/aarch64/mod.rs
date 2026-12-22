@@ -2577,6 +2577,8 @@ impl Codegen {
     /// `live_after`), so that calls keep only those.
     fn var_liveness(&mut self, func: &Function) {
         if self.var_slots.is_empty() {
+            self.var_live_in.clear();
+            self.live_after.clear();
             return;
         }
         self.var_index.clear();
@@ -3194,9 +3196,9 @@ impl Codegen {
 
     fn layout_frame(&mut self, func: &Function) -> Result<(), Error> {
         // The frame slot comes first.
-        let mut size = i64::from(func.frame_slot_size());
+        let mut size = func.frame_slot_size();
         let check = |s: i64| -> Result<(), Error> {
-            // Keep frame < 16 MiB so `add_offset` on SP always works without scratch.
+            // Keep frame < 16 MiB so `add_offset` on SP stays in two immediate instructions.
             if s > 0x00ff_f000 {
                 Err(Error::Unsupported(
                     "stack frame larger than 16 MiB is not supported yet".into(),
@@ -3205,13 +3207,14 @@ impl Codegen {
                 Ok(())
             }
         };
+        check(size)?;
 
         // 1. User stack slots.
         self.slot_disp.clear();
         for n in 0..func.num_stack_slots() {
             let slot = StackSlot::new(n);
             if func.frame_slot == Some(slot) {
-                self.slot_disp.push(-func.frame_slot_size());
+                self.slot_disp.push(-(func.frame_slot_size() as i32));
                 continue;
             }
             let bytes = (i64::from(func.stack_slot_size(slot)) + 7) & !7;
@@ -3471,6 +3474,7 @@ impl Codegen {
     fn store_gpr(&mut self, v: Value, src: Gpr) {
         if let Some(r) = self.gpr_of(v) {
             self.asm.mov_reg(true, r, src);
+            self.kept_regs &= !(1 << r.0);
         } else {
             self.spill_gpr(v, src);
         }
@@ -3559,8 +3563,18 @@ impl Codegen {
     ) -> (Gpr, Option<(Gpr, bool)>, i32) {
         match self.fold[inst.index()] {
             Fold::Slot(ss, o) => {
-                let (base, off) = self.frame_at(self.slot_disp[ss.index()] + o);
-                (base, None, off)
+                let disp = i64::from(self.slot_disp[ss.index()]) + i64::from(o);
+                let (base, off) = match self.no_fp {
+                    true => (SP, i64::from(self.frame) + i64::from(self.pushed) + disp),
+                    false => (FP, disp),
+                };
+                match i32::try_from(off) {
+                    Ok(off) => (base, None, off),
+                    Err(_) => {
+                        self.asm.add_offset(SCRATCH0, base, off, scratch);
+                        (SCRATCH0, None, 0)
+                    }
+                }
             }
             Fold::Reg(x, off) => (self.load_gpr(x, SCRATCH0), None, off),
             Fold::Index(x, y, scaled) => {
@@ -4064,8 +4078,8 @@ impl Codegen {
                         None => self.asm.str_off(type_size(access), rv, base, off, SCRATCH2),
                     }
                 } else {
-                    let (base, index, off) = self.mem_addr(inst, addr, offset, SCRATCH1);
                     let fv = self.load_fpr(value, FSCRATCH0);
+                    let (base, index, off) = self.mem_addr(inst, addr, offset, SCRATCH1);
                     match index {
                         Some((ri, scaled)) => self.asm.fstr_reg(fv, base, ri, scaled),
                         None => self.asm.fstr_off(fv, base, off, SCRATCH1),
@@ -4141,6 +4155,8 @@ impl Codegen {
                     && then_dest.args.is_empty()
                     && else_dest.args.is_empty()
                 {
+                    let stale = std::mem::take(&mut self.pins_stale);
+                    self.load_pins(stale);
                     self.link_tests.push((self.asm.pos(), id));
                     self.asm.b(self.goto[else_dest.block.index()]);
                     if next_block != Some(self.goto_block[then_dest.block.index()]) {
@@ -4465,11 +4481,13 @@ impl Codegen {
                         for (k, t) in jt.targets.iter().enumerate() {
                             if let Some(l) = stubs[k] {
                                 self.asm.bind(l);
+                                self.kept_regs = 0;
                                 self.emit_edge(func, t.block, t.args, None);
                             }
                         }
                         self.asm.bind(def_stub);
                     }
+                    self.kept_regs = 0;
                     self.emit_edge(func, jt.default.block, jt.default.args, next_block);
                 } else {
                     if len < 4096 {
@@ -4509,10 +4527,12 @@ impl Codegen {
 
                     for (sl, blk, args) in stubs {
                         self.asm.bind(sl);
+                        self.kept_regs = 0;
                         self.emit_edge(func, blk, args, None);
                     }
 
                     self.asm.bind(def_stub);
+                    self.kept_regs = 0;
                     self.emit_edge(func, jt.default.block, jt.default.args, next_block);
                 }
             }
@@ -5273,7 +5293,23 @@ impl Codegen {
             ConvertOp::FcvtToSint => {
                 let fx = self.load_fpr(x, FSCRATCH0);
                 let d = self.dst_gpr(res);
-                self.asm.fcvtzs(to == Type::I64, d, fx);
+                let w64 = to == Type::I64;
+                self.asm.fcvtzs(w64, d, fx);
+                if matches!(to, Type::I32 | Type::I64) {
+                    // Match `ir.rs` (x86's `cvttsd2si`): NaN and values `>= 2^(bits-1)`
+                    // yield `MIN`, whereas `fcvtzs` yields `0` or `MAX`.
+                    // `fcmp fx, 2^(bits-1)` sets `MI` iff `fx < 2^(bits-1)` (ordered).
+                    let limit_top = if w64 { 0x43e0 } else { 0x41e0 };
+                    self.asm.movz(true, SCRATCH1, limit_top, 3);
+                    self.asm.fmov_from_gpr(FSCRATCH1, SCRATCH1);
+                    self.asm.fcmp(fx, FSCRATCH1);
+                    if w64 {
+                        self.asm.movz(true, SCRATCH1, 0x8000, 3);
+                    } else {
+                        self.asm.movz(false, SCRATCH1, 0x8000, 1);
+                    }
+                    self.asm.csel(w64, d, d, SCRATCH1, Cond::MI);
+                }
                 self.finish_gpr(res, d);
             }
             ConvertOp::Bitcast => {
@@ -5585,6 +5621,7 @@ impl Codegen {
         }
         if rest > 0 {
             self.asm.sub_imm(true, SP, SP, rest, false);
+            self.asm.str_off(Size::S64, XZR, SP, 0, SCRATCH0);
         }
     }
 
@@ -5743,6 +5780,7 @@ impl Codegen {
     /// unknown, and all other registers clobbered.
     fn emit_pads(&mut self, func: &Function) {
         for k in 0..self.pads.len() {
+            self.kept_regs = 0;
             let (dests, loc) = self.pads[k];
             let pad = func.try_dests(dests).pad;
             let at = self.asm.pos();
@@ -5823,7 +5861,10 @@ impl Codegen {
                     if func.value_type(d).is_int() {
                         match self.gpr_of(d) {
                             _ if tmp => self.store_gpr(d, SCRATCH2),
-                            Some(g) => self.load_gpr_into(s, g),
+                            Some(g) => {
+                                self.load_gpr_into(s, g);
+                                self.kept_regs &= !(1 << g.0);
+                            }
                             None => {
                                 let r = self.src_gpr(s, SCRATCH0);
                                 self.store_gpr(d, r);
@@ -5931,7 +5972,6 @@ fn keeps_flags(inst: &InstData) -> bool {
         InstData::Iconst { .. }
         | InstData::F64const { .. }
         | InstData::Unary { .. }
-        | InstData::Convert { .. }
         | InstData::Load { .. }
         | InstData::Store { .. }
         | InstData::StackAddr { .. }
@@ -5940,6 +5980,7 @@ fn keeps_flags(inst: &InstData) -> bool {
         | InstData::IsLinked { .. }
         | InstData::GetFramePointer
         | InstData::GetStackPointer => true,
+        InstData::Convert { op, .. } => op != ConvertOp::FcvtToSint,
         InstData::Binary { op, .. } => !matches!(
             op,
             BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem

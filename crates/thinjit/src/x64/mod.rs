@@ -649,7 +649,7 @@ impl Codegen {
             if i > 0
                 && let Some((_, sig)) = func.entries().iter().find(|e| e.0 == block)
             {
-                (self.avail, self.flags) = (None, None);
+                (self.avail, self.rax, self.only_rax, self.flags) = (None, None, None, None);
                 // The prologue is listed with the block's first instruction.
                 let first = func.block_insts(block).first();
                 let loc = first.map_or(SourceLoc::default(), |&i| func.srcloc(i));
@@ -671,7 +671,7 @@ impl Codegen {
             };
             let pad = func.try_dests(dests).pad;
             self.starts.push((self.asm.pos() as u32, func.srcloc(inst)));
-            self.avail = None;
+            (self.avail, self.rax, self.only_rax) = (None, None, None);
             self.asm.bind(label);
             self.asm.lea(true, RSP, mem(RBP, -self.frame));
             if self.pinned_saved {
@@ -1205,15 +1205,24 @@ impl Codegen {
             if self.no_code[insts[0].index()] || x == y || self.konst[x.index()].is_some() {
                 continue;
             }
-            let next = insts[1..].iter().find(|i| !self.no_code[i.index()]);
-            let in_flags = next.is_some_and(|&i| match *f.inst(i) {
-                InstData::Brif { cond, .. } => cond == r,
-                InstData::Select { cond, .. } => cond == r,
-                InstData::Icmp {
-                    cc: IntCC::Eq | IntCC::Ne,
-                    args: [t, z],
-                } => t == r && self.konst[z.index()] == Some(0),
-                _ => false,
+            let next = insts[1..]
+                .iter()
+                .enumerate()
+                .find(|(_, i)| !self.no_code[i.index()]);
+            let in_flags = next.is_some_and(|(j, &i)| {
+                let next_ord = self.block_start[b.index()] + k + 2 + j as u32;
+                let Span { home, last, .. } = self.span[r.index()];
+                home < SHARED
+                    && last == next_ord
+                    && match *f.inst(i) {
+                        InstData::Brif { cond, .. } => cond == r,
+                        InstData::Select { cond, .. } => cond == r,
+                        InstData::Icmp {
+                            cc: IntCC::Eq | IntCC::Ne,
+                            args: [t, z],
+                        } => t == r && self.konst[z.index()] == Some(0),
+                        _ => false,
+                    }
             });
             let y = if op == BinaryOp::Band && in_flags && self.span[r.index()].uses == 1 {
                 high_bit(f, y).is_some().then_some(y)
@@ -2032,7 +2041,7 @@ impl Codegen {
     /// every register clobbered. Slots are given by a second scan over the
     /// values left without a register, each slot reused once its interval
     /// ends. Gives the size of the slots' area.
-    fn place_values(&mut self, f: &Function) -> i32 {
+    fn place_values(&mut self, f: &Function) -> i64 {
         let n = f.num_values();
         refill(&mut self.disp, n, 0);
         refill(&mut self.reg, n, NO_REG);
@@ -2428,8 +2437,8 @@ impl Codegen {
         ends.clear();
         let mut free = std::mem::take(&mut self.free);
         free.clear();
-        // (The frame slot comes first.)
-        let mut slots = f.frame_slot_size() / 8;
+        // (The frame slot comes first; `layout_frame` checked it fits in `i32`.)
+        let mut slots = (f.frame_slot_size() / 8) as i32;
         for &v in &unplaced {
             let v = v as usize;
             let Span { lo, hi, .. } = self.span[v];
@@ -2444,7 +2453,7 @@ impl Codegen {
                 slots
             });
             ends.push(std::cmp::Reverse((hi, k)));
-            self.disp[v] = -8 * k;
+            self.disp[v] = (-8i32).wrapping_mul(k);
         }
         self.ends = ends;
         self.free = free;
@@ -2466,7 +2475,7 @@ impl Codegen {
         self.saved.clear();
         self.saved
             .extend((2..7).filter(|r| used & (1 << r) != 0).map(|r| REGS[r]));
-        8 * slots
+        8 * i64::from(slots)
     }
 
     /// Whether `v` is actually live strictly after any call in `self.calls[first_call..]`
@@ -2585,12 +2594,19 @@ impl Codegen {
         live
     }
 
-    /// Whether `inst` reads `v`, as an operand or in place of memory
-    /// (`fwd_load`).
+    /// Whether `inst` reads `v`, as an operand, through a folded address
+    /// (`fold_addrs`), or in place of memory (`fwd_load`).
     #[inline(never)]
     fn reads(&self, f: &Function, inst: Inst, v: Value) -> bool {
         let mut reads = self.forwarded(inst) == Some(v);
-        for_each_operand(f, inst, |x| reads |= x == v);
+        match f.inst(inst) {
+            InstData::Load { .. } | InstData::Store { .. } => {
+                for_each_operand(f, inst, |x| {
+                    self.each_read(f, x, 2, &mut |y| reads |= y == v);
+                });
+            }
+            _ => for_each_operand(f, inst, |x| reads |= x == v),
+        }
         reads
     }
 
@@ -3537,8 +3553,6 @@ impl Codegen {
 
     /// Places the stack slots and the scratch area after the value slots.
     fn layout_frame(&mut self, func: &Function) -> Result<(), Error> {
-        self.choose_var_regs(func);
-        let mut size = i64::from(self.place_values(func));
         let max_frame = i64::from(i32::MAX) - 16;
         let check = |size: i64| -> Result<(), Error> {
             if size > max_frame {
@@ -3550,11 +3564,15 @@ impl Codegen {
                 Ok(())
             }
         };
+        check(func.frame_slot_size())?;
+        self.choose_var_regs(func);
+        let mut size = self.place_values(func);
+        check(size)?;
         self.slot_disp.clear();
         for n in 0..func.num_stack_slots() {
             let slot = StackSlot::new(n);
             if func.frame_slot == Some(slot) {
-                self.slot_disp.push(-func.frame_slot_size());
+                self.slot_disp.push(-(func.frame_slot_size() as i32));
                 continue;
             }
             let bytes = (i64::from(func.stack_slot_size(slot)) + 7) & !7;
@@ -3941,13 +3959,14 @@ impl Codegen {
                     return Ok(());
                 }
                 let m = if let Some((slot, off)) = stack_addr_fold(f, addr, offset) {
-                    frame_at!(self, self.slot_disp[slot.index()] + off)
+                    self.slot_mem(slot, off)
                 } else {
                     match self.folded_addr(f, addr, offset) {
                         FoldedAddr::Base(base, disp) => mem(self.reg_for(base, RCX), disp),
                         FoldedAddr::Sib(base, idx, scale, disp) => {
                             let b = self.reg_for(base, RCX);
                             let i = self.reg_for(idx, RDX);
+                            let (b, i) = self.sib_regs(b, i, scale);
                             if let Some(x) = self.xreg_of(result()) {
                                 self.asm.movsd_load_sib(x, b, i, scale, disp);
                                 self.rax = self.avail;
@@ -4001,7 +4020,7 @@ impl Codegen {
             } => {
                 (self.flags, self.zero_flags) = (flags, zero_flags);
                 if let Some((slot, off)) = stack_addr_fold(f, addr, offset) {
-                    let m = frame_at!(self, self.slot_disp[slot.index()] + off);
+                    let m = self.slot_mem(slot, off);
                     if let Some(x) = self.xreg_of(value) {
                         self.asm.movsd_store(m, x);
                         self.rax = self.avail;
@@ -4047,6 +4066,7 @@ impl Codegen {
                         if let Some(x) = self.xreg_of(value) {
                             let b = self.reg_for(base, RCX);
                             let i = self.reg_for(idx, RDX);
+                            let (b, i) = self.sib_regs(b, i, scale);
                             self.asm.movsd_store_sib(b, i, scale, disp, x);
                             self.rax = self.avail;
                             return Ok(());
@@ -4067,6 +4087,7 @@ impl Codegen {
                         } else {
                             self.reg_for(idx, RDX)
                         };
+                        let (b, i) = self.sib_regs(b, i, scale);
                         if let Some(c) = k {
                             self.asm
                                 .mov_imm_sized_sib(size_of(access), b, i, scale, disp, c);
@@ -4328,6 +4349,7 @@ impl Codegen {
                 self.block_args(f, dest);
                 if let Some(head) = self.small_head(f, dest.block) {
                     self.rax = None;
+                    self.slot_xmms = 0;
                     return self.block_code(f, head, next, out);
                 }
                 if Some(self.goto[dest.block.index()]) != next {
@@ -4541,15 +4563,18 @@ impl Codegen {
                         self.asm.lea(w, d, mem(xr, c));
                     }
                     // `lea d, [x + y]`: 3-operand add of two registers without a move.
+                    // (`RSP` cannot be a SIB index: put it in `base`, or fall back if both are `RSP`.)
                     (BinaryOp::Iadd, None, Some(xr), Some(yr))
                         if d != RAX
                             && d != xr
                             && d != yr
+                            && !(xr == RSP && yr == RSP)
                             && self.konst[x.index()].is_none()
                             && self.avail != Some(x)
                             && self.avail != Some(y) =>
                     {
-                        self.asm.lea_sib(w, d, xr, yr, 0, 0);
+                        let (b, i) = if yr == RSP { (yr, xr) } else { (xr, yr) };
+                        self.asm.lea_sib(w, d, b, i, 0, 0);
                     }
                     _ => {
                         self.ld(d, x);
@@ -4584,7 +4609,9 @@ impl Codegen {
                 if let Some(c) = self.konst[y.index()]
                     && self.konst[x.index()].is_none()
                 {
-                    let xr = self.reg_of(x).filter(|_| self.avail != Some(x));
+                    let xr = self
+                        .reg_of(x)
+                        .filter(|&g| g != RSP && self.avail != Some(x));
                     match c {
                         0 => self.asm.alu(false, Alu::Xor, d, d),
                         1 => self.ld(d, x),
@@ -4819,12 +4846,26 @@ impl Codegen {
         };
         self.ld_ext(size, signed, RAX, x);
         let a = &mut self.asm;
-        if signed {
-            a.sign_extend_rax(w);
-        } else {
+        if signed && q.is_none() && ty.bits() >= 32 {
+            // `srem(INT_MIN, -1)` is 0 and must not trap with `#DE`.
+            let do_div = a.new_label();
+            let done = a.new_label();
+            a.alu_imm(w, Alu::Cmp, divisor, -1);
+            a.jcc(Cond::NE, do_div);
             a.alu(false, Alu::Xor, RDX, RDX);
+            a.jmp(done);
+            a.bind(do_div);
+            a.sign_extend_rax(w);
+            a.div(w, true, divisor);
+            a.bind(done);
+        } else {
+            if signed {
+                a.sign_extend_rax(w);
+            } else {
+                a.alu(false, Alu::Xor, RDX, RDX);
+            }
+            a.div(w, signed, divisor);
         }
-        a.div(w, signed, divisor);
         self.def_quotient_remainder(f, ty, q, rem, self.q_first);
     }
 
@@ -5743,6 +5784,36 @@ impl Codegen {
             }
         }
     }
+    /// `[rbp/rsp + slot_disp + off]`, falling back to `lea rcx, [rsp + slot]`
+    /// and `[rcx + off]` if `frame + slot_disp + off` overflows `i32`.
+    fn slot_mem(&mut self, slot: StackSlot, off: i32) -> Mem {
+        let base_disp = self.slot_disp[slot.index()];
+        if let Some(disp) = base_disp.checked_add(off) {
+            if !self.no_rbp {
+                return mem(RBP, disp);
+            }
+            if let Some(sp_disp) = self.frame.checked_add(disp) {
+                return mem(RSP, sp_disp);
+            }
+        }
+        self.asm.lea(true, RCX, frame_at!(self, base_disp));
+        mem(RCX, off)
+    }
+
+    /// Ensures `index != RSP` for x86-64 SIB encoding (where `index == 4`
+    /// means no index): swaps `(base, index)` for `scale == 0`, otherwise
+    /// copies `RSP` into `RDX` (which `rdx_clobbers` keeps free here).
+    fn sib_regs(&mut self, base: Gpr, index: Gpr, scale: u8) -> (Gpr, Gpr) {
+        if index != RSP {
+            return (base, index);
+        }
+        if scale == 0 && base != RSP {
+            return (index, base);
+        }
+        self.asm.mov_load(Size::S64, RDX, RSP);
+        (base, RDX)
+    }
+
     /// How a `Load`/`Store` addresses memory, after `fold_addrs`.
     fn folded_addr(&self, f: &Function, addr: Value, offset: i32) -> FoldedAddr {
         if self.konst[addr.index()].is_some() {
