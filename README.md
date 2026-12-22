@@ -93,4 +93,6 @@ cargo run --release -p thinjit-ref --bin compare        # compile time, code siz
 
 [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 
+Division by constants (`crates/thinjit/src/divide.rs`) is partly derived from [libdivide](https://libdivide.com), used under the zlib License. Its notice is in that file.
+
 Unless you state otherwise, any contribution you submit for inclusion in thinjit, as defined in the Apache-2.0 license, is licensed as above, without any additional terms or conditions.

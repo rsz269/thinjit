@@ -1,8 +1,31 @@
 //! Division by a constant without `div`: shifts for powers of two, otherwise
 //! a multiply by a "magic" number and shifts (Granlund and Montgomery, 1994).
-//! The numbers are computed as libdivide computes them. Each kind is checked
-//! against Rust's division in the tests below, through a model of the code
-//! `binary` emits for it.
+//! Each kind is checked against Rust's division in the tests below, through a
+//! model of the code `binary` emits for it.
+//!
+//! `signed` and `unsigned` are derived from libdivide
+//! (<https://libdivide.com>): `libdivide_internal_s32_gen`, `_s64_gen`,
+//! `_u32_gen` and `_u64_gen`, rewritten in Rust and altered. This is not the
+//! original software. libdivide is used here under the zlib License:
+//!
+//! > Copyright (C) 2010 - 2019 ridiculous_fish, <libdivide@ridiculousfish.com>
+//! > Copyright (C) 2016 - 2019 Kim Walisch, <kim.walisch@gmail.com>
+//! >
+//! > This software is provided 'as-is', without any express or implied
+//! > warranty.  In no event will the authors be held liable for any damages
+//! > arising from the use of this software.
+//! >
+//! > Permission is granted to anyone to use this software for any purpose,
+//! > including commercial applications, and to alter it and redistribute it
+//! > freely, subject to the following restrictions:
+//! >
+//! > 1. The origin of this software must not be misrepresented; you must not
+//! >    claim that you wrote the original software. If you use this software
+//! >    in a product, an acknowledgment in the product documentation would be
+//! >    appreciated but is not required.
+//! > 2. Altered source versions must be plainly marked as such, and must not be
+//! >    misrepresented as being the original software.
+//! > 3. This notice may not be removed or altered from any source distribution.
 
 /// How to divide by a signed constant `d` of `bits` (32 or 64) bits.
 #[derive(Clone, Copy, Debug, PartialEq)]
