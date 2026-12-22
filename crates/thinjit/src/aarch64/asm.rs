@@ -1716,4 +1716,18 @@ mod tests {
             }
         }
     }
+
+    /// `add_offset` with `rn == SP` and `|offset| >= 16 MiB` must use an
+    /// extended-register `add` where `rn = 31` means `SP`, not shifted-register
+    /// `add_reg` where `rn = 31` means `XZR`.
+    #[test]
+    fn add_offset_large_from_sp_preserves_sp() {
+        let mut a = Asm::default();
+        a.add_offset(X17, SP, 20_000_000, X17);
+        let mut out = Vec::new();
+        a.finish_into(&mut out).unwrap();
+        let last = u32::from_le_bytes(out[out.len() - 4..].try_into().unwrap());
+        // `add x17, sp, x17, uxtx` (0x8b31_63f1), not `add x17, xzr, x17` (0x8b11_03f1).
+        assert_eq!((20_000_000i64, last), (20_000_000i64, 0x8b31_63f1));
+    }
 }

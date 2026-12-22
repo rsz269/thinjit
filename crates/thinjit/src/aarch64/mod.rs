@@ -6085,3 +6085,22 @@ fn for_each_target_block(func: &Function, inst: Inst, mut f: impl FnMut(Block)) 
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// When a Windows ARM64 stack frame has a trailing partial page
+    /// (`frame % 4096 != 0`), `probe_stack` must probe `[sp]` after the final
+    /// `sub sp, sp, #rest` so `sp` does not cross into an unprobed guard page.
+    #[test]
+    fn probe_stack_probes_trailing_partial_page() {
+        let mut cg = Codegen::new();
+        cg.probe_stack(4096 + 64);
+        let mut out = Vec::new();
+        cg.asm.finish_into(&mut out).unwrap();
+        let last = u32::from_le_bytes(out[out.len() - 4..].try_into().unwrap());
+        // `str xzr, [sp]` = 0xf900_03ff
+        assert_eq!((4096 + 64, last), (4096 + 64, 0xf900_03ff));
+    }
+}

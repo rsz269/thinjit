@@ -837,4 +837,27 @@ mod tests {
         let err = verify(&func).unwrap_err();
         assert!(err.contains("v99 does not exist"), "{err}");
     }
+
+    /// A secondary entry shares the primary entry's pinned parameter value, so
+    /// its signature must give that parameter the exact same type, not merely
+    /// any integer type.
+    #[test]
+    fn secondary_entry_pinned_param_type_must_match_function() {
+        let mut func = Function::new("f", Signature::new(&[Type::I64], &[Type::I64]));
+        let mut b = FunctionBuilder::new(&mut func);
+        b.pin_param(0);
+        let e0 = b.create_block();
+        b.append_block_params_for_function_params(e0);
+        let pinned = b.block_params(e0)[0];
+        let e1 = b.create_entry_block(Signature::new(&[Type::I8], &[Type::I64]));
+        b.switch_to_block(e0);
+        b.ins().return_(&[pinned]);
+        b.switch_to_block(e1);
+        b.ins().return_(&[pinned]);
+        b.finalize();
+        assert_eq!(
+            (Type::I64, Type::I8, verify(&func).is_err()),
+            (Type::I64, Type::I8, true)
+        );
+    }
 }

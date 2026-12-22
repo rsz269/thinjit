@@ -1074,3 +1074,96 @@ fn flush_icache(ptr: *const u8, len: usize) {
     // SAFETY: `[ptr, ptr + len)` is a valid mapping just created by `Region::new`.
     unsafe { sys_icache_invalidate(ptr.cast(), len) };
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Function, FunctionBuilder, Signature, Type};
+
+    /// A 4-byte link site at the very end of a page (`page - 4`) must not
+    /// `mprotect` the following page (`(at + 5).next_multiple_of(page)`).
+    #[cfg(unix)]
+    #[test]
+    fn rewrite_at_end_of_page_does_not_touch_next_page() {
+        let page = page_size();
+        // SAFETY: anonymous private mapping of two pages, then unmapping the
+        // second page so it is guaranteed unmapped right after the first.
+        let ptr = unsafe {
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                2 * page,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(p, libc::MAP_FAILED);
+            assert_eq!(libc::munmap(p.cast::<u8>().add(page).cast(), page), 0);
+            assert_eq!(
+                libc::mprotect(p, page, libc::PROT_READ | libc::PROT_EXEC),
+                0
+            );
+            p.cast::<u8>()
+        };
+        let at = ptr as usize + page - 4;
+        let mut sites = [(at, Site::Call)];
+        let res = rewrite(&mut sites, ptr as usize);
+        // SAFETY: unmapping the single page that remains mapped.
+        unsafe { libc::munmap(ptr.cast(), page) };
+        assert_eq!((page, res.is_ok()), (page, true));
+    }
+
+    /// Requesting `>= 2 * WINDOW` bytes from `Near::grow` must return `None`
+    /// instead of dividing by zero (`span == 0`) or underflowing.
+    #[test]
+    fn near_grow_oversized_request_returns_none() {
+        let mut near = Near {
+            anchor: 0x0001_0000_0000,
+            chunks: Vec::new(),
+            full: false,
+        };
+        assert_eq!((2 * WINDOW, near.grow(2 * WINDOW)), (2 * WINDOW, None));
+        assert_eq!(
+            (2 * WINDOW + CHUNK, near.grow(2 * WINDOW + CHUNK)),
+            (2 * WINDOW + CHUNK, None)
+        );
+    }
+
+    /// `set_link` must reject a finalized target whose address is out of reach
+    /// of a direct `Site::Call` instead of silently truncating the branch offset.
+    #[test]
+    fn set_link_rejects_out_of_reach_target() {
+        extern "C" fn anchor() {}
+        let mut m = Module::with_code_near(anchor as *const () as *const u8);
+        if m.near.is_none() {
+            return;
+        }
+        let sig = Signature::new(&[], &[Type::I64]);
+        let link = m.declare_link("link", sig.clone());
+        let caller = m.declare_function("caller", sig.clone());
+        let target = m.declare_function("target", sig.clone());
+        let mut func = Function::new("caller", sig.clone());
+        let mut b = FunctionBuilder::new(&mut func);
+        let e = b.create_block();
+        b.switch_to_block(e);
+        let fref = b.import_function(link, sig);
+        let c = b.ins().call(fref, &[]);
+        let r = b.inst_results(c)[0];
+        b.ins().return_(&[r]);
+        b.finalize();
+        m.define_function(caller, &func).unwrap();
+        m.finalize().unwrap();
+        assert!(!m.decls[link.index()].sites.is_empty());
+        let site_at = m.decls[link.index()].sites[0].0;
+        // Simulate `target` finalized in an out-of-window `Region` beyond `2 * WINDOW`.
+        let far_target = site_at.wrapping_add(4 * WINDOW) & !0xf;
+        m.decls[target.index()]
+            .cell
+            .store(far_target, Ordering::Release);
+        let got = m.set_link(link, Some(target));
+        assert_eq!(
+            (site_at, far_target, got.is_err()),
+            (site_at, far_target, true)
+        );
+    }
+}
