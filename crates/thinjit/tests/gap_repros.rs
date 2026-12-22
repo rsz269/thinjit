@@ -437,44 +437,6 @@ mod x64 {
             unsafe { std::mem::transmute(p.add(entries[0] as usize)) };
         assert_eq!((5, f(5)), (5, 1005));
     }
-
-    #[inline(never)]
-    extern "C" fn take_i8(x: i8) -> i64 {
-        std::hint::black_box(());
-        x as i64
-    }
-    #[inline(never)]
-    extern "C" fn take_u16(x: u16) -> i64 {
-        x as i64
-    }
-
-    /// Narrow arguments to C functions: their upper bits.
-    #[test]
-    #[ignore = "gap audit 2.5: narrow arguments to C functions are not extended (seen in release builds)"]
-    fn narrow_arguments_to_c() {
-        let mut m = Module::new();
-        let s8 = Signature::new(&[I8], &[I64]);
-        let s16 = Signature::new(&[I16], &[I64]);
-        let h8 = m.declare_extern("h8", s8.clone(), take_i8 as *const () as *const u8);
-        let h16 = m.declare_extern("h16", s16.clone(), take_u16 as *const () as *const u8);
-        let (p, _) = build(&mut m, Signature::new(&[I64], &[I64]), |b, p| {
-            let x = b.ins().ireduce(I8, p[0]);
-            let y = b.ins().ireduce(I16, p[0]);
-            let h8 = b.import_function(h8, s8);
-            let h16 = b.import_function(h16, s16);
-            let c = b.ins().call(h8, &[x]);
-            let r = b.inst_results(c)[0];
-            let c = b.ins().call(h16, &[y]);
-            let q = b.inst_results(c)[0];
-            let q = b.ins().imul_imm(q, 1000);
-            let s = b.ins().iadd(r, q);
-            b.ins().return_(&[s]);
-        });
-        // SAFETY: a function of that signature.
-        let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(p) };
-        let x = 0x12345i64;
-        assert_eq!((x, f(x)), (x, x as i8 as i64 + (x as u16 as i64) * 1000));
-    }
 }
 
 // =========================================================================

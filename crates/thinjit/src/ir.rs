@@ -219,6 +219,11 @@ impl CallConv {
 }
 
 /// The types of a function's parameters and results, and its calling convention.
+///
+/// An `i8` or `i16` argument is passed with unspecified upper bits, but C
+/// compilers expect the caller to have extended it to 32 bits. The signature
+/// does not say whether it is signed, so the front end must do it: `uextend` or
+/// `sextend` it, and declare the parameter `i32` (or `i64`).
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Signature {
     pub params: Vec<Type>,

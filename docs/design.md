@@ -27,6 +27,8 @@ SSA with block parameters, as in Cranelift.
 
 **SSA, not mutable registers** (decided 2026-12-08). The front end passes values between blocks as block arguments, and thinjit builds no SSA. The host's emitter was written against Cranelift's builder, so a close IR made the port cheap. A register allocator needs each value's one definition and its last use, which SSA gives without a dataflow pass.
 
+**Narrow arguments of C functions** are the front end's to extend. An `i8` or `i16` argument is passed with unspecified upper bits, while code that rustc and clang compile expects them extended to 32 bits. A `Signature` does not say signed or unsigned, so thinjit cannot choose. Extend the value (`uextend`, `sextend`) and declare the parameter `i32` or `i64`.
+
 **Variables** (`declare_var`, `def_var`, `use_var`) have the names and meaning of `cranelift_frontend`, but are stack slots: `declare_var` makes a zeroed 8-byte slot, `def_var` stores to it and `use_var` loads from it. There is no SSA construction and no sealing (`seal_block` does not exist). The most used variables live in registers for the whole function (below), which gives most of what SSA construction would, at no compile time. Real SSA construction behind the same names stays possible if a front end needs it.
 
 **Rounding.** `trunc` (toward zero), `nearest` (halves to even), `floor` and `ceil` keep infinities, NaNs and the sign of zero, and leave values of 2^52 or more alone. On x86-64 each is one SSE4.1 `roundsd`; without SSE4.1, compiling one fails with `Error::Unsupported`.
@@ -226,7 +228,7 @@ Each was built, measured and dropped. The numbers are in the git history.
 
 - **x86-64 Linux:** System V only. Windows' convention is not supported.
 - **AArch64 Linux:** ARMv8.0-A, AAPCS64. No entries besides the first yet; compiling one fails with `Error::Unsupported`.
-- **macOS on Apple Silicon:** the AArch64 backend unchanged; the tests pass on GitHub's runners (`.github/workflows/macos.yml`, started by hand). Open: memory is mapped without `MAP_JIT`, which a signed application with the hardened runtime would need, with `pthread_jit_write_protect_np`. Apple's convention extends `i8` and `i16` arguments to 32 bits in the caller, which a callee may rely on; whether thinjit does so for narrow arguments to C functions is not checked.
+- **macOS on Apple Silicon:** the AArch64 backend unchanged; the tests pass on GitHub's runners (`.github/workflows/macos.yml`, started by hand). Open: memory is mapped without `MAP_JIT`, which a signed application with the hardened runtime would need, with `pthread_jit_write_protect_np`. Apple's convention extends `i8` and `i16` arguments to 32 bits in the caller, which a callee may rely on; as everywhere, that is the front end's to do (above).
 - **Windows on Arm:** experimental, not maintained.
 
 ## Testing
