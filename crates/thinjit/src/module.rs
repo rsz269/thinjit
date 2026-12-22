@@ -981,6 +981,11 @@ impl Drop for Near {
 
 /// Reserves `len` bytes of address space, inaccessible, at `hint` if it is
 /// free, otherwise where the system puts it (on Windows, nowhere).
+// FIXME: on macOS (26 and 27, Apple Silicon) `Near::grow` gets nothing within
+// the window this way, for a reason not known yet. `Module::with_code_near` is
+// then the same as `new`: calls go through addresses, and three tests in
+// `run.rs` fail: `near_calls`, `near_calls_need_a_module_near_their_targets`
+// and `links_stand_for_what_they_were_last_set_to`. Seen 2026-12-22.
 #[cfg(unix)]
 fn reserve(hint: usize, len: usize) -> Option<*mut u8> {
     // SAFETY: an anonymous mapping, not fixed: it replaces nothing.
