@@ -228,7 +228,7 @@ Each was built, measured and dropped. The numbers are in the git history.
 
 - **x86-64 Linux:** System V only. Windows' convention is not supported.
 - **AArch64 Linux:** ARMv8.0-A, AAPCS64. No entries besides the first yet; compiling one fails with `Error::Unsupported`.
-- **macOS on Apple Silicon:** the AArch64 backend unchanged, tested on GitHub's runners (`.github/workflows/macos.yml`, started by hand). Open: `Module::with_code_near` gets no address space near the anchor there, so calls go through their addresses, and the three tests in `run.rs` that expect near calls fail. Open: memory is mapped without `MAP_JIT`, which a signed application with the hardened runtime would need, with `pthread_jit_write_protect_np`. Apple's convention extends `i8` and `i16` arguments to 32 bits in the caller, which a callee may rely on; as everywhere, that is the front end's to do (above).
+- **macOS on Apple Silicon:** the AArch64 backend unchanged, tested on GitHub's runners (`.github/workflows/macos.yml`, started by hand). Open: `Module::with_code_near` gets no address space near the anchor there, so calls go through their addresses, and the three tests in `run.rs` that expect near calls fail, at times a fourth (see the FIXME in `module.rs`). Open: memory is mapped without `MAP_JIT`, which a signed application with the hardened runtime would need, with `pthread_jit_write_protect_np`. Apple's convention extends `i8` and `i16` arguments to 32 bits in the caller, which a callee may rely on; as everywhere, that is the front end's to do (above).
 - **Windows on Arm:** experimental, not maintained.
 
 ## Testing

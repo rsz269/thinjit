@@ -985,7 +985,9 @@ impl Drop for Near {
 // the window this way, for a reason not known yet. `Module::with_code_near` is
 // then the same as `new`: calls go through addresses, and three tests in
 // `run.rs` fail: `near_calls`, `near_calls_need_a_module_near_their_targets`
-// and `links_stand_for_what_they_were_last_set_to`. Seen 2026-12-22.
+// and `links_stand_for_what_they_were_last_set_to`. At times a fourth does,
+// `near_code_past_all_that_is_near`: it takes code once far to stay far, but
+// the system may put some near by chance. Seen 2026-12-22.
 #[cfg(unix)]
 fn reserve(hint: usize, len: usize) -> Option<*mut u8> {
     // SAFETY: an anonymous mapping, not fixed: it replaces nothing.

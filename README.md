@@ -41,7 +41,7 @@ The IR is verified before it is compiled. A front end known to make correct IR c
 |---|---|
 | x86-64 Linux | Supported |
 | AArch64 Linux (ARMv8.0-A) | Supported |
-| macOS on Apple Silicon | New: tested on GitHub's macOS 26 and 27 runners (`.github/workflows/macos.yml`, started by hand); near calls do not work there yet, and their three tests fail, and it has had no other use yet |
+| macOS on Apple Silicon | New: tested on GitHub's macOS 26 and 27 runners (`.github/workflows/macos.yml`, started by hand); near calls do not work there yet, and three or four of their tests fail, and it has had no other use yet |
 | Windows on Arm | Experimental, and not actively maintained or developed |
 | Other Unix systems | Untested |
 | x86-64 Windows | Not supported: its calling convention differs |
