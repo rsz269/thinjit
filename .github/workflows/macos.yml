@@ -42,13 +42,22 @@ jobs:
       - name: Build
         run: cargo build --workspace --all-targets
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
+      # The steps below run even if tests failed above.
       - name: Clippy
+        if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Differential test against Cranelift
+        if: ${{ !cancelled() }}
         env:
           THINJIT_DIFF_CASES: ${{ inputs.diff_cases }}
         run: cargo test --release -p thinjit-ref --test differential
+      - name: Tests of pairs and memory against Cranelift
+        if: ${{ !cancelled() }}
+        env:
+          THINJIT_PAIR_ROUNDS: 300
+          THINJIT_MEMORY_CASES: 1000000
+        run: cargo test --release -p thinjit-ref --test pairs --test memory --no-fail-fast
       - name: Compile-time comparison
-        if: ${{ inputs.compare }}
+        if: ${{ !cancelled() && inputs.compare }}
         run: cargo run --release -p thinjit-ref --bin compare
