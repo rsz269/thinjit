@@ -263,3 +263,24 @@ fn main() {
         println!();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The functions compared are numbered after the helpers in the reference:
+    /// `cranelift` must define them, not a helper.
+    #[test]
+    #[ignore = "gap audit 1.7: `HELPERS` is 3, but 6 helpers are declared"]
+    fn cranelift_defines_what_it_is_given() {
+        assert_eq!(HELPERS, reference_externs().len());
+        let mut func = Function::default();
+        let shape = Shape {
+            blocks: 1,
+            insts_per_block: 4,
+        };
+        let helper = Some(FuncId::from_index(0));
+        generate(&mut Rng::new(1), "f", shape, helper, &mut func);
+        assert!(cranelift(&[func], "none", "backtracking", false).code > 0);
+    }
+}

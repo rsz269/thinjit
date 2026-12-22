@@ -1192,4 +1192,132 @@ mod tests {
             (site_at, far_target, true)
         );
     }
+
+    /// A function that calls `callee`, which takes nothing, and gives what it
+    /// gives.
+    fn caller_of(callee: FuncId, sig: &Signature) -> Function {
+        let mut func = Function::new("caller", sig.clone());
+        let mut b = FunctionBuilder::new(&mut func);
+        let e = b.create_block();
+        b.switch_to_block(e);
+        let fref = b.import_function(callee, sig.clone());
+        let c = b.ins().call(fref, &[]);
+        let r = b.inst_results(c)[0];
+        b.ins().return_(&[r]);
+        b.finalize();
+        func
+    }
+
+    /// A function that gives `n`.
+    fn constant(n: i64, sig: &Signature) -> Function {
+        let mut func = Function::new("constant", sig.clone());
+        let mut b = FunctionBuilder::new(&mut func);
+        let e = b.create_block();
+        b.switch_to_block(e);
+        let r = b.ins().iconst(Type::I64, n);
+        b.ins().return_(&[r]);
+        b.finalize();
+        func
+    }
+
+    /// A link set before any code calls it has no site for `set_link` to check,
+    /// so `finalize` must check that the calls it fills in reach the target:
+    /// here one that found no room near the anchor and went elsewhere.
+    #[test]
+    #[ignore = "gap audit 1.1: `finalize` truncates the displacement of a link's call"]
+    fn finalize_rejects_out_of_reach_link_target() {
+        extern "C" fn anchor() {}
+        let mut m = Module::with_code_near(anchor as *const () as *const u8);
+        if m.near.is_none() {
+            return;
+        }
+        let sig = Signature::new(&[], &[Type::I64]);
+        let link = m.declare_link("link", sig.clone());
+        let target = m.declare_function("target", sig.clone());
+        let caller = m.declare_function("caller", sig.clone());
+        // As after a batch too large for the first chunk, when no other can be
+        // reserved: the target goes to a `Region`, and the chunk has room left.
+        let near = m.near.as_mut().unwrap();
+        let (_, size, used) = near.chunks[0];
+        near.chunks[0].2 = size;
+        near.full = true;
+        m.define_function(target, &constant(7, &sig)).unwrap();
+        m.finalize().unwrap();
+        m.near.as_mut().unwrap().chunks[0].2 = used;
+        let to = m.get_function(target).unwrap() as usize;
+        let start = m.near.as_ref().unwrap().chunks[0].0 as usize;
+        if to.abs_diff(start) < 2 * WINDOW + CHUNK {
+            // The system put the region near by chance (a static executable):
+            // a target that is certainly far stands for it.
+            let far = start.wrapping_add(4 * WINDOW);
+            m.decls[target.index()].cell.store(far, Ordering::Release);
+        }
+        m.set_link(link, Some(target)).unwrap();
+        m.define_function(caller, &caller_of(link, &sig)).unwrap();
+        // Either an error, or a call that gets there some other way (on
+        // AArch64, a stub), but no direct call.
+        let done = m.finalize().is_ok();
+        let direct = (m.decls[link.index()].sites.iter())
+            .filter(|(_, site)| matches!(site, Site::Call))
+            .count();
+        assert_eq!((done, direct), (done, 0));
+    }
+
+    /// When rewriting the code fails, `set_link` must not leave the link set:
+    /// the same call again would find nothing to do and say all is well, with
+    /// the code still as it was.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "gap audit 1.5: `set_link` changes the link before it rewrites the code"]
+    fn set_link_that_fails_changes_nothing() {
+        let mut m = Module::new();
+        let sig = Signature::new(&[], &[Type::I64]);
+        let link = m.declare_link("link", sig.clone());
+        let target = m.declare_function("target", sig.clone());
+        m.define_function(target, &constant(7, &sig)).unwrap();
+        m.finalize().unwrap();
+        // A site on a page that is not mapped, so it cannot be made writable.
+        // Next to the target, within a call's reach.
+        let page = page_size();
+        let at = m.regions[0].ptr as usize;
+        // SAFETY: a new mapping, unmapped at once: only its address is used,
+        // and `mprotect` fails there.
+        let hole = unsafe {
+            let p = libc::mmap(
+                at as *mut libc::c_void,
+                page,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(p, libc::MAP_FAILED);
+            libc::munmap(p, page);
+            p as usize
+        };
+        m.decls[link.index()].sites.push((hole, Site::Test([0; 4])));
+        let first = m.set_link(link, Some(target)).is_ok();
+        let set = m.get_function(link).is_some();
+        let again = m.set_link(link, Some(target)).is_ok();
+        m.decls[link.index()].sites.clear();
+        assert_eq!((first, set, again), (false, false, false));
+    }
+
+    /// A batch too large to go near the anchor must not keep later, small ones
+    /// from getting address space there.
+    #[test]
+    #[ignore = "gap audit 1.6: one oversized request sets `Near::full` for good"]
+    fn near_take_after_an_oversized_request() {
+        extern "C" fn anchor() {}
+        let Some(mut near) = Near::new(anchor as *const () as usize) else {
+            return;
+        };
+        // The whole window but one chunk: the host's code is in the middle.
+        let large = 2 * WINDOW - CHUNK;
+        assert_eq!((large, near.take(large)), (large, None));
+        // The first chunk's room, then another chunk's.
+        let first = near.take(CHUNK).is_some();
+        let second = near.take(CHUNK).is_some();
+        assert_eq!((first, second), (true, true));
+    }
 }
