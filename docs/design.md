@@ -234,7 +234,7 @@ Each was built, measured and dropped. The numbers are in the git history.
 ## Testing
 
 - `crates/thinjit/tests/run.rs` runs every instruction against Rust's semantics, edge cases included, and each merge the code generators make with the cases its conditions turn on. It also unwinds through real frames with a small unwinder, and runs atomics on several threads.
-- `crates/thinjit-ref/tests/differential.rs` compiles random functions (`generate.rs`) with thinjit and Cranelift and compares their results. The generator makes what the optimizations look for: loops, calls on slow paths, layouts where a block comes before its dominator, pinned and internal conventions, several entries, joined comparisons and more. Each function returns a mix of every value its last block can see. Direct `try_call`s land at their pads one time in four: the helper they call unwinds to the pad when its result is a multiple of 4, clobbering the callee-saved registers as an unwinder does, and Cranelift's translation branches to the pad then.
+- `crates/thinjit-ref/tests/differential.rs` compiles random functions (`generate.rs`) with thinjit and Cranelift and compares their results. The generator makes what the optimizations look for: loops, calls on slow paths, layouts where a block comes before its dominator, pinned and internal conventions, several entries, joined comparisons, loops that a `try_call` or a jump table closes, and more. Each function returns a mix of every value its last block can see. Direct `try_call`s land at their pads one time in four: the helper they call unwinds to the pad when its result is a multiple of 4, clobbering the callee-saved registers as an unwinder does, and Cranelift's translation branches to the pad then.
 - `crates/thinjit-ref/tests/pairs.rs` tries every instruction that makes a value before every one that can read it, against Cranelift, with the constants and block boundaries that the merges care about.
 - `crates/thinjit-ref/tests/memory.rs` makes random chains of loads and stores through addresses that may be the same, for the loads of what was just stored.
 - `x64/asm.rs` tests its encodings against the bytes an assembler gives.
@@ -246,6 +246,7 @@ A change to code generation is checked by planting bugs in it: a test that canno
 - More than 6 integer (8 on AArch64) or 8 float parameters, and more than one result: `Error::Unsupported`.
 - `f32`, `i128` and vectors: not planned.
 - Entries besides the first on AArch64.
+- Large frames are not probed, but for AArch64 on Windows: a frame larger than the guard page can step over it.
 - Optimizations across blocks beyond those above: no common subexpressions, loop optimizations or inlining.
 - On x86-64, floats that live across a call get no register, as System V keeps no `xmm` register; they are in the frame.
 - On x86-64, `rax` is never given to values, so a call's result, or a value returned from another block, is moved through it.

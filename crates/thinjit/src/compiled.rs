@@ -128,6 +128,9 @@ pub struct CompiledFunction {
     pub(crate) relocs: Vec<Reloc>,
     pub(crate) callees: Callees,
     pub(crate) link_tests: Vec<(u32, FuncId)>,
+    /// The functions whose cells `is_linked` reads: links, like those of
+    /// `link_tests`.
+    pub(crate) links_read: Vec<FuncId>,
     pub(crate) srclocs: Vec<SrcSpan>,
     pub(crate) data: Vec<(u32, u32)>,
     pub(crate) landing_pads: Vec<(u32, u32)>,
@@ -146,6 +149,7 @@ impl CompiledFunction {
         self.relocs.clear();
         self.callees.clear();
         self.link_tests.clear();
+        self.links_read.clear();
         self.srclocs.clear();
         self.data.clear();
         self.landing_pads.clear();

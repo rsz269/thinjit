@@ -91,6 +91,11 @@ enum Site {
 }
 
 impl Site {
+    /// Whether what is at `at` can be made `target`'s (0: not set).
+    fn reaches(self, at: usize, target: usize) -> bool {
+        target == 0 || matches!(self, Site::Test(_)) || call_reaches(at, target)
+    }
+
     /// The bytes to write at `at` while the link is `target`'s (0: not set).
     fn bytes(self, at: usize, target: usize) -> ([u8; 5], usize) {
         match self {
@@ -125,6 +130,18 @@ const NOP: &[u8] = if cfg!(target_arch = "x86_64") {
 } else {
     &[0x1f, 0x20, 0x03, 0xd5]
 };
+
+/// Whether a near call whose displacement (on AArch64, whose `bl`) is at `at`
+/// reaches `target`.
+fn call_reaches(at: usize, target: usize) -> bool {
+    target.abs_diff(at) < 2 * WINDOW - 8 && (cfg!(target_arch = "x86_64") || (target | at) & 3 == 0)
+}
+
+fn out_of_reach() -> Error {
+    Error::Memory(std::io::Error::other(
+        "a link's target is out of reach of a direct call",
+    ))
+}
 
 /// The displacement at `at` of a `call rel32` of `target`; on AArch64 the `bl`
 /// at `at`.
@@ -250,13 +267,26 @@ impl Module {
     /// with the same signature, or for none. Code that is running goes on, and
     /// its next call of the link finds the new function. No other thread may
     /// be running the module's code (see "Links" above).
+    ///
+    /// The link stands for the code `target` has now: if `target` is defined
+    /// again, the link still goes to the old code until this is called again.
+    /// When this fails, the link is as it was.
     pub fn set_link(&mut self, link: FuncId, target: Option<FuncId>) -> Result<(), Error> {
+        let Some(l) = (self.decls.get(link.index())).filter(|l| l.kind == Kind::Link) else {
+            return Err(Error::Define(format!(
+                "{link} is not a link of this module"
+            )));
+        };
         let to = match target {
             Some(id) => {
-                let (d, l) = (&self.decls[id.index()], &self.decls[link.index()]);
-                let same = l.kind == Kind::Link && d.kind == Kind::Local && d.sig == l.sig;
-                let at = self.get_function(id).filter(|_| same);
-                let Some(at) = at else {
+                let Some(d) = self.decls.get(id.index()) else {
+                    return Err(Error::Define(format!(
+                        "{} cannot link to {id}, which was not declared in this module",
+                        l.name
+                    )));
+                };
+                let same = d.kind == Kind::Local && d.sig == l.sig;
+                let Some(at) = self.get_function(id).filter(|_| same) else {
                     return Err(Error::Define(format!(
                         "{} cannot link to {}: that is not a finalized function with its signature",
                         l.name, d.name
@@ -267,21 +297,19 @@ impl Module {
             None => 0,
         };
         let decl = &mut self.decls[link.index()];
-        if to != 0 {
-            let unreachable = decl.sites.iter().any(|&(at, site)| {
-                matches!(site, Site::Call)
-                    && (to.abs_diff(at) >= 2 * WINDOW - 8
-                        || (cfg!(target_arch = "aarch64") && (to | at) & 3 != 0))
-            });
-            if unreachable {
-                return Err(Error::Memory(std::io::Error::other(
-                    "link target is out of reach of a direct call",
-                )));
-            }
+        let from = decl.cell.load(Ordering::Relaxed);
+        if to == from {
+            return Ok(());
         }
-        if decl.cell.swap(to, Ordering::Release) != to {
-            rewrite(&mut decl.sites, to).map_err(Error::Memory)?;
+        if !decl.sites.iter().all(|&(at, site)| site.reaches(at, to)) {
+            return Err(out_of_reach());
         }
+        if let Err(e) = rewrite(&mut decl.sites, to) {
+            // What was rewritten goes back, as far as that can be done.
+            let _ = rewrite(&mut decl.sites, from);
+            return Err(Error::Memory(e));
+        }
+        decl.cell.store(to, Ordering::Release);
         Ok(())
     }
 
@@ -374,6 +402,15 @@ impl Module {
                 )));
             }
         }
+        let tested = compiled.link_tests.iter().map(|(_, f)| f);
+        for f in tested.chain(&compiled.links_read) {
+            if (self.decls.get(f.index())).is_none_or(|d| d.kind != Kind::Link) {
+                return Err(Error::Define(format!(
+                    "%{} tests whether {f} is linked, which is not a link of this module",
+                    compiled.name
+                )));
+            }
+        }
         if let Some((_, f)) = (compiled.link_tests.iter())
             .find(|(_, f)| !self.near_ids.get(f.index()).copied().unwrap_or(false))
         {
@@ -437,33 +474,17 @@ impl Module {
     }
 
     /// Makes the code of every function installed since the last call
-    /// executable, and points calls at it.
+    /// executable, and points calls at it. When this fails, none of that code
+    /// is: it is dropped, and its functions are as before they were defined.
     pub fn finalize(&mut self) -> Result<(), Error> {
         if self.pending_funcs.is_empty() {
             return Ok(());
         }
-        let len = self.pending.len().div_ceil(page_size()) * page_size();
-        let base = match self.near.as_mut().and_then(|n| n.take(len)) {
-            Some(ptr) => {
-                let base = ptr as usize;
-                for &(id, offset, site) in &self.pending_links {
-                    let target = self.decls[id.index()].cell.load(Ordering::Relaxed);
-                    let (bytes, n) = site.bytes(base + offset, target);
-                    self.pending[offset..offset + n].copy_from_slice(&bytes[..n]);
-                }
-                for &(offset, target) in &self.pending_near {
-                    patch_near_call(&mut self.pending, offset, base, target)
-                        .expect("code near the anchor reaches what is near it");
-                }
-                commit(ptr, len, &self.pending).map_err(Error::Memory)?;
-                base
-            }
-            None => {
-                self.reach_from_afar()?;
-                let region = Region::new(&self.pending).map_err(Error::Memory)?;
-                let base = region.ptr as usize;
-                self.regions.push(region);
-                base
+        let base = match self.place_pending() {
+            Ok(base) => base,
+            Err(e) => {
+                self.clear_pending();
+                return Err(e);
             }
         };
         for &(ret, pad) in &self.pending_pads {
@@ -483,11 +504,52 @@ impl Module {
                 .cell
                 .store(base + offset, Ordering::Release);
         }
+        self.clear_pending();
+        Ok(())
+    }
+
+    fn clear_pending(&mut self) {
         self.pending.clear();
         self.pending_funcs.clear();
         self.pending_pads.clear();
+        self.pending_frames.clear();
         self.pending_near.clear();
-        Ok(())
+        self.pending_links.clear();
+    }
+
+    /// Puts the pending code in executable memory; gives its address.
+    fn place_pending(&mut self) -> Result<usize, Error> {
+        let len = self.pending.len().div_ceil(page_size()) * page_size();
+        if let Some(near) = &mut self.near
+            && let Some(ptr) = near.take(len)
+        {
+            let base = ptr as usize;
+            // A link may stand for a function that found no room near.
+            let target = |id: FuncId| self.decls[id.index()].cell.load(Ordering::Relaxed);
+            let reached = (self.pending_links.iter())
+                .all(|&(id, offset, site)| site.reaches(base + offset, target(id)));
+            if reached {
+                for &(id, offset, site) in &self.pending_links {
+                    let (bytes, n) = site.bytes(base + offset, target(id));
+                    self.pending[offset..offset + n].copy_from_slice(&bytes[..n]);
+                }
+                for &(offset, target) in &self.pending_near {
+                    patch_near_call(&mut self.pending, offset, base, target)
+                        .expect("code near the anchor reaches what is near it");
+                }
+                commit(ptr, len, &self.pending).map_err(Error::Memory)?;
+                return Ok(base);
+            }
+            near.give_back(len);
+            if cfg!(target_arch = "x86_64") {
+                return Err(out_of_reach());
+            }
+        }
+        self.reach_from_afar()?;
+        let region = Region::new(&self.pending).map_err(Error::Memory)?;
+        let base = region.ptr as usize;
+        self.regions.push(region);
+        Ok(base)
     }
 
     /// Readies pending code that calls functions directly, or tests links so,
@@ -768,7 +830,7 @@ fn page_size() -> usize {
 /// reach.
 fn patch_near_call(code: &mut [u8], offset: usize, base: usize, target: usize) -> Option<()> {
     let at = base + offset;
-    if target.abs_diff(at) >= 2 * WINDOW - 8 {
+    if !call_reaches(at, target) {
         return None;
     }
     code[offset..offset + 4].copy_from_slice(&near_call(at, target));
@@ -807,7 +869,7 @@ struct Near {
     anchor: usize,
     /// Each reserved range: its start, length, and how much of it is used.
     chunks: Vec<(*mut u8, usize, usize)>,
-    /// No more can be reserved.
+    /// No more can be reserved, not even a chunk of the usual size.
     full: bool,
 }
 
@@ -836,8 +898,12 @@ impl Near {
             if len >= 2 * WINDOW {
                 return None;
             }
-            if self.full || self.grow(len).is_none() {
-                self.full = true;
+            if self.full {
+                return None;
+            }
+            if self.grow(len).is_none() {
+                // There may be room for less.
+                self.full = len <= CHUNK;
                 return None;
             }
         }
@@ -846,6 +912,13 @@ impl Near {
         let ptr = start.wrapping_add(*used);
         *used += len;
         Some(ptr)
+    }
+
+    /// Gives back the `len` bytes that `take` gave last, if nothing was written
+    /// to them.
+    fn give_back(&mut self, len: usize) {
+        let (.., used) = self.chunks.last_mut().expect("the chunk they are in");
+        *used -= len;
     }
 
     /// Reserves a chunk of at least `len` bytes within the window. Tries
@@ -951,26 +1024,41 @@ unsafe fn release(ptr: *mut u8, len: usize) {
     }
 }
 
+/// What the pages made writable at once never cross, for `site_run`: on Windows
+/// the start of a reservation, as `VirtualProtect` takes pages of one only,
+/// and reservations start at multiples of `ALIGN`. Elsewhere nothing.
+const RUN_LIMIT: usize = if cfg!(windows) { ALIGN } else { 1 << 62 };
+
+/// How many of `sites`, sorted, from the first on are on pages next to each
+/// other, with none after a multiple of `limit` that the first is before; and
+/// where those pages start and end.
+fn site_run(sites: &[(usize, Site)], page: usize, limit: usize) -> (usize, usize, usize) {
+    let first = sites[0].0;
+    let start = first & !(page - 1);
+    let limit = (first / limit + 1).saturating_mul(limit);
+    let (mut end, mut n) = (start, 0);
+    while let Some(&(at, site)) = sites.get(n)
+        && at & !(page - 1) <= end
+        && at < limit
+    {
+        let len = match site {
+            Site::Call => 4,
+            Site::Test(_) => NOP.len(),
+        };
+        end = end.max((at + len).next_multiple_of(page));
+        n += 1;
+    }
+    (n, start, end)
+}
+
 /// Writes what each of `sites`, a link's, holds while it is `target`'s (0: not
 /// set), making the pages they are on writable meanwhile.
 fn rewrite(sites: &mut [(usize, Site)], target: usize) -> std::io::Result<()> {
     sites.sort_unstable_by_key(|s| s.0);
     let page = page_size();
     let mut rest = &*sites;
-    while let Some(&(first, _)) = rest.first() {
-        // As many as are on pages next to each other.
-        let start = first & !(page - 1);
-        let (mut end, mut n) = (start, 0);
-        let site_len = |site: Site| match site {
-            Site::Call => 4,
-            Site::Test(_) => NOP.len(),
-        };
-        while let Some(&(at, site)) = rest.get(n)
-            && at & !(page - 1) <= end
-        {
-            end = end.max((at + site_len(site)).next_multiple_of(page));
-            n += 1;
-        }
+    while !rest.is_empty() {
+        let (n, start, end) = site_run(rest, page, RUN_LIMIT);
         let run;
         (run, rest) = rest.split_at(n);
         let ptr = start as *mut u8;
@@ -1224,7 +1312,6 @@ mod tests {
     /// so `finalize` must check that the calls it fills in reach the target:
     /// here one that found no room near the anchor and went elsewhere.
     #[test]
-    #[ignore = "gap audit 1.1: `finalize` truncates the displacement of a link's call"]
     fn finalize_rejects_out_of_reach_link_target() {
         extern "C" fn anchor() {}
         let mut m = Module::with_code_near(anchor as *const () as *const u8);
@@ -1268,7 +1355,6 @@ mod tests {
     /// the code still as it was.
     #[cfg(unix)]
     #[test]
-    #[ignore = "gap audit 1.5: `set_link` changes the link before it rewrites the code"]
     fn set_link_that_fails_changes_nothing() {
         let mut m = Module::new();
         let sig = Signature::new(&[], &[Type::I64]);
@@ -1276,25 +1362,9 @@ mod tests {
         let target = m.declare_function("target", sig.clone());
         m.define_function(target, &constant(7, &sig)).unwrap();
         m.finalize().unwrap();
-        // A site on a page that is not mapped, so it cannot be made writable.
-        // Next to the target, within a call's reach.
-        let page = page_size();
-        let at = m.regions[0].ptr as usize;
-        // SAFETY: a new mapping, unmapped at once: only its address is used,
-        // and `mprotect` fails there.
-        let hole = unsafe {
-            let p = libc::mmap(
-                at as *mut libc::c_void,
-                page,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            );
-            assert_ne!(p, libc::MAP_FAILED);
-            libc::munmap(p, page);
-            p as usize
-        };
+        // A site on a page that is never mapped (the second of all), so that
+        // it cannot be made writable.
+        let hole = page_size();
         m.decls[link.index()].sites.push((hole, Site::Test([0; 4])));
         let first = m.set_link(link, Some(target)).is_ok();
         let set = m.get_function(link).is_some();
@@ -1306,7 +1376,6 @@ mod tests {
     /// A batch too large to go near the anchor must not keep later, small ones
     /// from getting address space there.
     #[test]
-    #[ignore = "gap audit 1.6: one oversized request sets `Near::full` for good"]
     fn near_take_after_an_oversized_request() {
         extern "C" fn anchor() {}
         let Some(mut near) = Near::new(anchor as *const () as usize) else {
@@ -1319,5 +1388,50 @@ mod tests {
         let first = near.take(CHUNK).is_some();
         let second = near.take(CHUNK).is_some();
         assert_eq!((first, second), (true, true));
+    }
+
+    /// Code that could not be finalized does not keep later code from it.
+    #[test]
+    fn finalize_that_fails_drops_the_code() {
+        extern "C" fn anchor() {}
+        let mut m = Module::with_code_near(anchor as *const () as *const u8);
+        if m.near.is_none() || cfg!(not(target_arch = "x86_64")) {
+            return; // (On AArch64 calls go through stubs.)
+        }
+        let sig = Signature::new(&[], &[Type::I64]);
+        let external = m.declare_extern("anchor", sig.clone(), anchor as *const u8);
+        let caller = m.declare_function("caller", sig.clone());
+        let other = m.declare_function("other", sig.clone());
+        // No room is left near the anchor.
+        let near = m.near.as_mut().unwrap();
+        near.chunks[0].2 = near.chunks[0].1;
+        near.full = true;
+        m.define_function(caller, &caller_of(external, &sig))
+            .unwrap();
+        let first = m.finalize().is_ok();
+        m.define_function(other, &constant(7, &sig)).unwrap();
+        let second = m.finalize().is_ok();
+        let defined = [caller, other].map(|f| m.get_function(f).is_some());
+        assert_eq!((first, second, defined), (false, true, [false, true]));
+    }
+
+    /// Pages next to each other are made writable at once, but on Windows not
+    /// over the start of a reservation, a multiple of `ALIGN`.
+    #[test]
+    fn site_runs_end_at_reservations() {
+        let page = 4096;
+        let at = 16 * ALIGN;
+        // Two on the last page before `at`, one of them up to its end, and two
+        // on the pages after it.
+        let sites = [at - 100, at - 4, at + 8, at + page].map(|a| (a, Site::Call));
+        assert_eq!(
+            site_run(&sites, page, 1 << 62),
+            (4, at - page, at + 2 * page)
+        );
+        assert_eq!(site_run(&sites, page, ALIGN), (2, at - page, at));
+        assert_eq!(site_run(&sites[2..], page, ALIGN), (2, at, at + 2 * page));
+        // One that goes on past the start of a page is in the run whole.
+        let across = [(at + page - 2, Site::Call)];
+        assert_eq!(site_run(&across, page, ALIGN), (1, at, at + 2 * page));
     }
 }

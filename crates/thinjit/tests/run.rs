@@ -5727,9 +5727,8 @@ fn links_stand_for_what_they_were_last_set_to() {
         }
         // Code that tests a link directly goes only where that works.
         let mut other = Module::new();
-        for name in ["link", "relink"] {
-            other.declare_function(name, sig.clone());
-        }
+        other.declare_link("link", sig.clone());
+        other.declare_function("relink", sig.clone());
         let g = other.declare_function("f", sig.clone());
         assert_eq!(other.install(g, &compiled).is_err(), near);
     }

@@ -116,7 +116,7 @@ impl<'f> FunctionBuilder<'f> {
         let data = &mut self.func.blocks[block.index()];
         if !data.in_layout {
             data.in_layout = true;
-            self.func.layout.push(block);
+            self.func.place(block);
         }
         self.current = Some(block);
     }

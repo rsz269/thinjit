@@ -588,7 +588,14 @@ pub fn declare_raising_reference_helpers(r: &mut Reference) {
 }
 
 const INTS: [Type; 4] = [Type::I8, Type::I16, Type::I32, Type::I64];
-const BLOCK_PARAM_TYPES: [Type; 4] = [Type::I8, Type::I32, Type::I64, Type::F64];
+const BLOCK_PARAM_TYPES: [Type; 6] = [
+    Type::I8,
+    Type::I16,
+    Type::I32,
+    Type::I64,
+    Type::I64,
+    Type::F64,
+];
 
 /// Builds a random function of roughly `shape` into `func`. `helper` is the
 /// helper's id in the module, if calls to it are wanted; the others
@@ -673,6 +680,7 @@ pub fn generate_in(
         others,
         vars,
         pool: Vec::new(),
+        pin_read: false,
     };
     let mut entry_values = Vec::new();
     // Variables set at the end of a block and read in a later one, as front
@@ -811,6 +819,52 @@ pub fn generate_in(
                 // other values have their places.
                 let via = (g.rng.below(2) == 0).then(|| b.create_block());
                 if let Some(via) = via {
+                    // Sometimes the branch of a jump table that is taken past
+                    // its table: a target laid out next, with no arguments,
+                    // reads what the default's moves would have written.
+                    if g.rng.below(3) == 0 {
+                        let head = if g.rng.below(2) == 0 { blk } else { head };
+                        // Often after a call that keeps no register, so that
+                        // the moves are from places in the frame to others.
+                        if let Some([internal, _]) = g.others
+                            && g.rng.below(3) > 0
+                        {
+                            let (x, y) = g.call_args(&mut b);
+                            b.ins().call(internal, &[x, y]);
+                        }
+                        let limit = 1 + g.rng.below(3) as i64;
+                        let more = b.ins().icmp_imm(IntCC::Ult, c, limit);
+                        let past = b.ins().iconst(Type::I32, 1000);
+                        let count = g.rng.pick(&[1, 6]);
+                        let k = g.rng.below(count) as i64;
+                        let within = b.ins().iconst(Type::I32, k);
+                        let index = b.ins().select(more, past, within);
+                        let back_args = if head == blk && g.rng.below(2) == 0 {
+                            g.rotated(&mut b, blk)
+                        } else {
+                            g.args(&mut b, head)
+                        };
+                        // One edge to `via`, the others to a block of their own.
+                        let elsewhere = b.create_block();
+                        let to: Vec<(thinjit::Block, &[Value])> = (0..count)
+                            .map(|n| match n as i64 == k {
+                                true => (via, &[][..]),
+                                false => (elsewhere, &[][..]),
+                            })
+                            .collect();
+                        let jt = b.create_jump_table((head, &back_args), &to);
+                        b.ins().br_table(index, jt);
+                        b.switch_to_block(via);
+                        // (First what the moves would have written, before
+                        // the registers are used for others.)
+                        let written = b.block_params(blk).to_vec();
+                        g.read_all(&mut b, &written);
+                        let args = g.args(&mut b, next);
+                        b.ins().jump(next, &args);
+                        b.switch_to_block(elsewhere);
+                        b.ins().trap();
+                        continue;
+                    }
                     let next_args = g.args(&mut b, next);
                     let limit = 1 + g.rng.below(3) as i64;
                     let more = b.ins().icmp_imm(IntCC::Ult, c, limit);
@@ -820,7 +874,23 @@ pub fn generate_in(
                         g.inst(&mut b);
                     }
                     let back_args = g.args(&mut b, head);
-                    b.ins().jump(head, &back_args);
+                    // Sometimes a `try_call` goes back, with its result as the
+                    // head's first parameter; its pad may be the head too.
+                    let first = b.block_params(head).first().copied();
+                    if g.rng.below(2) == 0
+                        && first.is_some_and(|p| b.value_type(p) == Type::I64)
+                        && let Some(h) = g.helper
+                    {
+                        let (x, y) = g.call_args(&mut b);
+                        let h = g.one_of(h);
+                        let h = g.raising(&mut b, h);
+                        let pad = if g.rng.below(3) == 0 { head } else { next };
+                        let pad_args = g.args(&mut b, pad);
+                        let rest = &back_args[1..];
+                        b.ins().try_call(h, &[x, y], head, rest, pad, &pad_args);
+                    } else {
+                        b.ins().jump(head, &back_args);
+                    }
                     if g.rng.below(3) == 0 {
                         b.set_cold_block(via);
                     }
@@ -842,11 +912,12 @@ pub fn generate_in(
             }
             let choice = g.rng.below(8);
             if choice == 0 {
-                // A jump table over up to five later blocks.
-                let t = g.rng.pick(&[Type::I8, Type::I16, Type::I32]);
+                // A jump table over later blocks.
+                let t = g.rng.pick(&INTS);
                 let index = g.value(&mut b, t);
                 let mut targets = Vec::new();
-                for _ in 0..g.rng.below(6) {
+                let most = g.rng.pick(&[6, 6, 20]);
+                for _ in 0..g.rng.below(most) {
                     let blk = blocks[i + 1 + g.rng.below(n - i - 1)];
                     let args = g.args(&mut b, blk);
                     targets.push((blk, args));
@@ -875,8 +946,28 @@ pub fn generate_in(
                     && let Some(k) = next_types[1..].iter().position(|&t| t == Type::I64)
                 {
                     rest[k] = x;
+                    // Or a pinned parameter, maybe for the last time.
+                    if let Some(pin) = b.func.pinned_values()[0]
+                        && !g.pin_read
+                        && g.rng.below(2) == 0
+                    {
+                        rest[k] = pin;
+                        entry_values.retain(|&v| v != pin);
+                        g.pool.retain(|&v| v != pin);
+                        g.pin_read = true;
+                    }
                 }
-                let pad_args = g.args(&mut b, other);
+                // Sometimes the pad is a block of its own, laid out right after
+                // the call, which reads what registers held before it.
+                let own_pad = (g.rng.below(2) == 0).then(|| b.create_block());
+                let pad_args = match own_pad {
+                    Some(_) => Vec::new(),
+                    None => g.args(&mut b, other),
+                };
+                let pad = own_pad.unwrap_or(other);
+                if own_pad.is_some() && g.rng.below(2) == 0 {
+                    g.read_words(&mut b);
+                }
                 let indirect = g.rng.below(2) == 0;
                 let callee = indirect.then(|| {
                     let sig = g.helper_sig(&mut b);
@@ -892,17 +983,18 @@ pub fn generate_in(
                 let h = g.one_of(h);
                 let h = g.raising(&mut b, h);
                 match callee {
-                    None => b.ins().try_call(h, &[x, y], next, &rest, other, &pad_args),
-                    Some((sig, callee)) => b.ins().try_call_indirect(
-                        sig,
-                        callee,
-                        &[x, y],
-                        next,
-                        &rest,
-                        other,
-                        &pad_args,
-                    ),
+                    None => b.ins().try_call(h, &[x, y], next, &rest, pad, &pad_args),
+                    Some((sig, callee)) => {
+                        b.ins()
+                            .try_call_indirect(sig, callee, &[x, y], next, &rest, pad, &pad_args)
+                    }
                 };
+                if let Some(pad) = own_pad {
+                    b.switch_to_block(pad);
+                    g.read_all(&mut b, &[]);
+                    let args = g.args(&mut b, other);
+                    b.ins().jump(other, &args);
+                }
                 continue;
             }
             let next_args = g.args(&mut b, next);
@@ -947,7 +1039,26 @@ pub fn generate_in(
         }
     }
     if let Some((second, false)) = second {
-        second_entry(&mut b, g.rng, second, blocks[0]);
+        // Sometimes through a block laid out before it, which sets the
+        // variable that the entry has put a parameter in, then reads the
+        // parameter.
+        match b.block_params(second).first().copied() {
+            Some(p) if g.rng.below(2) == 0 => {
+                let var = (g.vars.iter().find(|v| v.1 == Type::I64)).expect("one of them");
+                let var = var.0;
+                let between = b.create_block();
+                b.switch_to_block(between);
+                let c = b.ins().iconst(Type::I64, g.rng.int());
+                b.def_var(var, c);
+                let x = b.use_var(var);
+                let x = b.ins().iadd(x, p);
+                b.ins().jump(blocks[0], &[x, p]);
+                b.switch_to_block(second);
+                b.def_var(var, p);
+                b.ins().jump(between, &[]);
+            }
+            _ => second_entry(&mut b, g.rng, second, blocks[0]),
+        }
     }
     // A quarter of the blocks cold: their code laid out last; the second
     // entry too.
@@ -994,7 +1105,7 @@ fn fill_hops(b: &mut FunctionBuilder, pending: &[(thinjit::Block, thinjit::Block
     }
 }
 
-const VAR_TYPES: [Type; 4] = [Type::I8, Type::I32, Type::I64, Type::F64];
+const VAR_TYPES: [Type; 5] = [Type::I8, Type::I16, Type::I32, Type::I64, Type::F64];
 
 struct Gen<'r> {
     rng: &'r mut Rng,
@@ -1008,6 +1119,9 @@ struct Gen<'r> {
     vars: Vec<(Variable, Type)>,
     /// The values the current block may use.
     pool: Vec<Value>,
+    /// Whether the pinned parameter was passed on for the last time: nothing
+    /// made from then on reads it.
+    pin_read: bool,
 }
 
 impl Gen<'_> {
@@ -1030,6 +1144,36 @@ impl Gen<'_> {
         };
         self.pool.push(v);
         v
+    }
+
+    /// Reads `first`, then every value of the pool, into one that is added
+    /// to it.
+    fn read_all(&mut self, b: &mut FunctionBuilder, first: &[Value]) {
+        let mut acc = b.ins().iconst(Type::I64, 1);
+        for v in [first, &self.pool].concat() {
+            let w = match b.value_type(v) {
+                Type::I64 => v,
+                // (Its bits, but for a NaN's.)
+                Type::F64 => {
+                    let nan = b.ins().fcmp(FloatCC::Unordered, v, v);
+                    let bits = b.ins().bitcast(Type::I64, v);
+                    let one = b.ins().iconst(Type::I64, 1);
+                    b.ins().select(nan, one, bits)
+                }
+                _ => b.ins().uextend(Type::I64, v),
+            };
+            acc = b.ins().imul_imm(acc, 31);
+            acc = b.ins().bxor(acc, w);
+        }
+        self.push(acc);
+    }
+
+    /// Reads all of the slot, as more values than there are registers.
+    fn read_words(&mut self, b: &mut FunctionBuilder) {
+        for k in 0..8 {
+            let v = b.ins().stack_load(Type::I64, self.slot, 8 * k);
+            self.push(v);
+        }
     }
 
     /// Arguments for `block`. Some are made here, as a loop's counter is for
@@ -1216,6 +1360,29 @@ impl Gen<'_> {
         }
     }
 
+    /// A select on a word less one of its high bits, with something between the
+    /// two that needs no code where they are: a constant of one bit read
+    /// later, or a read of a variable.
+    fn clear_bit_then_select(&mut self, b: &mut FunctionBuilder, (x, y): (Value, Value)) {
+        let word = self.value(b, Type::I64);
+        let bit = self.rng.pick(&[31, 32, 40, 62, 63]);
+        let mask = b.ins().iconst(Type::I64, !(1i64 << bit));
+        let cond = b.ins().band(word, mask);
+        let other = self.rng.pick(&[33, 41, 61]);
+        let between = match self.rng.below(2) {
+            0 => b.ins().iconst(Type::I64, 1i64 << other),
+            _ => {
+                let var = self.vars.iter().find(|v| v.1 == Type::I64);
+                b.use_var(var.expect("one of them").0)
+            }
+        };
+        let r = b.ins().select(cond, x, y);
+        self.push(r);
+        let last = self.value(b, Type::I64);
+        let last = b.ins().bor(last, between);
+        self.push(last);
+    }
+
     /// The bools `x` and `y` joined.
     fn join(&mut self, b: &mut FunctionBuilder, x: Value, y: Value) -> Value {
         let (x, y) = match self.rng.below(2) {
@@ -1336,6 +1503,7 @@ impl Gen<'_> {
     fn call_args(&mut self, b: &mut FunctionBuilder) -> (Value, Value) {
         let pins = b.func.pinned_values();
         if let Some(first) = pins[0]
+            && !self.pin_read
             && self.rng.below(2) == 0
         {
             let second = pins[1].unwrap_or(first);
@@ -1474,6 +1642,16 @@ impl Gen<'_> {
     /// One in three has its test at the end instead, where both ways on take
     /// values: those of the next round, and those of this one.
     fn counted_loop(&mut self, b: &mut FunctionBuilder) {
+        if let Some(h) = self.helper
+            && self.rng.below(4) == 0
+        {
+            return self.loop_by_try_call(b, h);
+        }
+        if let Some([internal, _]) = self.others
+            && self.rng.below(4) == 0
+        {
+            return self.loop_by_table(b, internal);
+        }
         if self.rng.below(3) == 0 {
             return self.loop_tested_last(b);
         }
@@ -1511,6 +1689,86 @@ impl Gen<'_> {
         b.ins().jump(head, &again);
         self.pool.truncate(outside);
         b.switch_to_block(after);
+    }
+
+    /// A loop whose way back is a `try_call`, which reads a value from before it
+    /// at its head and nowhere else: often nothing keeps that but the call. Its
+    /// pad, a block of its own right after it, leaves the loop.
+    fn loop_by_try_call(&mut self, b: &mut FunctionBuilder, h: thinjit::FuncRef) {
+        let [head, body, pad, after] = [(); 4].map(|()| b.create_block());
+        let [result, count, sum] = [(); 3].map(|()| b.append_block_param(head, Type::I64));
+        // (A pinned parameter is such a value if nothing reads it later.)
+        let kept = match b.func.pinned_values()[0] {
+            Some(pin) if !self.pin_read && self.rng.below(2) == 0 => pin,
+            _ => {
+                let v = self.value(b, Type::I64);
+                b.ins().iadd_imm(v, 5)
+            }
+        };
+        let zero = b.ins().iconst(Type::I64, 0);
+        let start = self.value(b, Type::I64);
+        b.ins().jump(head, &[zero, zero, start]);
+        b.switch_to_block(head);
+        let x = b.ins().bxor(sum, result);
+        let x = b.ins().imul_imm(x, 31);
+        let next_sum = b.ins().iadd(x, kept);
+        let next_count = b.ins().iadd_imm(count, 1);
+        let limit = 2 + self.rng.below(3) as i64;
+        let more = b.ins().icmp_imm(IntCC::Slt, next_count, limit);
+        b.ins().brif(more, body, &[], after, &[]);
+        let outside = self.pool.len();
+        b.switch_to_block(body);
+        for _ in 0..self.rng.below(3) {
+            self.inst(b);
+        }
+        let (x, y) = self.call_args(b);
+        let h = self.one_of(h);
+        let h = self.raising(b, h);
+        b.ins()
+            .try_call(h, &[x, y], head, &[next_count, next_sum], pad, &[]);
+        b.switch_to_block(pad);
+        b.ins().jump(after, &[]);
+        self.pool.truncate(outside);
+        b.switch_to_block(after);
+        self.push(next_sum);
+    }
+
+    /// A loop whose way back is the default of a jump table, after a call that
+    /// keeps no register: its moves go from the frame to the frame. The target
+    /// laid out next reads what they would have written.
+    fn loop_by_table(&mut self, b: &mut FunctionBuilder, internal: thinjit::FuncRef) {
+        let [head, out, elsewhere, after] = [(); 4].map(|()| b.create_block());
+        let [count, x, y] = [(); 3].map(|()| b.append_block_param(head, Type::I64));
+        let zero = b.ins().iconst(Type::I64, 0);
+        let (v, w) = (self.value(b, Type::I64), self.value(b, Type::I64));
+        let other = b.ins().iadd_imm(v, 1);
+        b.ins().jump(head, &[zero, v, w]);
+        b.switch_to_block(head);
+        let limit = 1 + self.rng.below(3) as i64;
+        let more = b.ins().icmp_imm(IntCC::Slt, count, limit);
+        let past = b.ins().iconst(Type::I64, 1000);
+        let len = self.rng.pick(&[1, 3, 6]);
+        let k = self.rng.below(len);
+        let within = b.ins().iconst(Type::I64, k as i64);
+        let index = b.ins().select(more, past, within);
+        let next_count = b.ins().iadd_imm(count, 1);
+        b.ins().call(internal, &[count, zero]);
+        let mut to: Vec<(thinjit::Block, &[Value])> = vec![(elsewhere, &[]); len];
+        to[k].0 = out;
+        let back = match self.rng.below(2) {
+            0 => [next_count, other, x],
+            _ => [next_count, y, x],
+        };
+        let jt = b.create_jump_table((head, &back), &to);
+        b.ins().br_table(index, jt);
+        b.switch_to_block(out);
+        let r = b.ins().imul_imm(x, 31);
+        let r = b.ins().iadd(r, y);
+        b.ins().jump(after, &[]);
+        b.switch_to_block(elsewhere);
+        b.ins().trap();
+        b.switch_to_block(after);
+        self.push(r);
     }
 
     /// What a loop does in a round: in half of them it calls the helper, over
@@ -1649,7 +1907,8 @@ impl Gen<'_> {
                 }
                 5 => {
                     // To one that may have a register, then another there.
-                    let hot = self.vars[3 + self.rng.below(self.vars.len() - 3)].0;
+                    let doubles = &self.vars[VAR_TYPES.len() - 1..];
+                    let hot = self.rng.pick(doubles).0;
                     let x = b.use_var(var);
                     b.def_var(hot, x);
                     let x = self.value(b, Type::F64);
@@ -1943,9 +2202,17 @@ impl Gen<'_> {
                         }
                     }
                     _ => {
-                        let mask = b.ins().iconst(ty, 63);
-                        let d = b.ins().band(y, mask);
-                        let d = b.ins().iadd_imm(d, 1);
+                        // 1 to 64, or anything but 0 and -1.
+                        let d = if self.rng.below(2) == 0 {
+                            let mask = b.ins().iconst(ty, 63);
+                            let d = b.ins().band(y, mask);
+                            b.ins().iadd_imm(d, 1)
+                        } else {
+                            let two = b.ins().iconst(ty, 2);
+                            let d = b.ins().bor(y, two);
+                            let not_one = b.ins().iconst(ty, !1);
+                            b.ins().band(d, not_one)
+                        };
                         if self.rng.below(2) == 0 {
                             b.ins().sdiv(x, d)
                         } else {
@@ -2009,8 +2276,12 @@ impl Gen<'_> {
                 self.push(r);
             }
             6 => {
-                let t = self.rng.pick(&[Type::I8, Type::I32, Type::I64, Type::F64]);
+                let t = self.rng.pick(&VAR_TYPES);
                 let (x, y) = (self.value(b, t), self.value(b, t));
+                if self.rng.below(6) == 0 {
+                    self.clear_bit_then_select(b, (x, y));
+                    return;
+                }
                 let cond = self.condition(b);
                 // Sometimes an operand made right before, used nowhere else.
                 let (x, y) = match self.rng.below(3) {

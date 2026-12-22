@@ -519,6 +519,7 @@ pub(crate) struct Codegen {
     near: Vec<bool>,
     /// Where links are tested, for the module to rewrite.
     link_tests: Vec<(u32, FuncId)>,
+    links_read: Vec<FuncId>,
     /// Whether the function keeps no frame pointer: an internal one, whose
     /// frame pointer is where its return address is, `frame` above `sp`.
     no_fp: bool,
@@ -703,6 +704,7 @@ impl Codegen {
         self.pads.clear();
         self.internal_calls.clear();
         self.link_tests.clear();
+        self.links_read.clear();
         self.starts.clear();
         self.data_ranges.clear();
         self.starts.push((0, SourceLoc::default()));
@@ -936,6 +938,7 @@ impl Codegen {
         out.relocs.extend_from_slice(&self.relocs);
         out.landing_pads.extend_from_slice(&self.landing_pads);
         out.link_tests.extend_from_slice(&self.link_tests);
+        out.links_read.extend_from_slice(&self.links_read);
         out.internal_calls.extend_from_slice(&self.internal_calls);
         out.data.extend_from_slice(&self.data_ranges);
         for i in 0..func.num_func_refs() {
@@ -4165,6 +4168,7 @@ impl Codegen {
                     self.no_code[brif.index()] = true;
                     return Ok(());
                 }
+                self.links_read.push(id);
                 self.emit_address(id);
                 self.store_gpr(res[0], X16);
             }
@@ -4535,6 +4539,9 @@ impl Codegen {
                     self.kept_regs = 0;
                     self.emit_edge(func, jt.default.block, jt.default.args, next_block);
                 }
+                // The block laid out next may be a target, reached past the
+                // moves of the default's edge.
+                self.kept_regs = 0;
             }
             InstData::Return { args } => {
                 let vals = func.list(args);
@@ -5769,6 +5776,11 @@ impl Codegen {
 
         if next_block != Some(self.goto_block[normal_block.index()]) {
             self.asm.b(self.goto[normal_block.index()]);
+        }
+        // The pad's block may be laid out next, but it is reached from the
+        // unwinder, which overwrites every register.
+        if next_block != Some(normal_block) {
+            self.kept_regs = 0;
         }
         // The pad's code comes after the function's (`emit_pads`).
         self.landing_pads.push((ret_addr, 0));

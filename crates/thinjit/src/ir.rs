@@ -1105,6 +1105,13 @@ impl Function {
         !self.code_order.is_empty() && !self.hot[block.index()]
     }
 
+    /// Puts `block` last in the layout. An order of code made before
+    /// (`cold_last`) does not have it, and is dropped.
+    pub(crate) fn place(&mut self, block: Block) {
+        self.layout.push(block);
+        self.code_order.clear();
+    }
+
     /// Lays the code of these blocks out last, in the order they had: the
     /// blocks marked cold and those only they lead to, which are the blocks
     /// not reached from the entry through blocks not marked. The hot path
@@ -1112,6 +1119,9 @@ impl Function {
     /// the code it rarely runs. `layout` stays as it was, for placing values:
     /// a cold block's branch back to the code after the hot block it left
     /// would look like a loop round all the hot code laid out between.
+    ///
+    /// Runs before the function is verified: blocks, jump tables and entries
+    /// that do not exist are passed over, for the verifier to report.
     pub(crate) fn cold_last(&mut self) {
         let Some(&entry) = self.layout.first() else {
             return;
@@ -1129,16 +1139,21 @@ impl Function {
         hot[entry.index()] = true;
         to_visit.push(entry);
         for &(b, _) in &self.entries {
-            if !self.blocks[b.index()].cold {
+            if self.blocks.get(b.index()).is_some_and(|b| !b.cold) {
                 hot[b.index()] = true;
                 to_visit.push(b);
             }
         }
         while let Some(b) = to_visit.pop() {
             if let Some(&last) = self.blocks[b.index()].insts.last() {
+                if let InstData::BrTable { table, .. } = *self.inst(last)
+                    && table.index() >= self.num_jump_tables()
+                {
+                    continue;
+                }
                 for_each_target(self, last, |c| {
                     let t = c.block.index();
-                    if !hot[t] && !self.blocks[t].cold {
+                    if self.blocks.get(t).is_some_and(|b| !b.cold) && !hot[t] {
                         hot[t] = true;
                         to_visit.push(c.block);
                     }

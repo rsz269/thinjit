@@ -1114,7 +1114,13 @@ impl Codegen {
                     // Bit 1: reached from a block laid out before it; bit 2:
                     // from one at or after it.
                     if start != UNSEEN {
-                        loops.push((start, ord));
+                        // A `try_call` is in the loop it closes: a value live
+                        // round it is live after the call too.
+                        let is_call = matches!(
+                            f.inst(inst),
+                            InstData::TryCall { .. } | InstData::TryCallIndirect { .. }
+                        );
+                        loops.push((start, ord + u32::from(is_call)));
                         match f.inst(inst) {
                             InstData::Jump { .. } => edges.back_jump = true,
                             _ => edges.back_branch = true,
@@ -1731,8 +1737,11 @@ impl Codegen {
             // from the register it arrives in, after zeroing the variables.
             let home = match f.value_def(v) {
                 ValueDef::Result(def, _) if first < at && !self.no_code[def.index()] => home,
+                // (It may be met before its entry, in a block only that entry
+                // leads to; stores there are not looked for.)
                 ValueDef::Param(b, _)
                     if f.is_entry(b)
+                        && first == self.block_start[b.index()]
                         && at.wrapping_sub(self.block_start[b.index()]) as usize
                             <= f.block_insts(b).len() =>
                 {
@@ -3297,10 +3306,12 @@ impl Codegen {
 
     /// Which pinned parameters the internal call being compiled loses
     /// (`Function::pins_lost`) and this function reads after it, or its own
-    /// caller, where the convention keeps them.
-    fn pins_after(&self, lost: [bool; 2]) -> [bool; 2] {
+    /// caller, where the convention keeps them. The arguments of a `try_call`'s
+    /// normal edge are read after the call, though at the call's position.
+    fn pins_after(&self, lost: [bool; 2], is_try: bool) -> [bool; 2] {
+        let from = self.ord + u32::from(!is_try);
         [0, 1].map(|k| {
-            let read = |p: Value| self.pinned_kept || self.ord < self.span[p.index()].hi;
+            let read = |p: Value| self.pinned_kept || from <= self.span[p.index()].hi;
             lost[k] && self.pinned[k].is_some_and(read)
         })
     }
@@ -3361,7 +3372,7 @@ impl Codegen {
     /// After a call: `rbp`, if the function keeps one, the pinned parameter, if
     /// the call clobbers it, and the variables `live` it clobbers come back.
     /// `rbp` is made from `rsp`, which is where it was before the call.
-    fn after_call(&mut self, conv: CallConv, live: u8) {
+    fn after_call(&mut self, conv: CallConv, live: u8, is_try: bool) {
         if conv.is_internal() {
             if !self.no_rbp {
                 self.asm.lea(true, RBP, mem(RSP, self.frame));
@@ -3370,7 +3381,7 @@ impl Codegen {
             if step != 0 {
                 self.asm.alu_imm(true, Alu::Sub, R15, step);
             }
-            self.load_pins(self.pins_after(lost));
+            self.load_pins(self.pins_after(lost, is_try));
             self.sync_vars(false, live);
         } else {
             self.sync_vars(false, live & XMM_VARS);
@@ -3429,7 +3440,12 @@ impl Codegen {
         let after = self.back_edges.partition_point(|e| e.0 <= start);
         let longest = after.checked_sub(1).map(|k| self.back_edges[k]);
         longest.is_some_and(|(s, end)| {
-            s == start && self.back_edges.get(after).is_none_or(|next| next.0 > end)
+            // (The end of a loop that a `try_call` closes is right after it,
+            // where the next block starts.)
+            let is_after = |next: u32| {
+                next > end || next == end && self.try_calls.binary_search(&(end - 1)).is_ok()
+            };
+            s == start && (self.back_edges.get(after)).is_none_or(|next| is_after(next.0))
         })
     }
 
@@ -4208,7 +4224,7 @@ impl Codegen {
                 let live = self.call_live(inst, ext.sig.call_conv);
                 self.sync_vars(true, live);
                 self.call(f, Target::Func(ext.id), &ext.sig, args, out)?;
-                self.after_call(ext.sig.call_conv, live);
+                self.after_call(ext.sig.call_conv, live, false);
                 self.call_result(f, inst);
             }
             InstData::CallIndirect {
@@ -4220,7 +4236,7 @@ impl Codegen {
                 let live = self.call_live(inst, s.call_conv);
                 self.sync_vars(true, live);
                 self.call(f, Target::Value(target), s, args, out)?;
-                self.after_call(s.call_conv, live);
+                self.after_call(s.call_conv, live, false);
                 self.call_result(f, inst);
             }
             InstData::TryCall { func, args, dests } => {
@@ -4270,6 +4286,7 @@ impl Codegen {
                     return Ok(());
                 }
                 // What its cell holds.
+                out.links_read.push(id);
                 let a = &mut self.asm;
                 a.movabs(RAX, 0);
                 out.relocs.push(Reloc {
@@ -4513,6 +4530,13 @@ impl Codegen {
                     && let (x, y) = self.mask_last(f, x, y)
                     // (A constant from a block laid out later is not folded.)
                     && self.konst[x.index()].is_none()
+                    // (`fold_bit_tests` drops the constant of a cleared bit,
+                    // either operand, where it does not see that the test
+                    // comes next.)
+                    && self.span[x.index()].uses > 0
+                    && (self.konst[y.index()].is_some()
+                        || self.span[y.index()].uses > 0
+                        || high_bit(f, y).is_some())
                     && (self.unread(f, r, true)
                         || self.konst[y.index()].is_some() && self.tested_next(f, r, next))
                 {
@@ -5631,7 +5655,7 @@ impl Codegen {
         // (Registers come back after the return address, which the landing pad
         // is found by.)
         let live = self.var_live_in.get(normal.block.index()).copied();
-        self.after_call(sig.call_conv, live.unwrap_or(0));
+        self.after_call(sig.call_conv, live.unwrap_or(0), true);
         let params = f.block_params(normal.block);
         let returns = sig.returns.len();
         let args = f.list(normal.args);

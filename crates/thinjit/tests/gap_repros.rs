@@ -1,6 +1,4 @@
-//! Tests that reproduce the open findings of docs/gap-audit-2026-12-22.md. Each
-//! asserts the correct behaviour, so it fails until its bug is fixed, and is
-//! ignored until then: `cargo test -p thinjit --test gap_repros -- --ignored`.
+//! Tests of the bugs of docs/gap-audit-2026-12-22.md, which each reproduced.
 
 use Type::*;
 use thinjit::ir::JumpTable;
@@ -35,7 +33,6 @@ fn seven() -> Function {
 /// `set_link(f, None)` of a function that is no link must fail, as
 /// `set_link(f, Some(..))` does, and leave the function callable.
 #[test]
-#[ignore = "gap audit 1.2: `set_link(f, None)` clears any function's address"]
 fn set_link_none_rejects_what_is_no_link() {
     let mut m = Module::new();
     let external = m.declare_extern("external", returns_i64(), forty_two as *const u8);
@@ -52,7 +49,6 @@ fn set_link_none_rejects_what_is_no_link() {
 
 /// `set_link` of ids the module never gave must be an error, not a panic.
 #[test]
-#[ignore = "gap audit 1.2: `set_link` panics on an id that was not declared"]
 fn set_link_rejects_undeclared_ids() {
     let mut m = Module::new();
     let link = m.declare_link("link", returns_i64());
@@ -72,7 +68,6 @@ fn set_link_rejects_undeclared_ids() {
 /// is installed: compiled as it is, it reads the function's code, or says that
 /// a function not yet defined may be called.
 #[test]
-#[ignore = "gap audit 1.3: `is_linked` of a function that is no link is accepted"]
 fn is_linked_rejects_what_is_no_link() {
     let mut accepted = Vec::new();
     for near in [false, true] {
@@ -132,7 +127,6 @@ fn refused(body: impl FnOnce(&mut FunctionBuilder)) -> bool {
 }
 
 #[test]
-#[ignore = "gap audit 4.1: `finalize` panics on a missing block when a block is cold"]
 fn finalize_leaves_a_branch_to_a_missing_block_to_verify() {
     let got = refused(|b| {
         b.ins().jump(Block::from_index(9), &[]);
@@ -141,7 +135,6 @@ fn finalize_leaves_a_branch_to_a_missing_block_to_verify() {
 }
 
 #[test]
-#[ignore = "gap audit 4.1: `finalize` panics on a missing jump table when a block is cold"]
 fn finalize_leaves_a_missing_jump_table_to_verify() {
     let got = refused(|b| {
         let x = b.ins().iconst(I64, 0);
@@ -151,7 +144,6 @@ fn finalize_leaves_a_missing_jump_table_to_verify() {
 }
 
 #[test]
-#[ignore = "gap audit 4.1: `finalize` panics on a missing entry when a block is cold"]
 fn finalize_leaves_a_missing_entry_to_verify() {
     let got = refused(|b| {
         b.ins().return_(&[]);
@@ -162,10 +154,8 @@ fn finalize_leaves_a_missing_entry_to_verify() {
 }
 
 /// A block added after `finalize` laid out the cold blocks has code too, or
-/// the function is refused. (On x86-64 a release build jumps to a wrong address
-/// today, which ends the test process.)
+/// the function is refused.
 #[test]
-#[ignore = "gap audit 4.2: a block added after `finalize` gets no code"]
 fn block_added_after_finalize_is_compiled() {
     let mut m = Module::new();
     let sig = Signature::new(&[I64], &[I64]);
@@ -263,7 +253,6 @@ mod x64 {
 
     /// A constant between the `band` and what tests it.
     #[test]
-    #[ignore = "gap audit 2.3: a dropped clear-bit constant is read"]
     fn clear_bit_const_with_dropped_const_before_the_test() {
         let mut m = Module::new();
         let (p, _) = build(&mut m, Signature::new(&[I64, I64], &[I64]), |b, p| {
@@ -284,7 +273,6 @@ mod x64 {
 
     /// A load of a variable in a register between them.
     #[test]
-    #[ignore = "gap audit 2.3: a dropped clear-bit constant is read"]
     fn clear_bit_const_with_aliased_load_before_the_test() {
         let mut m = Module::new();
         let (p, _) = build(&mut m, Signature::new(&[I64, I64], &[I64]), |b, p| {
@@ -307,9 +295,32 @@ mod x64 {
         }
     }
 
+    /// The same with a constant of one high bit as the other operand, in either
+    /// order: found by the random functions, not by the audit.
+    #[test]
+    fn clear_bit_const_with_a_high_bit_const() {
+        for swapped in [false, true] {
+            let mut m = Module::new();
+            let (p, _) = build(&mut m, Signature::new(&[I64, I64], &[I64]), |b, p| {
+                let x = b.ins().iconst(I64, 1i64 << 62);
+                let mask = b.ins().iconst(I64, !(1i64 << 31));
+                let r = match swapped {
+                    false => b.ins().band(x, mask),
+                    true => b.ins().band(mask, x),
+                };
+                let bit = b.ins().iconst(I64, 1i64 << 41);
+                let s = b.ins().select(r, p[0], p[1]);
+                let t = b.ins().bor(s, bit);
+                b.ins().return_(&[t]);
+            });
+            // SAFETY: a function of that signature.
+            let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(p) };
+            assert_eq!((swapped, f(5, 9)), (swapped, 5 | 1 << 41));
+        }
+    }
+
     /// `k` read at the head of a loop whose way back is a `try_call`.
     #[test]
-    #[ignore = "gap audit 2.1: a value live around a `try_call` back edge is kept in a clobbered register"]
     fn value_live_around_a_try_call_back_edge() {
         let mut m = Module::new();
         let hs = Signature::new(&[I64], &[I64]);
@@ -349,7 +360,6 @@ mod x64 {
 
     /// A pinned parameter passed on the normal edge of an internal `try_call`.
     #[test]
-    #[ignore = "gap audit 2.2: a pinned parameter is not read back after an internal `try_call`"]
     fn pinned_param_as_normal_arg_of_internal_try_call() {
         let mut m = Module::new();
         let hs = Signature::new(&[I64], &[I64]).with_call_conv(CallConv::Internal);
@@ -376,7 +386,6 @@ mod x64 {
 
     /// A pinned parameter read at the head of a loop closed by the call.
     #[test]
-    #[ignore = "gap audit 2.2: a pinned parameter is not read back after an internal `try_call`"]
     fn pinned_param_around_an_internal_try_call_back_edge() {
         let mut m = Module::new();
         let hs = Signature::new(&[I64], &[I64]).with_call_conv(CallConv::Internal);
@@ -410,7 +419,6 @@ mod x64 {
     /// A second entry's parameter, stored to a variable in a register, read in
     /// a block laid out before the entry after the variable is set again.
     #[test]
-    #[ignore = "gap audit 2.4: an entry's parameter shares the register of a variable that is overwritten"]
     fn entry_param_computed_into_a_variable_set_in_an_earlier_block() {
         let mut m = Module::new();
         let sig = Signature::new(&[I64], &[I64]);
@@ -551,14 +559,12 @@ mod a64 {
 
     /// Dispatched by compares.
     #[test]
-    #[ignore = "gap audit 3.1: the block after a `br_table` believes the default edge ran"]
     fn br_table_next_block_does_not_inherit_default_edge_kept_regs() {
         br_table_next_block(1);
     }
 
     /// Dispatched through a table.
     #[test]
-    #[ignore = "gap audit 3.1: the block after a `br_table` believes the default edge ran"]
     fn large_br_table_next_block_does_not_inherit_default_edge_kept_regs() {
         br_table_next_block(6);
     }
@@ -567,7 +573,6 @@ mod a64 {
     /// starts with the `kept_regs` of the normal return, though the unwinder has
     /// overwritten all registers on the way to it.
     #[test]
-    #[ignore = "gap audit 3.2: a landing pad right after its `try_call` believes the call returned"]
     fn pad_laid_out_after_try_call_does_not_inherit_kept_regs() {
         const N: usize = 12;
         let mut m = Module::new();
@@ -607,7 +612,6 @@ mod a64 {
     /// The same with an internal callee: what the pad's block inherits are the
     /// moves of the normal edge, which has not been taken.
     #[test]
-    #[ignore = "gap audit 3.2: a landing pad right after its `try_call` believes the call returned"]
     fn pad_laid_out_after_internal_try_call_does_not_inherit_kept_regs() {
         let mut m = Module::new();
         let hsig = Signature::new(&[I64], &[]).with_call_conv(CallConv::Internal);

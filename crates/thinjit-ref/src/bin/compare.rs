@@ -18,10 +18,6 @@ use thinjit_ref::generate::{
     Rng, Shape, declare_helpers, declare_reference_helpers, generate, reference_externs, signature,
 };
 
-/// How many helpers there are, declared before the functions
-/// (`declare_helpers`).
-const HELPERS: usize = 3;
-
 const RUNS: usize = 5;
 
 struct Workload {
@@ -101,13 +97,12 @@ fn cranelift(funcs: &[Function], opt: &str, regalloc: &str, translate_only: bool
     best(|| {
         let mut r = Reference::with_regalloc(opt, regalloc, &reference_externs());
         declare_reference_helpers(&mut r);
-        for f in funcs {
-            r.declare_function(&f.name, &signature());
-        }
+        let ids: Vec<FuncId> = (funcs.iter())
+            .map(|f| r.declare_function(&f.name, &signature()))
+            .collect();
         let start = Instant::now();
         let mut code = 0;
-        for (n, f) in funcs.iter().enumerate() {
-            let id = FuncId::from_index(n + HELPERS);
+        for (&id, f) in ids.iter().zip(funcs) {
             if translate_only {
                 r.translate_only(f);
             } else {
@@ -245,14 +240,15 @@ fn main() {
         for (name, opt, regalloc) in CRANELIFT {
             let mut c = Reference::with_regalloc(opt, regalloc, &reference_externs());
             declare_reference_helpers(&mut c);
-            for (n, f) in funcs.iter().enumerate() {
-                c.declare_function(&f.name, &signature());
-                c.define(FuncId::from_index(n + HELPERS), f);
-            }
-            c.finalize();
-            let theirs: Vec<*const u8> = (0..funcs.len())
-                .map(|n| c.get(FuncId::from_index(n + HELPERS)))
+            let ids: Vec<FuncId> = (funcs.iter())
+                .map(|f| {
+                    let id = c.declare_function(&f.name, &signature());
+                    c.define(id, f);
+                    id
+                })
                 .collect();
+            c.finalize();
+            let theirs: Vec<*const u8> = ids.iter().map(|&id| c.get(id)).collect();
             let t = run_time(&theirs, &inputs);
             print!(
                 " | {name} {:>8.3}ms (thinjit {:.2}x slower)",
@@ -268,12 +264,10 @@ fn main() {
 mod tests {
     use super::*;
 
-    /// The functions compared are numbered after the helpers in the reference:
-    /// `cranelift` must define them, not a helper.
+    /// `cranelift` compiles the functions it is given, whatever number of
+    /// helpers is declared before them.
     #[test]
-    #[ignore = "gap audit 1.7: `HELPERS` is 3, but 6 helpers are declared"]
     fn cranelift_defines_what_it_is_given() {
-        assert_eq!(HELPERS, reference_externs().len());
         let mut func = Function::default();
         let shape = Shape {
             blocks: 1,

@@ -119,8 +119,9 @@ impl Gen<'_, '_> {
                 let at = self.address();
                 let off = self.offset(I32);
                 let v = self.int();
-                match self.rng.below(2) {
+                match self.rng.below(3) {
                     0 => self.b.ins().istore32(v, at, off),
+                    1 => self.b.ins().istore16(v, at, off),
                     _ => self.b.ins().istore8(v, at, off),
                 };
             }
@@ -139,8 +140,12 @@ impl Gen<'_, '_> {
             14 => {
                 let at = self.address();
                 let off = self.offset(I32);
-                let v = match self.rng.below(2) {
+                let v = match self.rng.below(6) {
                     0 => self.b.ins().uload32(I64, at, off),
+                    1 => self.b.ins().sload32(I64, at, off),
+                    2 => self.b.ins().uload16(I64, at, off),
+                    3 => self.b.ins().sload16(I64, at, off),
+                    4 => self.b.ins().uload8(I64, at, off),
                     _ => self.b.ins().sload8(I64, at, off),
                 };
                 self.ints.push(v);
@@ -183,13 +188,22 @@ impl Gen<'_, '_> {
             19 => {
                 let at = self.address();
                 let v = self.int();
-                let r = match self.rng.below(3) {
+                let r = match self.rng.below(5) {
                     0 => {
                         let f = self.b.import_function(self.swap, signature());
                         let call = self.b.ins().call(f, &[at, v]);
                         self.b.inst_results(call)[0]
                     }
                     1 => self.b.ins().atomic_rmw(AtomicRmwOp::Add, at, v),
+                    2 => {
+                        let was = self.b.ins().load(I64, at, 0);
+                        self.b.ins().atomic_cas(at, was, v)
+                    }
+                    3 => {
+                        self.b.ins().store(v, at, 0);
+                        self.b.ins().fence();
+                        self.b.ins().load(I64, at, 0)
+                    }
                     _ => {
                         self.b.ins().atomic_store(v, at);
                         self.b.ins().atomic_load(I64, at)

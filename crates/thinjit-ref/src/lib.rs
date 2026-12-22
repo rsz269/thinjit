@@ -203,7 +203,9 @@ impl Reference {
         }
         let slots: Vec<cl::StackSlot> = (0..func.num_stack_slots())
             .map(|n| {
+                // (Zeroed 8 bytes at a time, below.)
                 let size = func.stack_slot_size(thinjit::StackSlot::from_index(n));
+                let size = size.next_multiple_of(8);
                 b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3))
             })
             .collect();
@@ -354,8 +356,8 @@ impl Reference {
                         offset,
                     } => {
                         let (p, t) = (v(&vals, addr), cl_type(ty));
+                        let flags = if notrap { flags.with_notrap() } else { flags };
                         vec![match (access, signed) {
-                            _ if notrap => b.ins().load(t, flags.with_notrap(), p, offset),
                             _ if access == ty => b.ins().load(t, flags, p, offset),
                             (Type::I8, false) => b.ins().uload8(t, flags, p, offset),
                             (Type::I8, true) => b.ins().sload8(t, flags, p, offset),

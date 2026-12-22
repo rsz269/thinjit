@@ -220,15 +220,15 @@ impl Asm {
     pub fn finish(&mut self) {
         for &(at, l) in &self.fixups {
             let target = self.labels[l.0 as usize];
-            debug_assert_ne!(target, UNBOUND, "a jump to an unbound label");
+            assert_ne!(target, UNBOUND, "a jump to an unbound label");
             let rel = target as i32 - (at as i32 + 4);
             self.buf[at as usize..at as usize + 4].copy_from_slice(&rel.to_le_bytes());
         }
         for &(at, table, target) in &self.entries {
             let tbl = self.labels[table.0 as usize];
             let tgt = self.labels[target.0 as usize];
-            debug_assert_ne!(tbl, UNBOUND, "a jump table entry with an unbound table");
-            debug_assert_ne!(tgt, UNBOUND, "a jump table entry with an unbound target");
+            assert_ne!(tbl, UNBOUND, "a jump table entry with an unbound table");
+            assert_ne!(tgt, UNBOUND, "a jump table entry with an unbound target");
             let rel = tgt as i32 - tbl as i32;
             self.buf[at as usize..at as usize + 4].copy_from_slice(&rel.to_le_bytes());
         }
