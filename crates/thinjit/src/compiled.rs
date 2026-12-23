@@ -137,6 +137,7 @@ pub struct CompiledFunction {
     pub(crate) internal_calls: Vec<(u32, SourceLoc)>,
     pub(crate) frame: Frame,
     pub(crate) entries: Vec<u32>,
+    pub(crate) entry_sigs: Vec<Signature>,
     pub(crate) cold_start: Option<u32>,
     /// Whether a loop in it starts at a multiple of `LOOP_ALIGN` from its start.
     pub(crate) loops_aligned: bool,
@@ -156,6 +157,7 @@ impl CompiledFunction {
         self.internal_calls.clear();
         self.frame = Frame::default();
         self.entries.clear();
+        self.entry_sigs.clear();
         self.cold_start = None;
         self.loops_aligned = false;
     }

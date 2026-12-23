@@ -1072,6 +1072,101 @@ fn entries_besides_the_first() {
     );
 }
 
+/// A link stands for an entry added to a function, or for its start; a
+/// function's entries are those of its last finalized definition. Near calls
+/// and calls through a cell.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn links_to_entries() {
+    let sig = Signature::new(&[I64, I64], &[I64]).with_call_conv(CallConv::Pinned);
+    // f(c, x) = x + k, and an entry for each of `more`: x + it.
+    let define = |m: &mut Module, id: FuncId, k: i64, more: &[i64]| {
+        let mut func = Function::new("f", sig.clone());
+        let mut b = FunctionBuilder::new(&mut func);
+        let (first, body) = (b.create_block(), b.create_block());
+        b.append_block_params_for_function_params(first);
+        let n = b.append_block_param(body, I64);
+        b.switch_to_block(first);
+        let start = b.ins().iconst(I64, k);
+        b.ins().jump(body, &[start]);
+        for &k in more {
+            let e = b.create_entry_block(sig.clone());
+            b.switch_to_block(e);
+            let v = b.ins().iconst(I64, k);
+            b.ins().jump(body, &[v]);
+        }
+        b.switch_to_block(body);
+        let x = b.func.pinned_values()[1].unwrap();
+        let r = b.ins().iadd(x, n);
+        b.ins().return_(&[r]);
+        b.finalize();
+        m.define_function(id, &func).unwrap();
+    };
+    // Of another module: declared in none here.
+    let mut bigger = Module::new();
+    let ids = (0..9).map(|_| bigger.declare_function("g", sig.clone()));
+    let unknown = ids.last().unwrap();
+    for mut m in [Module::with_code_near(triple as *const u8), Module::new()] {
+        let f = m.declare_function("f", sig.clone());
+        let (link, other) = (
+            m.declare_link("link", sig.clone()),
+            m.declare_link("other", Signature::new(&[I64], &[I64])),
+        );
+        // What the link gives for (0, x), or -1 where it is not set.
+        let (caller, func) = build(&mut m, "caller", &[I64], &[I64], |b, p| {
+            let link = b.import_function(link, sig.clone());
+            let (yes, no) = (b.create_block(), b.create_block());
+            let set = b.ins().is_linked(link);
+            b.ins().brif(set, yes, &[], no, &[]);
+            b.switch_to_block(yes);
+            let zero = b.ins().iconst(I64, 0);
+            let c = b.ins().call(link, &[zero, p[0]]);
+            let r = b.inst_results(c)[0];
+            b.ins().return_(&[r]);
+            b.switch_to_block(no);
+            let none = b.ins().iconst(I64, -1);
+            b.ins().return_(&[none]);
+        });
+        m.define_function(caller, &func).unwrap();
+        define(&mut m, f, 100, &[200, 300]);
+        // Not finalized yet.
+        assert!(m.set_link_to_entry(link, f, 0).is_err());
+        m.finalize().unwrap();
+        let code = m.get_function(caller).unwrap();
+        // SAFETY: `caller`, with its signature; `m` is dropped after the calls.
+        let call: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(code) };
+        let mut got = vec![call(1)];
+        for entry in [Some(0), None, Some(1), Some(0)] {
+            match entry {
+                Some(n) => m.set_link_to_entry(link, f, n).unwrap(),
+                None => m.set_link(link, Some(f)).unwrap(),
+            }
+            got.push(call(1));
+        }
+        // Refused, the link left as it is: no such entry or function, another
+        // signature, what is no link.
+        let refused = [
+            m.set_link_to_entry(link, f, 2),
+            m.set_link_to_entry(link, caller, 0),
+            m.set_link_to_entry(link, unknown, 0),
+            m.set_link_to_entry(other, f, 0),
+            m.set_link_to_entry(f, f, 0),
+        ];
+        got.push(refused.iter().filter(|r| r.is_err()).count() as i64);
+        got.push(call(1));
+        // Defined again: the link goes on to the old code until it is set.
+        define(&mut m, f, 1000, &[2000]);
+        m.finalize().unwrap();
+        got.push(call(1));
+        assert!(m.set_link_to_entry(link, f, 1).is_err());
+        m.set_link_to_entry(link, f, 0).unwrap();
+        got.push(call(1));
+        m.set_link(link, None).unwrap();
+        got.push(call(1));
+        assert_eq!(got, [-1, 201, 101, 301, 201, 5, 201, 201, 2001, -1]);
+    }
+}
+
 /// Entries the verifier refuses, and branches to one.
 #[test]
 fn verifier_checks_entries() {

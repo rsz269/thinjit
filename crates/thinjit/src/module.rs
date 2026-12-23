@@ -69,12 +69,18 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Entries added to a function (`Function::add_entry`), by number: where each
+/// starts, and what it takes and returns.
+type Entries = Vec<(usize, Signature)>;
+
 struct Decl {
     name: String,
     sig: Signature,
     kind: Kind,
     /// Where calls find the function's code. Boxed, so its address is stable.
     cell: Box<AtomicUsize>,
+    /// Those of the finalized code.
+    entries: Entries,
     /// For a link, the finalized code that tests it or calls it directly: the
     /// address of what is rewritten there.
     sites: Vec<(usize, Site)>,
@@ -167,9 +173,9 @@ pub struct Module {
     /// What `define_function` compiled last, kept to reuse its buffers.
     compiled: CompiledFunction,
     /// Code installed but not yet in executable memory, and where each
-    /// function's starts in it.
+    /// function's and its added entries start in it.
     pending: Vec<u8>,
-    pending_funcs: Vec<(FuncId, usize)>,
+    pending_funcs: Vec<(FuncId, usize, Entries)>,
     /// Landing pads of pending code: return address and pad, as offsets in
     /// `pending`.
     pending_pads: Vec<(usize, usize)>,
@@ -272,11 +278,7 @@ impl Module {
     /// again, the link still goes to the old code until this is called again.
     /// When this fails, the link is as it was.
     pub fn set_link(&mut self, link: FuncId, target: Option<FuncId>) -> Result<(), Error> {
-        let Some(l) = (self.decls.get(link.index())).filter(|l| l.kind == Kind::Link) else {
-            return Err(Error::Define(format!(
-                "{link} is not a link of this module"
-            )));
-        };
+        let l = self.link(link)?;
         let to = match target {
             Some(id) => {
                 let Some(d) = self.decls.get(id.index()) else {
@@ -296,6 +298,39 @@ impl Module {
             }
             None => 0,
         };
+        self.point(link, to)
+    }
+
+    /// Has link `link` stand for the entry numbered `entry`, from 0, of those
+    /// `Function::add_entry` added to `target`, a finalized function of this
+    /// module; the entry has the link's signature. As `set_link` otherwise.
+    pub fn set_link_to_entry(
+        &mut self,
+        link: FuncId,
+        target: FuncId,
+        entry: usize,
+    ) -> Result<(), Error> {
+        let l = self.link(link)?;
+        let entries = self.decls.get(target.index()).map(|d| &d.entries[..]);
+        let found = entries.unwrap_or_default().get(entry);
+        let Some(&(to, _)) = found.filter(|(_, sig)| *sig == l.sig) else {
+            return Err(Error::Define(format!(
+                "{} cannot link to entry {entry} of {target}: that is not an added entry, \
+                 with its signature, of a finalized function",
+                l.name
+            )));
+        };
+        self.point(link, to)
+    }
+
+    /// The declaration of link `id`.
+    fn link(&self, id: FuncId) -> Result<&Decl, Error> {
+        let decl = self.decls.get(id.index()).filter(|l| l.kind == Kind::Link);
+        decl.ok_or_else(|| Error::Define(format!("{id} is not a link of this module")))
+    }
+
+    /// Has link `link` stand for the code at `to`, or for none (0).
+    fn point(&mut self, link: FuncId, to: usize) -> Result<(), Error> {
         let decl = &mut self.decls[link.index()];
         let from = decl.cell.load(Ordering::Relaxed);
         if to == from {
@@ -325,6 +360,7 @@ impl Module {
             sig,
             kind,
             cell: Box::new(AtomicUsize::new(addr)),
+            entries: Vec::new(),
             sites: Vec::new(),
         });
         FuncId::new(self.decls.len() - 1)
@@ -441,7 +477,9 @@ impl Module {
         };
         let start = self.pending.len().next_multiple_of(align);
         self.pending.resize(start, 0xcc);
-        self.pending_funcs.push((id, start));
+        let entries = compiled.entries.iter().zip(&compiled.entry_sigs);
+        let entries = entries.map(|(&at, sig)| (start + at as usize, sig.clone()));
+        self.pending_funcs.push((id, start, entries.collect()));
         self.pending.extend_from_slice(&compiled.code);
         let end = self.pending.len();
         self.pending_frames.push((start, end, compiled.frame));
@@ -499,10 +537,11 @@ impl Module {
         }
         // Published last, with release stores: a thread that sees the new
         // address sees the code behind it.
-        for &(id, offset) in &self.pending_funcs {
-            self.decls[id.index()]
-                .cell
-                .store(base + offset, Ordering::Release);
+        for (id, offset, mut entries) in self.pending_funcs.drain(..) {
+            entries.iter_mut().for_each(|e| e.0 += base);
+            let decl = &mut self.decls[id.index()];
+            decl.entries = entries;
+            decl.cell.store(base + offset, Ordering::Release);
         }
         self.clear_pending();
         Ok(())

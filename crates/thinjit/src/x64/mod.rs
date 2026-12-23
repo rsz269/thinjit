@@ -686,8 +686,9 @@ impl Codegen {
         for &(ret, stub) in &self.pads {
             out.landing_pads.push((ret, self.asm.offset(stub)));
         }
-        for (b, _) in func.entries() {
+        for (b, sig) in func.entries() {
             out.entries.push(self.asm.offset(self.labels[b.index()]));
+            out.entry_sigs.push(sig.clone());
         }
         out.code.extend_from_slice(&self.asm.buf);
         // The return address, the saved `rbp` if there is one, and the frame.
