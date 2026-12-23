@@ -52,8 +52,8 @@
 //! right shifts, extensions, conversions) extend first.
 //!
 //! The frame: `push rbp; mov rbp, rsp; sub rsp, N`, then value slots, stack
-//! slots, a scratch area for branch arguments, and the callee-saved registers
-//! the function uses. An internal function (`CallConv::is_internal`) keeps no
+//! slots, a scratch area for branch arguments (if a block has many), and the
+//! callee-saved registers the function uses. An internal function (`CallConv::is_internal`) keeps no
 //! frame pointer in a register: `sub rsp, N`, the frame addressed from `rsp`,
 //! and `add rsp, N; ret`. Its frame pointer is where its return address is,
 //! and its slots start right under that. A walker of the stack
@@ -292,6 +292,9 @@ pub struct Codegen {
     /// those it takes a register back from (`place_values`).
     unplaced: Vec<u32>,
     evicted: Vec<u32>,
+    /// Values read before too, that the first step to what a `return` gives
+    /// starts from, with that step (`place_returned`).
+    returned_from: Vec<(Value, Inst)>,
     merged: Vec<u32>,
     /// By instruction: it makes no code (a constant without a slot, or one
     /// folded).
@@ -427,6 +430,8 @@ fn float_cond(cc: FloatCC) -> Option<Cond> {
     }
 }
 
+/// How many values `moves` moves at once without the scratch area.
+const MOST_MOVES: usize = 16;
 const NO_SPLIT: usize = usize::MAX;
 
 /// What a branch tests in the flags.
@@ -2102,6 +2107,7 @@ impl Codegen {
             }
         }
         self.join_params(f);
+        self.place_returned(f);
         // The frame and stack pointers are in their own registers throughout.
         for &i in &self.pointers {
             let r = f.inst_results(i)[0];
@@ -2474,6 +2480,12 @@ impl Codegen {
                 self.reg[v.index()] = self.reg[p.index()];
                 self.xreg[v.index()] = self.xreg[p.index()];
                 self.disp[v.index()] = self.disp[p.index()];
+            }
+        }
+        for n in 0..self.returned_from.len() {
+            let (x, user) = self.returned_from[n];
+            if self.rax_is_free(f, x, user) {
+                self.reg[x.index()] = RAX.0;
             }
         }
         if self.early.is_empty() {
@@ -3130,6 +3142,251 @@ impl Codegen {
         }
     }
 
+    /// Gives `rax` to what each `return` gives, and to what that is computed
+    /// from, step by step: where the one use of a value is the next instruction
+    /// that makes code, and no other way leads there. Nothing in between writes
+    /// `rax`, then.
+    fn place_returned(&mut self, f: &Function) {
+        self.returned_from.clear();
+        for &b in f.layout() {
+            let Some(&last) = f.block_insts(b).last() else {
+                continue;
+            };
+            let InstData::Return { args } = f.inst(last) else {
+                continue;
+            };
+            let (mut value, mut user) = (f.list(*args).first().copied(), last);
+            while let Some(v) = value
+                && let ValueDef::Result(def, 0) = f.value_def(v)
+                && f.value_type(v) == Type::I64
+                && self.span[v.index()].uses == 1
+                && self.konst[v.index()].is_none()
+                && !self.no_code[def.index()]
+                && self.reg[v.index()] == NO_REG
+                && self.leads_to(f, def, self.span[v.index()].first, user)
+            {
+                let operand = match *f.inst(def) {
+                    InstData::Load { .. } => None,
+                    InstData::Binary { op, args: [x, y] } => match op {
+                        BinaryOp::Iadd
+                        | BinaryOp::Isub
+                        | BinaryOp::Band
+                        | BinaryOp::Bor
+                        | BinaryOp::Bxor => Some(x),
+                        BinaryOp::Ishl | BinaryOp::Sshr | BinaryOp::Ushr
+                            if self.konst[y.index()].is_some() =>
+                        {
+                            Some(x)
+                        }
+                        _ => break,
+                    },
+                    InstData::Overflow {
+                        op: OverflowOp::Sadd | OverflowOp::Ssub,
+                        args: [x, _],
+                    } => Some(x),
+                    _ => break,
+                };
+                self.reg[v.index()] = RAX.0;
+                (value, user) = (operand, def);
+            }
+            if user != last
+                && let Some(x) = value
+                && let ValueDef::Result(def, _) = f.value_def(x)
+                && matches!(f.inst(def), InstData::Load { .. })
+                && self.span[x.index()].uses > 1
+            {
+                self.returned_from.push((x, user));
+            }
+        }
+    }
+
+    /// Whether nothing writes `rax` from the load of `x` until `user`, the last
+    /// of its uses, which computes in `rax` from it; now that the other values
+    /// have their places. Knows the few instructions of a check.
+    fn rax_is_free(&self, f: &Function, x: Value, user: Inst) -> bool {
+        let gpr = |v: Value| {
+            let r = self.reg[v.index()];
+            r != NO_REG && r != RAX.0
+        };
+        let read = |v: Value| gpr(v) || self.konst[v.index()].is_some();
+        let uses = |inst: Inst| {
+            let mut n = 0;
+            for_each_operand(f, inst, |v| n += u32::from(v == x));
+            n
+        };
+        let ValueDef::Result(def, _) = f.value_def(x) else {
+            return false;
+        };
+        let at = self.span[x.index()].first;
+        let k = f
+            .layout()
+            .partition_point(|b| self.block_start[b.index()] < at)
+            - 1;
+        let mut insts = f.block_insts(f.layout()[k]);
+        let Some(k) = insts.iter().position(|&i| i == def) else {
+            return false;
+        };
+        insts = &insts[k + 1..];
+        let mut seen = 0;
+        // The mask or the bool that the next instruction reads from the flags.
+        let mut in_flags = None;
+        for _ in 0..24 {
+            let mut code = insts.iter().enumerate();
+            let Some((k, &next)) = code.find(|(_, i)| !self.no_code[i.index()]) else {
+                return false;
+            };
+            insts = &insts[k + 1..];
+            seen += uses(next);
+            // (Read by any other than the next, it would have been in `rax`.)
+            let flags = in_flags.take();
+            if flags.is_some_and(|t| {
+                let mut read = false;
+                for_each_operand(f, next, |v| read |= v == t);
+                !read
+            }) {
+                return false;
+            }
+            if next == user {
+                return match *f.inst(user) {
+                    InstData::Binary { args: [a, b], .. }
+                    | InstData::Overflow { args: [a, b], .. } => {
+                        a == x && b != x && read(b) && seen == self.span[x.index()].uses
+                    }
+                    _ => false,
+                };
+            }
+            let to = match *f.inst(next) {
+                InstData::Load { ty, addr, .. } => {
+                    let r = f.inst_results(next)[0];
+                    if ty != Type::I64
+                        || !gpr(r)
+                        || !gpr(addr)
+                        || self.span[r.index()].uses < 2
+                        || self.forwarded(next).is_some()
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+                InstData::Binary {
+                    op: op @ (BinaryOp::Band | BinaryOp::Bor),
+                    args: [a, b],
+                } => {
+                    let r = f.inst_results(next)[0];
+                    if f.value_type(a) != Type::I64 || !read(a) && a != x || !read(b) && b != x {
+                        return false;
+                    }
+                    // (It may have a register, not written if it is in the flags.)
+                    in_flags =
+                        (op == BinaryOp::Band && self.span[r.index()].uses == 1).then_some(r);
+                    if in_flags.is_none() && !gpr(r) {
+                        return false;
+                    }
+                    continue;
+                }
+                InstData::Icmp {
+                    cc: IntCC::Eq | IntCC::Ne,
+                    args: [t, zero],
+                } if flags == Some(t) && self.konst[zero.index()] == Some(0) => {
+                    let r = f.inst_results(next)[0];
+                    if self.span[r.index()].uses != 1 {
+                        return false;
+                    }
+                    in_flags = Some(r);
+                    continue;
+                }
+                InstData::Brif {
+                    cond,
+                    then_dest,
+                    else_dest,
+                } if flags == Some(cond)
+                    && then_dest.args.is_empty()
+                    && else_dest.args.is_empty()
+                    && f.is_cold(then_dest.block) != f.is_cold(else_dest.block) =>
+                {
+                    match f.is_cold(then_dest.block) {
+                        true => else_dest.block,
+                        false => then_dest.block,
+                    }
+                }
+                InstData::Jump { dest } if dest.args.is_empty() => dest.block,
+                _ => return false,
+            };
+            if f.is_entry(to) || self.entered[to.index()].count != 1 {
+                return false;
+            }
+            insts = f.block_insts(to);
+        }
+        false
+    }
+
+    /// Whether `user` is the next instruction that makes code after `def`, at
+    /// position `at`, in its block or in one entered from there alone; but for a
+    /// branch on the overflow flag that `def` leaves.
+    fn leads_to(&self, f: &Function, def: Inst, at: u32, user: Inst) -> bool {
+        let k = f
+            .layout()
+            .partition_point(|b| self.block_start[b.index()] < at)
+            - 1;
+        let mut insts = f.block_insts(f.layout()[k]);
+        let Some(k) = insts.iter().position(|&i| i == def) else {
+            return false;
+        };
+        insts = &insts[k + 1..];
+        // (A jump is met here even from a block that `thread_jumps` leaves out.)
+        for _ in 0..16 {
+            let mut code = insts.iter().filter(|i| !self.no_code[i.index()]);
+            let Some(&next) = code.next() else {
+                return false;
+            };
+            if next == user {
+                return true;
+            }
+            let to = match *f.inst(next) {
+                InstData::Jump { dest } if dest.args.is_empty() => dest.block,
+                InstData::Icmp {
+                    cc: IntCC::Eq | IntCC::Ne,
+                    args: [x, y],
+                } if matches!(f.inst(def), InstData::Overflow { .. })
+                    && x == f.inst_results(def)[1]
+                    && self.span[x.index()].uses == 1
+                    && self.konst[y.index()] == Some(0) =>
+                {
+                    let Some(&brif) = code.next() else {
+                        return false;
+                    };
+                    let InstData::Brif {
+                        cond,
+                        then_dest,
+                        else_dest,
+                    } = *f.inst(brif)
+                    else {
+                        return false;
+                    };
+                    let cold = |d: BlockCall| f.is_cold(d.block);
+                    if cond != f.inst_results(next)[0]
+                        || self.span[cond.index()].uses != 1
+                        || !then_dest.args.is_empty()
+                        || !else_dest.args.is_empty()
+                        || cold(then_dest) == cold(else_dest)
+                    {
+                        return false;
+                    }
+                    match cold(then_dest) {
+                        true => else_dest.block,
+                        false => then_dest.block,
+                    }
+                }
+                _ => return false,
+            };
+            if f.is_entry(to) || self.entered[to.index()].count != 1 {
+                return false;
+            }
+            insts = f.block_insts(to);
+        }
+        false
+    }
+
     /// The next instruction in the block that makes code, and its place.
     fn next_code(&self, f: &Function) -> Option<(Inst, usize)> {
         let insts = f.block_insts(self.block.expect("in a block"));
@@ -3592,7 +3849,11 @@ impl Codegen {
                 self.slot_disp.push(-(func.frame_slot_size() as i32));
                 continue;
             }
-            let bytes = (i64::from(func.stack_slot_size(slot)) + 7) & !7;
+            // One whose stores are all dropped is never touched.
+            let bytes = match self.unread[n] {
+                1 => 0,
+                _ => (i64::from(func.stack_slot_size(slot)) + 7) & !7,
+            };
             size += bytes;
             check(size)?;
             self.slot_disp.push(-size as i32);
@@ -3603,12 +3864,12 @@ impl Codegen {
             .map(|&b| func.block_params(b).len())
             .max()
             .unwrap_or(0);
-        size += 8 * most_params as i64;
-        check(size)?;
-        self.scratch_disp = -size as i32;
-        size += 8;
-        check(size)?;
-        self.ret_disp = -size as i32;
+        // Fewer are moved without it (`moves`).
+        if most_params > MOST_MOVES {
+            size += 8 * most_params as i64;
+            check(size)?;
+            self.scratch_disp = -size as i32;
+        }
         let has_pads = func.layout().iter().any(|&b| {
             func.block_insts(b).last().is_some_and(|&i| {
                 matches!(
@@ -3617,6 +3878,12 @@ impl Codegen {
                 )
             })
         });
+        // What a `try_call` gives, while its other registers are read back.
+        if has_pads {
+            size += 8;
+            check(size)?;
+            self.ret_disp = -size as i32;
+        }
         // The pinned parameters' slots, read back at landing pads and after
         // internal calls that lose them.
         let pinned = self.pinned.iter().any(Option::is_some);
@@ -5444,7 +5711,7 @@ impl Codegen {
             Slot(i32),
             Imm(i32),
         }
-        if args.len() > 16 {
+        if args.len() > MOST_MOVES {
             for (n, (&x, &p)) in args.iter().zip(params).enumerate() {
                 if self.span[p.index()].uses != 0 {
                     self.move_to(frame_at!(self, self.scratch_disp + 8 * n as i32), x);
@@ -5460,7 +5727,7 @@ impl Codegen {
             }
             return;
         }
-        let mut pending = [(Loc::Imm(0), Loc::Imm(0)); 16];
+        let mut pending = [(Loc::Imm(0), Loc::Imm(0)); MOST_MOVES];
         let mut len = 0usize;
         for (&x, &p) in args.iter().zip(params) {
             if x == p || self.span[p.index()].uses == 0 {

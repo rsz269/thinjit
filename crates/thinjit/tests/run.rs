@@ -708,6 +708,84 @@ fn returning_from_a_block_of_its_own() {
     }
 }
 
+/// So is what it is computed from, step by step, also past a branch on overflow
+/// to cold code; but not a value used on both ways.
+#[test]
+fn returning_what_several_steps_compute() {
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(*const i64) -> i64, &[I64], &[I64], |b, p| {
+        let next = b.create_block();
+        let at = b.ins().load(I64, p[0], 0);
+        let x = b.ins().load(I64, at, 8);
+        let x = b.ins().ishl_imm(x, 1);
+        b.ins().jump(next, &[]);
+        b.switch_to_block(next);
+        let y = b.ins().load(I64, p[0], 8);
+        let x = b.ins().iadd(x, y);
+        let x = b.ins().iadd_imm(x, 2);
+        b.ins().return_(&[x]);
+    });
+    let checked = |again: bool| {
+        move |b: &mut FunctionBuilder, p: &[Value]| {
+            let (go, on, out) = (b.create_block(), b.create_block(), b.create_block());
+            b.set_cold_block(out);
+            let x = b.ins().load(I64, p[0], 0);
+            let y = b.ins().load(I64, p[0], 8);
+            // Both even? else out too, with one more on that way.
+            let (even, odd) = (b.create_block(), b.create_block());
+            b.set_cold_block(odd);
+            let both = b.ins().bor(x, y);
+            let bit = b.ins().band_imm(both, 1);
+            let ok = b.ins().icmp_imm(IntCC::Eq, bit, 0);
+            b.ins().brif(ok, even, &[], odd, &[]);
+            b.switch_to_block(odd);
+            let given = match again {
+                true => b.ins().bxor(x, y),
+                false => b.ins().iconst(I64, 1),
+            };
+            b.ins().return_(&[given]);
+            b.switch_to_block(even);
+            let (r, over) = b.ins().sadd_overflow(x, y);
+            let fits = b.ins().icmp_imm(IntCC::Eq, over, 0);
+            b.ins().brif(fits, go, &[], out, &[]);
+            b.switch_to_block(go);
+            b.ins().jump(on, &[]);
+            b.switch_to_block(on);
+            b.ins().return_(&[r]);
+            b.switch_to_block(out);
+            let left = match again {
+                true => b.ins().bnot(r),
+                false => b.ins().bxor(x, y),
+            };
+            b.ins().return_(&[left]);
+        }
+    };
+    let g = jit!(
+        &mut m,
+        fn(*const i64) -> i64,
+        &[I64],
+        &[I64],
+        checked(false)
+    );
+    let h = jit!(&mut m, fn(*const i64) -> i64, &[I64], &[I64], checked(true));
+    let most = i64::MAX - 1;
+    for (x, y) in [(4, 6), (-8, 8), (3, 6), (4, 7), (most, 2), (i64::MIN, -2)] {
+        let inner = [y, x];
+        let outer = [inner.as_ptr() as i64, y];
+        let steps = x.wrapping_mul(2).wrapping_add(y).wrapping_add(2);
+        assert_eq!((x, y, f(outer.as_ptr())), (x, y, steps));
+        let (sum, over) = x.overflowing_add(y);
+        let want = match ((x | y) & 1, over) {
+            (1, _) => (1, x ^ y),
+            (_, true) => (x ^ y, !sum),
+            _ => (sum, sum),
+        };
+        let at = [x, y];
+        let got = (g(at.as_ptr()), h(at.as_ptr()));
+        assert_eq!((x, y, got), (x, y, want));
+    }
+}
+
 /// A float computed in `rax` and returned at once is still returned in `xmm0`.
 #[test]
 fn returning_a_float_made_just_before() {
@@ -2721,10 +2799,6 @@ mod listing {
             assert_eq!(code.frame().return_at, RETURN_ADDRESS_AT);
             (code.frame_size(), code.frame_size() % 16)
         };
-        // (With 8 bytes for what it returns.)
-        #[cfg(target_arch = "x86_64")]
-        assert_eq!([0, 8, 16, 24, 32].map(|s| size(s).0), [16, 32, 32, 48, 48]);
-        #[cfg(target_arch = "aarch64")]
         assert_eq!([0, 8, 16, 24, 32].map(|s| size(s).0), [16, 16, 32, 32, 48]);
         assert_eq!([0, 8, 16, 24, 32].map(|s| size(s).1), [0; 5]);
     }
@@ -3943,7 +4017,9 @@ fn oversized_stack_frame_returns_unsupported() {
     let mut b = FunctionBuilder::new(&mut f);
     let e = b.create_block();
     b.switch_to_block(e);
-    b.create_stack_slot(i32::MAX as u32);
+    let ss = b.create_stack_slot(i32::MAX as u32);
+    let at = b.ins().stack_addr(ss, 0);
+    b.ins().store(at, at, 0);
     b.ins().return_(&[]);
     let err = thinjit::Compiler::new().compile(&f).unwrap_err();
     assert!(matches!(err, thinjit::Error::Unsupported(_)), "{err}");

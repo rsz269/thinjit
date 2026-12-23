@@ -138,6 +138,7 @@ Register allocation:
 - **The value to evict** is the one used least, counting uses in loops eight times. A tie goes to the one that ends last.
 - **Two-operand instructions.** As a result takes over the register of an operand that dies there (`dying`, on both), `t = x | y` is one `or`. When both stay live, `lea` and three-operand `imul` avoid a move.
 - **`rax`** carries a result straight into the next instruction, or to the `return`, without a move through another register. A result read only by the next instruction, from `rax` or the flags, is never stored (`unread`).
+- **What a function returns** is computed in `rax` from its first load on (`place_returned`): the value returned, and back along first operands, while each is used once, by the next instruction that makes code. A branch on overflow to cold code may come between. The load the chain starts from may also be read by a check before it, such as a test of a bit (`rax_is_free`). No other value is given `rax`.
 - **Floats and their stack slots.** A float just stored to a stack slot, or loaded from one, is read again from its register (`xmm_slot`). A store of what the slot already holds is left out.
 
 Instruction selection:
@@ -249,4 +250,4 @@ A change to code generation is checked by planting bugs in it: a test that canno
 - Large frames are not probed, but for AArch64 on Windows: a frame larger than the guard page can step over it.
 - Optimizations across blocks beyond those above: no common subexpressions, loop optimizations or inlining.
 - On x86-64, floats that live across a call get no register, as System V keeps no `xmm` register; they are in the frame.
-- On x86-64, `rax` is never given to values, so a call's result, or a value returned from another block, is moved through it.
+- On x86-64, `rax` is given only to what leads straight to a `return` (`place_returned`), so a call's result, or most values returned from another block, are moved through it.
