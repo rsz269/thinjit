@@ -786,6 +786,90 @@ fn returning_what_several_steps_compute() {
     }
 }
 
+/// An internal function whose only calls are in cold blocks that end it makes
+/// its frame there: what it keeps in stack slots before is still there after,
+/// the stack is aligned at the call, and both ways return. And one with more in
+/// its frame than fits under the stack pointer, or calls that go on.
+#[test]
+fn a_frame_made_only_where_it_calls() {
+    extern "C" fn told(x: i64, y: i64, fp: i64) -> i64 {
+        #[repr(align(16))]
+        struct Aligned([i64; 2]);
+        let kept = std::hint::black_box(Aligned([x, y]));
+        assert_eq!(&raw const kept as usize % 16, 0);
+        assert_ne!(fp, 0);
+        kept.0[0] * 1000 + kept.0[1]
+    }
+    let ints = |n: usize| Signature::new(&vec![I64; n], &[I64]);
+    for (words, goes_on) in [(1, false), (6, false), (40, false), (2, true)] {
+        let mut m = Module::new();
+        let far = m.declare_extern("told", ints(3), told as *const u8);
+        let inner_sig = ints(2).with_call_conv(CallConv::Internal);
+        let inner = m.declare_function("inner", inner_sig.clone());
+        let mut func = Function::new("inner", inner_sig.clone());
+        let mut b = FunctionBuilder::new(&mut func);
+        let told_ref = b.import_function(far, ints(3));
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let (x, y) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+        let slot = b.create_stack_slot(8 * words);
+        for k in 0..words {
+            let v = b.ins().iadd_imm(x, i64::from(k));
+            b.ins().stack_store(v, slot, 8 * k as i32);
+        }
+        let (fast, slow, last) = (b.create_block(), b.create_block(), b.create_block());
+        b.set_cold_block(slow);
+        let low = b.ins().icmp(IntCC::Slt, x, y);
+        b.ins().brif(low, fast, &[], slow, &[]);
+        b.switch_to_block(fast);
+        b.ins().jump(last, &[]);
+        b.switch_to_block(last);
+        let kept = b.ins().stack_load(I64, slot, 8 * (words as i32 - 1));
+        let r = b.ins().isub(y, kept);
+        b.ins().return_(&[r]);
+        b.switch_to_block(slow);
+        let kept = b.ins().stack_load(I64, slot, 0);
+        let fp = b.ins().get_frame_pointer();
+        let call = b.ins().call(told_ref, &[kept, y, fp]);
+        let r = b.inst_results(call)[0];
+        let after = b.ins().stack_load(I64, slot, 0);
+        let r = b.ins().iadd(r, after);
+        match goes_on {
+            true => {
+                b.ins().stack_store(r, slot, 8);
+                b.ins().jump(last, &[]);
+            }
+            false => {
+                b.ins().return_(&[r]);
+            }
+        }
+        m.define_function(inner, &func).unwrap();
+        let outer = m.declare_function("outer", ints(2));
+        let mut func = Function::new("outer", ints(2));
+        let mut b = FunctionBuilder::new(&mut func);
+        let inner_ref = b.import_function(inner, inner_sig);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let args = b.block_params(entry).to_vec();
+        let call = b.ins().call(inner_ref, &args);
+        let r = b.inst_results(call)[0];
+        b.ins().return_(&[r]);
+        m.define_function(outer, &func).unwrap();
+        m.finalize().unwrap();
+        let f = m.get_function(outer).unwrap();
+        // SAFETY: the signature it was made with.
+        let f = unsafe { std::mem::transmute::<*const u8, extern "C" fn(i64, i64) -> i64>(f) };
+        let last = i64::from(words) - 1;
+        let slow = match goes_on {
+            true => 3 - (9 * 1000 + 3 + 9),
+            false => 9 * 1000 + 3 + 9,
+        };
+        assert_eq!((words, f(2, 10), f(9, 3)), (words, 10 - (2 + last), slow));
+    }
+}
+
 /// A float computed in `rax` and returned at once is still returned in `xmm0`.
 #[test]
 fn returning_a_float_made_just_before() {

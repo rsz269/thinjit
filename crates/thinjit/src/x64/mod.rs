@@ -173,6 +173,10 @@ pub struct Codegen {
     konst: Vec<Option<i32>>,
     /// Whether the function keeps no frame pointer: an internal one.
     no_rbp: bool,
+    /// Whether only the blocks that call make the frame (`frame_late`); and how
+    /// much of it is made where the code being generated runs.
+    late: bool,
+    made: i32,
     /// Each value's slot, as an offset from `rbp`.
     disp: Vec<i32>,
     /// What is known of each value, together so that a value's is
@@ -200,6 +204,8 @@ pub struct Codegen {
     calls: Vec<u32>,
     /// `(block, inst_index)` for each entry in `calls`.
     call_sites: Vec<(Block, u32)>,
+    /// Whether the function reads the stack pointer.
+    reads_sp: bool,
     /// Reusable scratch for selective call-liveness checks.
     visited: Vec<u32>,
     visit_gen: u32,
@@ -457,7 +463,7 @@ impl Test {
 macro_rules! frame_at {
     ($me:expr, $disp:expr) => {
         match $me.no_rbp {
-            true => mem(RSP, $me.frame + $disp),
+            true => mem(RSP, $me.made + $disp),
             false => mem(RBP, $disp),
         }
     };
@@ -493,8 +499,11 @@ impl Codegen {
     /// parameters taken from the registers they arrive in.
     fn prologue(&mut self, func: &Function, entry: Block, sig: &Signature) -> Result<(), Error> {
         let frame = self.frame;
+        self.made = if self.late { 0 } else { frame };
         let a = &mut self.asm;
-        if self.no_rbp {
+        if self.late {
+            // The blocks that call make it.
+        } else if self.no_rbp {
             a.alu_imm(true, Alu::Sub, RSP, frame);
         } else {
             a.push_rbp();
@@ -662,6 +671,17 @@ impl Codegen {
                 self.prologue(func, block, sig)?;
             }
             let insts = func.block_insts(block);
+            if self.late {
+                self.made = 0;
+                if self.calls_in(block) {
+                    let loc = insts.first().map(|&i| func.srcloc(i));
+                    let at = self.asm.pos() as u32;
+                    self.starts.push((at, loc.unwrap_or_default()));
+                    // (Not `sub`: the flags may still be read.)
+                    self.asm.lea(true, RSP, mem(RSP, -self.frame));
+                    self.made = self.frame;
+                }
+            }
             self.returned = self.returned(func, insts, next);
             self.return_from = self.return_from(func, block);
             self.block_code(func, block, next, out)?;
@@ -738,6 +758,7 @@ impl Codegen {
         );
         self.calls.clear();
         self.call_sites.clear();
+        self.reads_sp = false;
         self.try_calls.clear();
         self.pin_calls.clear();
         (self.internal_calls, self.sets_pins) = (false, false);
@@ -792,6 +813,7 @@ impl Codegen {
         let order = &mut self.order;
         let clobbers = &mut self.clobbers;
         let rdx_clobbers = &mut self.rdx_clobbers;
+        let reads_sp = &mut self.reads_sp;
         let (calls, call_sites, try_calls, loops, block_start) = (
             &mut self.calls,
             &mut self.call_sites,
@@ -1073,7 +1095,11 @@ impl Codegen {
                             rdx_clobbers.push(ord);
                         }
                     }
-                    InstData::GetFramePointer | InstData::GetStackPointer => pointers.push(inst),
+                    InstData::GetFramePointer => pointers.push(inst),
+                    InstData::GetStackPointer => {
+                        pointers.push(inst);
+                        *reads_sp = true;
+                    }
                     _ => {}
                 }
                 for_each_operand(f, inst, |v| {
@@ -3924,7 +3950,35 @@ impl Codegen {
             true => ((size + 7) & !15) as i32 + 8,
             false => ((size + 15) & !15) as i32,
         };
+        self.late = self.no_rbp && !has_pads && self.frame_late(func);
         Ok(())
+    }
+
+    /// Whether `b` makes a call.
+    fn calls_in(&self, b: Block) -> bool {
+        self.call_sites.iter().any(|c| c.0 == b)
+    }
+
+    /// Whether only the blocks that call need make the frame, each at its start:
+    /// they are cold, and the function ends in each. What the others keep is
+    /// under the stack pointer, in the 128 bytes that System V leaves alone
+    /// there (Windows does not). A value read from the stack pointer would not
+    /// hold in all blocks.
+    fn frame_late(&self, func: &Function) -> bool {
+        const RED_ZONE: i32 = 128;
+        const MOST_CALLS: usize = 8;
+        let ends = |b: Block| {
+            func.is_cold(b)
+                && (func.block_insts(b).last()).is_some_and(|&i| {
+                    matches!(func.inst(i), InstData::Return { .. } | InstData::Trap)
+                })
+        };
+        cfg!(not(windows))
+            && self.frame <= RED_ZONE
+            && !self.pinned_saved
+            && !self.reads_sp
+            && self.call_sites.len() <= MOST_CALLS
+            && self.call_sites.iter().all(|c| ends(c.0))
     }
 
     fn inst(
@@ -4567,7 +4621,7 @@ impl Codegen {
             }
             InstData::GetFramePointer if self.no_rbp => {
                 let (d, unread) = self.target(f, result());
-                self.asm.lea(true, d, mem(RSP, self.frame));
+                self.asm.lea(true, d, mem(RSP, self.made));
                 self.done(result(), d, unread);
             }
             InstData::GetFramePointer => self.def(result(), RBP),
@@ -4736,7 +4790,9 @@ impl Codegen {
                     }
                 }
                 if f.signature.call_conv.is_internal() {
-                    self.asm.alu_imm(true, Alu::Add, RSP, self.frame);
+                    if self.made > 0 {
+                        self.asm.alu_imm(true, Alu::Add, RSP, self.made);
+                    }
                     self.asm.ret();
                 } else {
                     self.asm.leave_ret();
@@ -6084,7 +6140,7 @@ impl Codegen {
             if !self.no_rbp {
                 return mem(RBP, disp);
             }
-            if let Some(sp_disp) = self.frame.checked_add(disp) {
+            if let Some(sp_disp) = self.made.checked_add(disp) {
                 return mem(RSP, sp_disp);
             }
         }
