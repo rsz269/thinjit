@@ -5977,6 +5977,10 @@ impl Codegen {
     fn move_to(&mut self, m: Mem, v: Value) {
         match self.konst[v.index()] {
             Some(c) => self.asm.mov_imm32(true, m, c),
+            None if self.xreg_of(v).is_some() => {
+                let x = Xmm(self.xreg[v.index()]);
+                self.asm.movsd_store(m, x);
+            }
             None => match self.reg_of(v) {
                 Some(g) if self.avail != Some(v) => self.asm.store64(m, g),
                 _ => {
