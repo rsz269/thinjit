@@ -930,6 +930,9 @@ impl Codegen {
                             && (f.value_type(x) == Type::I8
                                 || *bit_consts && (is_bit_const(f, y) || is_bit_const(f, x)))
                             || op == BinaryOp::Umulhi && wide_const(f, y).is_some()
+                            || op == BinaryOp::Band
+                                && konst[y.index()] == Some(1)
+                                && shifted_bit(f, x).is_some()
                         {
                             bit_tests.push((b, inst_pos as u32));
                         }
@@ -1213,7 +1216,9 @@ impl Codegen {
     /// Takes the use of `c` off each `x & c` that will be a `bt`
     /// (`bit_tests`): one whose result only the next instruction uses, from
     /// the flags. Likewise off each that sets, clears or flips one bit
-    /// (`changed_bit`). A constant with no other use makes no code.
+    /// (`changed_bit`). A constant with no other use makes no code. A test of
+    /// the bit that a value `n` says, `(a >> n) & 1`, is a `bt` too, and the
+    /// shift makes no code (`shifted_bit`).
     ///
     /// Also finds the branches on two compares joined that take two jumps
     /// (`split::find`). The bools are then in the flags only.
@@ -1275,7 +1280,24 @@ impl Codegen {
                         _ => false,
                     }
             });
-            let y = if op == BinaryOp::Band && in_flags && self.span[r.index()].uses == 1 {
+            let in_flags = op == BinaryOp::Band && in_flags && self.span[r.index()].uses == 1;
+            if in_flags
+                && self.konst[y.index()] == Some(1)
+                && let Some((shift, a, n)) = shifted_bit(f, x)
+                && !self.no_code[shift.index()]
+                && self.konst[n.index()].is_none()
+                && self.span[x.index()].uses == 1
+                && self.span[x.index()].home < SHARED
+            {
+                // `(a >> n) & 1`: a `bt` reads `a` and `n` here instead.
+                self.no_code[shift.index()] = true;
+                self.span[x.index()].uses = 0;
+                let ord = self.block_start[b.index()] + k + 1;
+                self.span[a.index()].reach(ord);
+                self.span[n.index()].reach(ord);
+                continue;
+            }
+            let y = if in_flags {
                 high_bit(f, y).is_some().then_some(y)
             } else {
                 self.changed_bit(f, op, x, y).map(|(_, y, ..)| y)
@@ -4870,6 +4892,14 @@ impl Codegen {
                     BinaryOp::Bor => Alu::Or,
                     _ => Alu::Xor,
                 };
+                if op == BinaryOp::Band
+                    && let Some((shift, a, n)) = shifted_bit(f, x)
+                    && self.no_code[shift.index()]
+                    && self.konst[x.index()].is_none()
+                {
+                    self.test_bit_at(w, a, n, r);
+                    return;
+                }
                 if op == BinaryOp::Band && !narrow && self.masked_equal(f, x, y, r) {
                     return;
                 }
@@ -4929,6 +4959,13 @@ impl Codegen {
                     )
                     | (BinaryOp::Band, Some(-1), _, _) => {
                         self.ld(d, x);
+                    }
+                    // `movzx d, x` for the low 8 or 16 bits: no move first.
+                    (BinaryOp::Band, Some(c @ (0xff | 0xffff)), Some(xr), _)
+                        if !narrow && d != xr && self.avail != Some(x) =>
+                    {
+                        let size = if c == 0xff { Size::S8 } else { Size::S16 };
+                        self.asm.movzx(size, d, xr);
                     }
                     // `lea d, [x + c]`: no move first.
                     (BinaryOp::Iadd, Some(c), Some(xr), _)
@@ -5208,6 +5245,20 @@ impl Codegen {
             }
         }
         self.flags = Some((r, set));
+    }
+
+    /// Sets the flags for bit `n`, modulo the width, of `x`: the bool `r`.
+    fn test_bit_at(&mut self, w: bool, x: Value, n: Value, r: Value) {
+        self.rax = self.avail;
+        // (In registers both: with one in memory, `bt` counts on from there.)
+        let spare = if self.avail == Some(n) { RCX } else { RAX };
+        let n = self.reg_for(n, RCX);
+        let x = self.reg_for(x, spare);
+        self.asm.bt(w, x, n);
+        if x == RAX {
+            self.rax = None;
+        }
+        self.flags = Some((r, Cond::B));
     }
 
     /// Computes `x / y` into `q` and `x % y` into `rem`, those wanted.
@@ -6300,6 +6351,20 @@ fn clear_bit(f: &Function, v: Value) -> Option<u8> {
         InstData::Iconst { ty: Type::I64, imm } if imm.count_zeros() == 1 => {
             Some(imm.trailing_ones() as u8).filter(|&b| b >= 31)
         }
+        _ => None,
+    }
+}
+
+/// Where `v` is `a >> n`, logical, of 32 or 64 bits: the shift, `a` and `n`.
+fn shifted_bit(f: &Function, v: Value) -> Option<(Inst, Value, Value)> {
+    let ValueDef::Result(shift, 0) = f.value_def(v) else {
+        return None;
+    };
+    match *f.inst(shift) {
+        InstData::Binary {
+            op: BinaryOp::Ushr,
+            args: [a, n],
+        } if matches!(f.value_type(v), Type::I32 | Type::I64) => Some((shift, a, n)),
         _ => None,
     }
 }

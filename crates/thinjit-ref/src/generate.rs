@@ -2256,6 +2256,14 @@ impl Gen<'_> {
                         .pick(&[1, 2, 7, 0x80, 0x100, -2, i32::MIN as i64, -1]);
                     let t = b.ins().band_imm(x, mask);
                     b.ins().icmp_imm(cc, t, 0)
+                } else if self.rng.below(6) == 0 && matches!(cc, IntCC::Eq | IntCC::Ne) {
+                    // The bit that a value says, as of a bitmap.
+                    let s = b.ins().ushr(x, y);
+                    if self.rng.below(4) == 0 {
+                        self.push(s);
+                    }
+                    let t = b.ins().band_imm(s, 1);
+                    b.ins().icmp_imm(cc, t, 0)
                 } else if self.rng.below(5) == 0 && matches!(cc, IntCC::Eq | IntCC::Ne) {
                     // The low bits compared, as of a tagged word.
                     let mask = self.rng.pick(&[1, 3, 5, 7, 127, -2, -8]);

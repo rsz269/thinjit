@@ -792,6 +792,11 @@ impl Asm {
         self.byte(bit);
     }
 
+    /// `bt a, n`: CF is bit `n` of `a`, `n` modulo the width.
+    pub fn bt(&mut self, w: bool, a: Gpr, n: Gpr) {
+        self.op(0, w, false, &[0x0f, 0xa3], n.0, a.into());
+    }
+
     /// `bts`, `btr` or `btc r64, bit`: sets, clears or flips the bit.
     pub fn bit_op(&mut self, op: BitOp, r: Gpr, bit: u8) {
         self.op(0, true, false, &[0x0f, 0xba], op as u8, r.into());
@@ -1054,6 +1059,8 @@ mod tests {
             [BitOp::Set, BitOp::Clear, BitOp::Flip].map(|op| enc(|a| a.bit_op(op, R10, 62))),
             [0xea, 0xf2, 0xfa].map(|rm| [0x49, 0x0f, 0xba, rm, 0x3e])
         );
+        assert_eq!(enc(|a| a.bt(true, R10, RCX)), [0x49, 0x0f, 0xa3, 0xca]);
+        assert_eq!(enc(|a| a.bt(false, RAX, R9)), [0x44, 0x0f, 0xa3, 0xc8]);
         assert_eq!(
             enc(|a| a.bt_imm(R10.into(), 62)),
             [0x49, 0x0f, 0xba, 0xe2, 0x3e]

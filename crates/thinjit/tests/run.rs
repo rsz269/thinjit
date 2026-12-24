@@ -3833,6 +3833,128 @@ fn bit_tests() {
     }
 }
 
+/// The low 8 and 16 bits, with `x` read afterwards or not: `movzx` on x86-64.
+#[test]
+fn low_bytes() {
+    let mut m = Module::new();
+    for (mask, again) in [(0xff, false), (0xff, true), (0xffff, false), (0xffff, true)] {
+        let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+            let low = b.ins().band_imm(p[0], mask);
+            let twice = b.ins().imul(low, low);
+            let r = match again {
+                true => b.ins().bxor(twice, p[0]),
+                false => twice,
+            };
+            b.ins().return_(&[r]);
+        });
+        let g = jit!(&mut m, fn(i32) -> i32, &[I32], &[I32], |b, p| {
+            let low = b.ins().band_imm(p[0], mask);
+            let sum = b.ins().iadd(low, p[0]);
+            b.ins().return_(&[sum]);
+        });
+        for x in [
+            0,
+            1,
+            0x80,
+            0xff,
+            0x100,
+            0xffff,
+            0x1_0000,
+            -1,
+            i64::MIN,
+            0x1234_5678_9abc_def0,
+        ] {
+            let low = x & mask;
+            let want = (low * low) ^ if again { x } else { 0 };
+            assert_eq!((mask, x, f(x)), (mask, x, want));
+            let y = x as i32;
+            assert_eq!(
+                (mask, y, g(y)),
+                (mask, y, (y & mask as i32).wrapping_add(y))
+            );
+        }
+    }
+}
+
+/// `(x >> n) & 1`, tested by a branch, by a compare with 0 or kept as a value,
+/// with the shift's result read elsewhere or not, and with either operand a
+/// constant or both the same: `bt` on x86-64. `n` counts modulo the width.
+#[test]
+fn a_bit_at_a_variable_place() {
+    let mut m = Module::new();
+    for ty in [I64, I32] {
+        for shape in 0..8 {
+            let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+                let of = |b: &mut thinjit::FunctionBuilder, v| match ty {
+                    I32 => b.ins().ireduce(I32, v),
+                    _ => v,
+                };
+                let (x, n) = (of(b, p[0]), of(b, p[1]));
+                let (x, n) = match shape {
+                    5 => (b.ins().iconst(ty, 0x5a5a_1234), n),
+                    6 => (x, x),
+                    // Made just before, in `rax`.
+                    7 => (x, b.ins().iadd(n, x)),
+                    _ => (x, n),
+                };
+                let s = b.ins().ushr(x, n);
+                let t = b.ins().band_imm(s, 1);
+                let (yes, no, end) = (b.create_block(), b.create_block(), b.create_block());
+                let r = b.append_block_param(end, I64);
+                let wide = |b: &mut thinjit::FunctionBuilder, v| match ty {
+                    I32 => b.ins().uextend(I64, v),
+                    _ => v,
+                };
+                match shape {
+                    1 => {
+                        let c = b.ins().icmp_imm(IntCC::Eq, t, 0);
+                        b.ins().brif(c, no, &[], yes, &[]);
+                    }
+                    2 => {
+                        let c = b.ins().icmp_imm(IntCC::Ne, t, 0);
+                        b.ins().brif(c, yes, &[], no, &[]);
+                    }
+                    _ => {
+                        b.ins().brif(t, yes, &[], no, &[]);
+                    }
+                }
+                b.switch_to_block(yes);
+                let one = match shape {
+                    // The shift's result, and the bit, read again.
+                    3 => wide(b, s),
+                    4 => wide(b, t),
+                    _ => b.ins().iconst(I64, 1),
+                };
+                b.ins().jump(end, &[one]);
+                b.switch_to_block(no);
+                let zero = b.ins().iconst(I64, 0);
+                b.ins().jump(end, &[zero]);
+                b.switch_to_block(end);
+                b.ins().return_(&[r]);
+            });
+            let shift = |x: i64, n: i64| match ty {
+                I32 => i64::from((x as u32).wrapping_shr(n as u32)),
+                _ => (x as u64).wrapping_shr(n as u32) as i64,
+            };
+            for x in [0, 1, -1, i64::MIN, 0x8000_0001, 0x1234_5678_9abc_def0] {
+                for n in [0, 1, 4, 31, 32, 33, 63, 64, 100, -1] {
+                    let s = match shape {
+                        5 => shift(0x5a5a_1234, n),
+                        6 => shift(x, x),
+                        7 => shift(x, n.wrapping_add(x)),
+                        _ => shift(x, n),
+                    };
+                    let want = match shape {
+                        3 if s & 1 != 0 => s,
+                        _ => s & 1,
+                    };
+                    assert_eq!((ty, shape, x, n, f(x, n)), (ty, shape, x, n, want));
+                }
+            }
+        }
+    }
+}
+
 /// A loop that goes through a block laid out after the rest, with values
 /// live around the loop and one defined before it and read after.
 #[test]
