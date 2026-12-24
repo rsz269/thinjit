@@ -51,6 +51,7 @@ const OPS: &[Op] = &[
     Bin(Iadd),
     Bin(Isub),
     Bin(Imul),
+    Bin(Umulhi),
     Bin(Sdiv),
     Bin(Udiv),
     Bin(Srem),
@@ -233,6 +234,9 @@ impl Pair<'_, '_> {
         {
             return None;
         }
+        if op == Bin(Umulhi) && ty != I64 {
+            return None;
+        }
         let (mut x, mut y) = (v, v);
         if two && op != SelectBy {
             let w = match self.rng.below(12) {
@@ -267,6 +271,7 @@ impl Pair<'_, '_> {
                     Iadd => i.iadd(x, y),
                     Isub => i.isub(x, y),
                     Imul => i.imul(x, y),
+                    Umulhi => i.umulhi(x, y),
                     Band => i.band(x, y),
                     Bor => i.bor(x, y),
                     Bxor => i.bxor(x, y),
@@ -532,7 +537,7 @@ fn build(
     };
     let ty = match pair.0 {
         _ if float => F64,
-        Load(..) | Call | Conv(ConvertOp::Bitcast) => I64,
+        Load(..) | Call | Conv(ConvertOp::Bitcast) | Bin(Umulhi) => I64,
         Over(..) | Conv(ConvertOp::FcvtFromSint) => rng.pick(&[I64, I32]),
         Conv(ConvertOp::Ireduce) => rng.pick(&[I64, I32, I16]),
         Conv(_) => rng.pick(&[I32, I16, I8]),

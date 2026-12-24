@@ -2081,9 +2081,12 @@ impl Gen<'_> {
             }
             0..=3 => {
                 use BinaryOp::*;
-                let op = self
-                    .rng
-                    .pick(&[Iadd, Isub, Imul, Band, Bor, Bxor, Ishl, Sshr, Ushr]);
+                let op = match ty {
+                    Type::I64 if self.rng.below(12) == 0 => Umulhi,
+                    _ => self
+                        .rng
+                        .pick(&[Iadd, Isub, Imul, Band, Bor, Bxor, Ishl, Sshr, Ushr]),
+                };
                 let (mut x, mut y) = (self.value(b, ty), self.value(b, ty));
                 // One bit set, cleared, flipped or kept, at times of a word
                 // just loaded, the constant at times used again.
@@ -2103,11 +2106,20 @@ impl Gen<'_> {
                         (x, y) = (y, x);
                     }
                 }
+                // As in a division by a constant.
+                if op == Umulhi && self.rng.below(2) == 0 {
+                    let k = self.rng.next_u64() as i64 | 1 << 62;
+                    y = b.ins().iconst(ty, k);
+                    if self.rng.below(3) == 0 {
+                        self.push(y);
+                    }
+                }
                 let i = b.ins();
                 let r = match op {
                     Iadd => i.iadd(x, y),
                     Isub => i.isub(x, y),
                     Imul => i.imul(x, y),
+                    Umulhi => i.umulhi(x, y),
                     Band => i.band(x, y),
                     Bor => i.bor(x, y),
                     Bxor => i.bxor(x, y),

@@ -321,6 +321,8 @@ pub enum BinaryOp {
     Iadd,
     Isub,
     Imul,
+    /// The upper 64 bits of the 128-bit product of two unsigned `i64`s.
+    Umulhi,
     Sdiv,
     Udiv,
     Srem,
@@ -350,6 +352,7 @@ impl BinaryOp {
             BinaryOp::Iadd => "iadd",
             BinaryOp::Isub => "isub",
             BinaryOp::Imul => "imul",
+            BinaryOp::Umulhi => "umulhi",
             BinaryOp::Sdiv => "sdiv",
             BinaryOp::Udiv => "udiv",
             BinaryOp::Srem => "srem",

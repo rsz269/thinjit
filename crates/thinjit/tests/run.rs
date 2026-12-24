@@ -379,6 +379,9 @@ fn integer_arithmetic() {
         (BinaryOp::Iadd, i64::wrapping_add as fn(i64, i64) -> i64),
         (BinaryOp::Isub, i64::wrapping_sub),
         (BinaryOp::Imul, i64::wrapping_mul),
+        (BinaryOp::Umulhi, |a, b| {
+            ((a as u64 as u128 * b as u64 as u128) >> 64) as i64
+        }),
         (BinaryOp::Sdiv, |a, b| a.wrapping_div(b)),
         (BinaryOp::Srem, |a, b| a.wrapping_rem(b)),
         (BinaryOp::Udiv, |a, b| ((a as u64) / (b as u64)) as i64),
@@ -419,6 +422,7 @@ fn binary(b: &mut FunctionBuilder, op: thinjit::ir::BinaryOp, x: Value, y: Value
         Iadd => i.iadd(x, y),
         Isub => i.isub(x, y),
         Imul => i.imul(x, y),
+        Umulhi => i.umulhi(x, y),
         Sdiv => i.sdiv(x, y),
         Udiv => i.udiv(x, y),
         Srem => i.srem(x, y),
@@ -3608,6 +3612,9 @@ fn folded_constants() {
         (BinaryOp::Iadd, i64::wrapping_add as fn(i64, i64) -> i64),
         (BinaryOp::Isub, i64::wrapping_sub),
         (BinaryOp::Imul, i64::wrapping_mul),
+        (BinaryOp::Umulhi, |a, b| {
+            ((a as u64 as u128 * b as u64 as u128) >> 64) as i64
+        }),
         (BinaryOp::Band, |a, b| a & b),
         (BinaryOp::Bor, |a, b| a | b),
         (BinaryOp::Bxor, |a, b| a ^ b),
@@ -3639,6 +3646,9 @@ fn folded_constants() {
                 b.ins().return_(&[r3]);
             });
             assert_eq!((op, x, y, f()), (op, x, y, reference(x, y)));
+            if op == BinaryOp::Umulhi {
+                continue;
+            }
             let g = jit!(&mut m, fn() -> i32, &[], &[I32], |b, _| {
                 let (cx, cy) = (b.ins().iconst(I32, x), b.ins().iconst(I32, y));
                 let r = binary(b, op, cx, cy);
@@ -7879,6 +7889,46 @@ fn parameters_stay_where_they_arrive() {
                 _ => mix(a, b, c, a, e, g).wrapping_sub(d),
             };
             assert_eq!((case, a, f(a, b, c, d, e, g)), (case, a, want));
+        }
+    }
+}
+
+/// The upper half of a product with a wide constant, as a division by a constant
+/// uses it: the constant used once, twice, by both operands, and by something
+/// else, with the other operand still needed or not.
+#[test]
+fn upper_halves_by_constants() {
+    let ks = [0xcccc_cccc_cccc_cccdu64 as i64, 1 << 62 | 5, i64::MIN | 3];
+    let hi = |x: i64, y: i64| ((x as u64 as u128 * y as u64 as u128) >> 64) as i64;
+    let mut m = Module::new();
+    for k in ks {
+        let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+            let c = b.ins().iconst(I64, k);
+            let q = b.ins().umulhi(p[0], c);
+            let q = b.ins().ushr_imm(q, 3);
+            let whole = b.ins().imul_imm(q, 10);
+            let r = b.ins().isub(p[0], whole);
+            let again = b.ins().umulhi(p[1], c);
+            let first = b.ins().umulhi(c, p[1]);
+            let both = b.ins().umulhi(c, c);
+            let r = b.ins().bxor(r, again);
+            let r = b.ins().iadd(r, first);
+            let r = b.ins().iadd(r, both);
+            let r = b.ins().iadd(r, c);
+            b.ins().return_(&[r]);
+        });
+        for (x, y) in [
+            (0, 0),
+            (1, -1),
+            (1234567, 89),
+            (i64::MAX, i64::MIN),
+            (-1, -1),
+        ] {
+            let r = x.wrapping_sub((hi(x, k) as u64 >> 3).wrapping_mul(10) as i64) ^ hi(y, k);
+            let want = (r.wrapping_add(hi(y, k)))
+                .wrapping_add(hi(k, k))
+                .wrapping_add(k);
+            assert_eq!((k, x, y, f(x, y)), (k, x, y, want));
         }
     }
 }

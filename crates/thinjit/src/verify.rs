@@ -346,6 +346,8 @@ impl Verifier<'_> {
                 }
                 if op.is_float() {
                     self.expect(inst, a, Type::F64);
+                } else if op == BinaryOp::Umulhi {
+                    self.expect(inst, a, Type::I64);
                 } else {
                     self.expect_int(inst, a);
                 }

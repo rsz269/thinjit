@@ -302,6 +302,7 @@ impl Reference {
                             BinaryOp::Iadd => i.iadd(x, y),
                             BinaryOp::Isub => i.isub(x, y),
                             BinaryOp::Imul => i.imul(x, y),
+                            BinaryOp::Umulhi => i.umulhi(x, y),
                             BinaryOp::Sdiv => i.sdiv(x, y),
                             BinaryOp::Udiv => i.udiv(x, y),
                             BinaryOp::Srem => i.srem(x, y),

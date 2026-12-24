@@ -4781,6 +4781,11 @@ impl Codegen {
                     self.asm.mul(w64, d, ra, rb);
                 }
             },
+            BinaryOp::Umulhi => {
+                let ra = self.load_gpr(a, SCRATCH0);
+                let rb = self.load_gpr(b, SCRATCH1);
+                self.asm.umulh(d, ra, rb);
+            }
             BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => {
                 let (sh, imm_op) = match op {
                     BinaryOp::Band => (AND_SH, AND_IMM),

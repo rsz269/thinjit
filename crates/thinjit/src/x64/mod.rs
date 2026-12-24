@@ -914,7 +914,11 @@ impl Codegen {
                     InstData::Binary { op, args: [x, y] } => {
                         if matches!(
                             op,
-                            BinaryOp::Sdiv | BinaryOp::Srem | BinaryOp::Udiv | BinaryOp::Urem
+                            BinaryOp::Sdiv
+                                | BinaryOp::Srem
+                                | BinaryOp::Udiv
+                                | BinaryOp::Urem
+                                | BinaryOp::Umulhi
                         ) {
                             rdx_clobbers.push(ord);
                         }
@@ -925,6 +929,7 @@ impl Codegen {
                         } else if matches!(op, BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor)
                             && (f.value_type(x) == Type::I8
                                 || *bit_consts && (is_bit_const(f, y) || is_bit_const(f, x)))
+                            || op == BinaryOp::Umulhi && wide_const(f, y).is_some()
                         {
                             bit_tests.push((b, inst_pos as u32));
                         }
@@ -1214,7 +1219,8 @@ impl Codegen {
     /// (`split::find`). The bools are then in the flags only.
     fn fold_bit_tests(&mut self, f: &Function) {
         self.splits.clear();
-        for &(b, k) in &self.bit_tests {
+        for at in 0..self.bit_tests.len() {
+            let (b, k) = self.bit_tests[at];
             let insts = &f.block_insts(b)[k as usize..];
             let InstData::Binary { op, args: [x, y] } = *f.inst(insts[0]) else {
                 continue;
@@ -1236,6 +1242,13 @@ impl Codegen {
                 }
                 self.entered[b.index()].split = true;
                 self.splits.push((b, s));
+                continue;
+            }
+            if op == BinaryOp::Umulhi {
+                // Its constant is made in `rax`, and needs no register.
+                if !self.no_code[insts[0].index()] {
+                    self.drop_constant(f, y);
+                }
                 continue;
             }
             let (x, y) = self.mask_last(f, x, y);
@@ -1268,13 +1281,19 @@ impl Codegen {
                 self.changed_bit(f, op, x, y).map(|(_, y, ..)| y)
             };
             if let Some(y) = y {
-                self.span[y.index()].uses -= 1;
-                if self.span[y.index()].uses == 0
-                    && let ValueDef::Result(c, 0) = f.value_def(y)
-                {
-                    self.no_code[c.index()] = true;
-                }
+                self.drop_constant(f, y);
             }
+        }
+    }
+
+    /// One use fewer of `y`, a constant that the code for the use holds itself:
+    /// none is made where that was the last.
+    fn drop_constant(&mut self, f: &Function, y: Value) {
+        self.span[y.index()].uses -= 1;
+        if self.span[y.index()].uses == 0
+            && let ValueDef::Result(c, 0) = f.value_def(y)
+        {
+            self.no_code[c.index()] = true;
         }
     }
 
@@ -1922,7 +1941,12 @@ impl Codegen {
             || match *f.inst(def) {
                 // Made in `rax` and `rdx`.
                 InstData::Binary {
-                    op: BinaryOp::Sdiv | BinaryOp::Srem | BinaryOp::Udiv | BinaryOp::Urem,
+                    op:
+                        BinaryOp::Sdiv
+                        | BinaryOp::Srem
+                        | BinaryOp::Udiv
+                        | BinaryOp::Urem
+                        | BinaryOp::Umulhi,
                     ..
                 } => true,
                 _ => self.dying(f, v, |x| (x == p).then_some(())).is_some(),
@@ -2021,6 +2045,8 @@ impl Codegen {
                         reg(x)
                     }
                     BinaryOp::Sdiv | BinaryOp::Srem | BinaryOp::Udiv | BinaryOp::Urem => None,
+                    // Both are read before the result's register is written.
+                    BinaryOp::Umulhi => reg(x).or_else(|| reg(y)),
                     _ => reg(x).or_else(|| if commutes(op) { reg(y) } else { None }),
                 }
             }
@@ -4992,6 +5018,31 @@ impl Codegen {
                 }
                 self.done(r, d, unread);
             }
+            BinaryOp::Umulhi => {
+                // `rdx:rax = rax * m`: the one that is in `rax` stays there. A
+                // constant, second, is made there (`fold_bit_tests`).
+                let wide = wide_const(f, y);
+                let (x, y) = if self.avail == Some(y) || wide.is_some() {
+                    (y, x)
+                } else {
+                    (x, y)
+                };
+                let m = match self.reg_of(y) {
+                    Some(g) if self.konst[y.index()].is_none() && self.only_rax != Some(y) => g,
+                    _ => {
+                        self.ld(RCX, y);
+                        RCX
+                    }
+                };
+                match wide {
+                    Some(c) => self.imm64(RAX, c),
+                    None => self.ld(RAX, x),
+                }
+                self.asm.mul_wide(true, false, m);
+                self.avail = None;
+                self.def(r, RDX);
+                self.rax = None;
+            }
             BinaryOp::Sdiv | BinaryOp::Srem | BinaryOp::Udiv | BinaryOp::Urem => {
                 let signed = matches!(op, BinaryOp::Sdiv | BinaryOp::Srem);
                 let is_div = matches!(op, BinaryOp::Sdiv | BinaryOp::Udiv);
@@ -6228,6 +6279,17 @@ fn high_bit(f: &Function, v: Value) -> Option<u8> {
     }
 }
 
+/// The value of `v`, a 64-bit constant that is no immediate.
+fn wide_const(f: &Function, v: Value) -> Option<i64> {
+    let ValueDef::Result(inst, 0) = f.value_def(v) else {
+        return None;
+    };
+    match *f.inst(inst) {
+        InstData::Iconst { ty: Type::I64, imm } if i32::try_from(imm).is_err() => Some(imm),
+        _ => None,
+    }
+}
+
 /// Which bit is clear in `v`, a constant with all others set, if it is not an
 /// immediate.
 fn clear_bit(f: &Function, v: Value) -> Option<u8> {
@@ -6650,7 +6712,12 @@ fn stack_addr_fold(f: &Function, addr: Value, offset: i32) -> Option<(StackSlot,
 fn commutes(op: BinaryOp) -> bool {
     matches!(
         op,
-        BinaryOp::Iadd | BinaryOp::Imul | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor
+        BinaryOp::Iadd
+            | BinaryOp::Imul
+            | BinaryOp::Umulhi
+            | BinaryOp::Band
+            | BinaryOp::Bor
+            | BinaryOp::Bxor
     )
 }
 

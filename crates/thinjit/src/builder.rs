@@ -298,7 +298,7 @@ impl InstBuilder<'_, '_> {
     }
 
     binary! {
-        iadd => Iadd, isub => Isub, imul => Imul,
+        iadd => Iadd, isub => Isub, imul => Imul, umulhi => Umulhi,
         sdiv => Sdiv, udiv => Udiv, srem => Srem, urem => Urem,
         band => Band, bor => Bor, bxor => Bxor,
         ishl => Ishl, sshr => Sshr, ushr => Ushr,
