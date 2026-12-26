@@ -218,6 +218,72 @@ impl CallConv {
     }
 }
 
+/// The types of a signature's parameters, or of what it returns: read as a
+/// slice. A few are held in place, since a front end makes the signatures of all
+/// it may call for each function it builds.
+#[derive(Clone)]
+pub struct Types(TypesIn);
+
+#[derive(Clone)]
+enum TypesIn {
+    Few(u8, [Type; FEW]),
+    Many(Vec<Type>),
+}
+
+/// How many types are held in place.
+const FEW: usize = 8;
+
+impl From<&[Type]> for Types {
+    fn from(types: &[Type]) -> Types {
+        let mut few = [Type::I64; FEW];
+        Types(match few.get_mut(..types.len()) {
+            Some(to) => {
+                to.copy_from_slice(types);
+                TypesIn::Few(types.len() as u8, few)
+            }
+            None => TypesIn::Many(types.to_vec()),
+        })
+    }
+}
+
+impl Default for Types {
+    fn default() -> Types {
+        Types::from(&[][..])
+    }
+}
+
+impl std::ops::Deref for Types {
+    type Target = [Type];
+    fn deref(&self) -> &[Type] {
+        match &self.0 {
+            TypesIn::Few(n, few) => &few[..usize::from(*n)],
+            TypesIn::Many(many) => many,
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a Types {
+    type Item = &'a Type;
+    type IntoIter = std::slice::Iter<'a, Type>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl PartialEq for Types {
+    fn eq(&self, other: &Types) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for Types {}
+
+impl fmt::Debug for Types {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
 /// The types of a function's parameters and results, and its calling convention.
 ///
 /// An `i8` or `i16` argument is passed with unspecified upper bits, but C
@@ -226,16 +292,16 @@ impl CallConv {
 /// `sextend` it, and declare the parameter `i32` (or `i64`).
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Signature {
-    pub params: Vec<Type>,
-    pub returns: Vec<Type>,
+    pub params: Types,
+    pub returns: Types,
     pub call_conv: CallConv,
 }
 
 impl Signature {
     pub fn new(params: &[Type], returns: &[Type]) -> Signature {
         Signature {
-            params: params.to_vec(),
-            returns: returns.to_vec(),
+            params: params.into(),
+            returns: returns.into(),
             call_conv: CallConv::SystemV,
         }
     }

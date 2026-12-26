@@ -222,7 +222,7 @@ impl Verifier<'_> {
                         .to_string(),
                 )
             } else {
-                let mut want = sig.params.clone();
+                let mut want = sig.params.to_vec();
                 for &k in f.pinned_params().iter().rev() {
                     want.remove(k);
                 }

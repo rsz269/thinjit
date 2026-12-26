@@ -631,7 +631,7 @@ pub fn generate_in(
     match first {
         Some(first) => {
             b.append_block_params_for_function_params(first);
-            for t in signature().params {
+            for &t in &signature().params {
                 b.append_block_param(blocks[0], t);
             }
         }

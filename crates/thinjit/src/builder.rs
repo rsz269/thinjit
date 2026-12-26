@@ -450,8 +450,7 @@ impl InstBuilder<'_, '_> {
     pub fn call(self, func: FuncRef, args: &[Value]) -> Inst {
         let args = self.b.func.make_list(args);
         let ret = &self.b.func.func_ref(func).sig.returns;
-        if let [ty] = ret.as_slice() {
-            let ty = *ty;
+        if let [ty] = **ret {
             self.b.append(InstData::Call { func, args }, &[ty])
         } else if ret.is_empty() {
             self.b.append(InstData::Call { func, args }, &[])
@@ -464,8 +463,7 @@ impl InstBuilder<'_, '_> {
     pub fn call_indirect(self, sig: SigRef, callee: Value, args: &[Value]) -> Inst {
         let args = self.b.func.make_list(args);
         let ret = &self.b.func.sig_ref(sig).returns;
-        if let [ty] = ret.as_slice() {
-            let ty = *ty;
+        if let [ty] = **ret {
             self.b
                 .append(InstData::CallIndirect { sig, callee, args }, &[ty])
         } else if ret.is_empty() {

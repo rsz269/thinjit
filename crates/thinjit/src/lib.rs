@@ -60,7 +60,7 @@ pub use builder::{FunctionBuilder, InstBuilder, Variable};
 pub use compiled::{CompiledFunction, Compiler, Frame, RETURN_ADDRESS_AT, Reloc, SrcSpan};
 pub use ir::{
     Block, CallConv, FloatCC, FuncId, FuncRef, Function, Inst, IntCC, SigRef, Signature, SourceLoc,
-    StackSlot, Type, Value,
+    StackSlot, Type, Types, Value,
 };
 pub use module::Module;
 pub use verify::verify;
