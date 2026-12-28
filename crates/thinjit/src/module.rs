@@ -65,6 +65,7 @@ use crate::Error;
 use crate::arch::patch_call;
 use crate::compiled::{CompiledFunction, Compiler, Frame, LOOP_ALIGN};
 use crate::ir::{FuncId, Function, Signature};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -74,16 +75,41 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 type Entries = Vec<(usize, Signature)>;
 
 struct Decl {
-    name: String,
+    name: Cow<'static, str>,
     sig: Signature,
     kind: Kind,
-    /// Where calls find the function's code. Boxed, so its address is stable.
-    cell: Box<AtomicUsize>,
+    /// Where calls find the function's code.
+    cell: Cell,
     /// Those of the finalized code.
     entries: Entries,
     /// For a link, the finalized code that tests it or calls it directly: the
     /// address of what is rewritten there.
     sites: Vec<(usize, Site)>,
+}
+
+/// Where a function's code is.
+enum Cell {
+    /// Of an external function, which stays where it is.
+    Fixed(usize),
+    /// Of one whose code comes later, or changes. Boxed, so that its address,
+    /// which code reads it from, is stable.
+    Kept(Box<AtomicUsize>),
+}
+
+impl Cell {
+    fn load(&self, order: Ordering) -> usize {
+        match self {
+            Cell::Fixed(addr) => *addr,
+            Cell::Kept(cell) => cell.load(order),
+        }
+    }
+
+    fn kept(&self) -> &AtomicUsize {
+        match self {
+            Cell::Fixed(_) => unreachable!("an external function's code does not move"),
+            Cell::Kept(cell) => cell,
+        }
+    }
 }
 
 /// What `Module::set_link` rewrites in code.
@@ -255,18 +281,28 @@ impl Module {
 
     /// Declares a function to be defined in this module.
     pub fn declare_function(&mut self, name: &str, sig: Signature) -> FuncId {
-        self.declare(name, sig, Kind::Local, unresolved as *const () as usize)
+        self.declare(
+            name.to_string().into(),
+            sig,
+            Kind::Local,
+            unresolved as *const () as usize,
+        )
     }
 
     /// Declares a function that exists at `addr`, with the C calling convention.
-    pub fn declare_extern(&mut self, name: &str, sig: Signature, addr: *const u8) -> FuncId {
-        self.declare(name, sig, Kind::Extern, addr as usize)
+    pub fn declare_extern(
+        &mut self,
+        name: impl Into<Cow<'static, str>>,
+        sig: Signature,
+        addr: *const u8,
+    ) -> FuncId {
+        self.declare(name.into(), sig, Kind::Extern, addr as usize)
     }
 
     /// Declares a link, which stands for no function until `set_link`: code may
     /// test whether it is set (`is_linked`), and must call it only if it is.
     pub fn declare_link(&mut self, name: &str, sig: Signature) -> FuncId {
-        self.declare(name, sig, Kind::Link, 0)
+        self.declare(name.to_string().into(), sig, Kind::Link, 0)
     }
 
     /// Has link `link` stand for `target`, a finalized function of this module
@@ -344,22 +380,32 @@ impl Module {
             let _ = rewrite(&mut decl.sites, from);
             return Err(Error::Memory(e));
         }
-        decl.cell.store(to, Ordering::Release);
+        decl.cell.kept().store(to, Ordering::Release);
         Ok(())
     }
 
-    fn declare(&mut self, name: &str, sig: Signature, kind: Kind, addr: usize) -> FuncId {
+    fn declare(
+        &mut self,
+        name: Cow<'static, str>,
+        sig: Signature,
+        kind: Kind,
+        addr: usize,
+    ) -> FuncId {
         let near = self.near.as_ref().is_some_and(|n| match kind {
             Kind::Extern => n.reaches(addr),
             Kind::Link => true,
             Kind::Local => false,
         });
         self.near_ids.push(near);
+        let cell = match kind {
+            Kind::Extern => Cell::Fixed(addr),
+            Kind::Local | Kind::Link => Cell::Kept(Box::new(AtomicUsize::new(addr))),
+        };
         self.decls.push(Decl {
-            name: name.to_string(),
+            name,
             sig,
             kind,
-            cell: Box::new(AtomicUsize::new(addr)),
+            cell,
             entries: Vec::new(),
             sites: Vec::new(),
         });
@@ -541,7 +587,7 @@ impl Module {
             entries.iter_mut().for_each(|e| e.0 += base);
             let decl = &mut self.decls[id.index()];
             decl.entries = entries;
-            decl.cell.store(base + offset, Ordering::Release);
+            decl.cell.kept().store(base + offset, Ordering::Release);
         }
         self.clear_pending();
         Ok(())
@@ -639,7 +685,7 @@ impl Module {
             let cell = &self.decls[id.index()].cell;
             match site {
                 Site::Call => {
-                    let cell = &**cell as *const AtomicUsize as usize;
+                    let cell = cell.kept() as *const AtomicUsize as usize;
                     call(code, offset, (cell, true))?;
                 }
                 Site::Test(_) => {
@@ -692,7 +738,9 @@ impl Module {
             }
             let (target, is_extern) = match callee.kind {
                 Kind::Extern => (callee.cell.load(Ordering::Relaxed), true),
-                Kind::Local | Kind::Link => (&*callee.cell as *const AtomicUsize as usize, false),
+                Kind::Local | Kind::Link => {
+                    (callee.cell.kept() as *const AtomicUsize as usize, false)
+                }
             };
             patch_call(code, r.offset as usize, target, is_extern);
         }
@@ -1319,6 +1367,7 @@ mod tests {
         let far_target = site_at.wrapping_add(4 * WINDOW) & !0xf;
         m.decls[target.index()]
             .cell
+            .kept()
             .store(far_target, Ordering::Release);
         let got = m.set_link(link, Some(target));
         assert_eq!(
@@ -1383,7 +1432,10 @@ mod tests {
             // The system put the region near by chance (a static executable):
             // a target that is certainly far stands for it.
             let far = start.wrapping_add(4 * WINDOW);
-            m.decls[target.index()].cell.store(far, Ordering::Release);
+            m.decls[target.index()]
+                .cell
+                .kept()
+                .store(far, Ordering::Release);
         }
         m.set_link(link, Some(target)).unwrap();
         m.define_function(caller, &caller_of(link, &sig)).unwrap();
