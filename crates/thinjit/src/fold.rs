@@ -19,6 +19,7 @@ pub(crate) fn fold_binary(op: BinaryOp, ty: Type, a: i32, b: i32) -> Option<i32>
                 BinaryOp::Ishl => x.wrapping_shl(y as u32 & 63),
                 BinaryOp::Sshr => x >> (y & 63),
                 BinaryOp::Ushr => ((x as u64) >> (y & 63)) as i64,
+                BinaryOp::Rotr => x.rotate_right(y as u32 & 63),
                 _ => return None,
             }
         }
@@ -34,6 +35,7 @@ pub(crate) fn fold_binary(op: BinaryOp, ty: Type, a: i32, b: i32) -> Option<i32>
                 BinaryOp::Ishl => x.wrapping_shl(y as u32 & 31),
                 BinaryOp::Sshr => x >> (y & 31),
                 BinaryOp::Ushr => ((x as u32) >> (y & 31)) as i32,
+                BinaryOp::Rotr => x.rotate_right(y as u32 & 31),
                 _ => return None,
             }) as i64
         }

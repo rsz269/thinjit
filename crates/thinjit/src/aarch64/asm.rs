@@ -853,6 +853,13 @@ impl Asm {
     }
 
     #[inline]
+    pub(crate) fn rorv(&mut self, w64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(
+            sf(w64) | 0x1ac0_2c00 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32,
+        );
+    }
+
+    #[inline]
     pub(crate) fn asrv(&mut self, w64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
         self.emit(
             sf(w64) | 0x1ac0_2800 | ((rm.0 as u32) << 16) | ((rn.0 as u32) << 5) | rd.0 as u32,

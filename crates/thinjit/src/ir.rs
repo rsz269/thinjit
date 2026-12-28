@@ -399,6 +399,8 @@ pub enum BinaryOp {
     Ishl,
     Sshr,
     Ushr,
+    /// Bits rotated to the right, of an `i32` or `i64`.
+    Rotr,
     Fadd,
     Fsub,
     Fmul,
@@ -429,6 +431,7 @@ impl BinaryOp {
             BinaryOp::Ishl => "ishl",
             BinaryOp::Sshr => "sshr",
             BinaryOp::Ushr => "ushr",
+            BinaryOp::Rotr => "rotr",
             BinaryOp::Fadd => "fadd",
             BinaryOp::Fsub => "fsub",
             BinaryOp::Fmul => "fmul",

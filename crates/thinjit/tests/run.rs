@@ -394,6 +394,7 @@ fn integer_arithmetic() {
         (BinaryOp::Ushr, |a, b| {
             ((a as u64).wrapping_shr(b as u32)) as i64
         }),
+        (BinaryOp::Rotr, |a, b| a.rotate_right(b as u32 & 63)),
     ];
     let inputs = [
         (7, 3),
@@ -433,6 +434,7 @@ fn binary(b: &mut FunctionBuilder, op: thinjit::ir::BinaryOp, x: Value, y: Value
         Ishl => i.ishl(x, y),
         Sshr => i.sshr(x, y),
         Ushr => i.ushr(x, y),
+        Rotr => i.rotr(x, y),
         Fadd => i.fadd(x, y),
         Fsub => i.fsub(x, y),
         Fmul => i.fmul(x, y),
@@ -1104,6 +1106,17 @@ fn redefinition_takes_effect_for_callers() {
     assert_eq!(caller(), 1);
     constant(&mut m, 2);
     assert_eq!(caller(), 2);
+}
+
+#[test]
+fn rotr_takes_no_narrow_ints() {
+    let mut m = Module::new();
+    let (id, func) = build(&mut m, "narrow", &[I8, I8], &[I8], |b, p| {
+        let r = b.ins().rotr(p[0], p[1]);
+        b.ins().return_(&[r]);
+    });
+    let err = m.define_function(id, &func).unwrap_err().to_string();
+    assert!(err.contains("Rotr takes i32 or i64, not i8"), "{err}");
 }
 
 #[test]
@@ -3623,6 +3636,7 @@ fn folded_constants() {
         (BinaryOp::Ushr, |a, b| {
             ((a as u64).wrapping_shr(b as u32)) as i64
         }),
+        (BinaryOp::Rotr, |a, b| a.rotate_right(b as u32 & 63)),
     ];
     let pairs = [
         (7, 3),
@@ -3658,6 +3672,7 @@ fn folded_constants() {
                 BinaryOp::Ishl => (x as i32).wrapping_shl(y as u32),
                 BinaryOp::Sshr => (x as i32).wrapping_shr(y as u32),
                 BinaryOp::Ushr => ((x as u32).wrapping_shr(y as u32)) as i32,
+                BinaryOp::Rotr => (x as i32).rotate_right(y as u32 & 31),
                 _ => reference(x as i32 as i64, y as i32 as i64) as i32,
             };
             assert_eq!((op, x, y, g()), (op, x, y, want));

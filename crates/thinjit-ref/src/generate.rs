@@ -2083,6 +2083,7 @@ impl Gen<'_> {
                 use BinaryOp::*;
                 let op = match ty {
                     Type::I64 if self.rng.below(12) == 0 => Umulhi,
+                    Type::I32 | Type::I64 if self.rng.below(12) == 0 => Rotr,
                     _ => self
                         .rng
                         .pick(&[Iadd, Isub, Imul, Band, Bor, Bxor, Ishl, Sshr, Ushr]),
@@ -2125,6 +2126,7 @@ impl Gen<'_> {
                     Bxor => i.bxor(x, y),
                     Ishl => i.ishl(x, y),
                     Sshr => i.sshr(x, y),
+                    Rotr => i.rotr(x, y),
                     _ => i.ushr(x, y),
                 };
                 self.push(r);

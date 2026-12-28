@@ -62,6 +62,7 @@ const OPS: &[Op] = &[
     Bin(Ishl),
     Bin(Sshr),
     Bin(Ushr),
+    Bin(Rotr),
     Bin(Fadd),
     Bin(Fsub),
     Bin(Fmul),
@@ -234,7 +235,7 @@ impl Pair<'_, '_> {
         {
             return None;
         }
-        if op == Bin(Umulhi) && ty != I64 {
+        if op == Bin(Umulhi) && ty != I64 || op == Bin(Rotr) && !matches!(ty, I32 | I64) {
             return None;
         }
         let (mut x, mut y) = (v, v);
@@ -278,6 +279,7 @@ impl Pair<'_, '_> {
                     Ishl => i.ishl(x, y),
                     Sshr => i.sshr(x, y),
                     Ushr => i.ushr(x, y),
+                    Rotr => i.rotr(x, y),
                     Fadd => i.fadd(x, y),
                     Fsub => i.fsub(x, y),
                     Fmul => i.fmul(x, y),

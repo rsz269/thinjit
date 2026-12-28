@@ -348,6 +348,11 @@ impl Verifier<'_> {
                     self.expect(inst, a, Type::F64);
                 } else if op == BinaryOp::Umulhi {
                     self.expect(inst, a, Type::I64);
+                } else if op == BinaryOp::Rotr && !matches!(self.ty(a), Type::I32 | Type::I64) {
+                    self.error(
+                        Some(inst),
+                        format_args!("{op:?} takes i32 or i64, not {}", self.ty(a)),
+                    );
                 } else {
                     self.expect_int(inst, a);
                 }

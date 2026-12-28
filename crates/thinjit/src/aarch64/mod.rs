@@ -4821,7 +4821,7 @@ impl Codegen {
                     }
                 }
             }
-            BinaryOp::Ishl | BinaryOp::Sshr | BinaryOp::Ushr => {
+            BinaryOp::Ishl | BinaryOp::Sshr | BinaryOp::Ushr | BinaryOp::Rotr => {
                 let bits = ty.bits() as u8;
                 if let Some(k) = kb {
                     let n = (k as u8) & (bits - 1);
@@ -4835,6 +4835,9 @@ impl Codegen {
                             self.asm.sbfm(false, d, ra, n, bits - 1);
                         }
                         (BinaryOp::Ushr, _) => self.asm.lsr_imm(w64, d, ra, n),
+                        (BinaryOp::Rotr, _) => {
+                            self.asm.alu_shifted(ORR_SH, w64, d, XZR, ra, Shift::Ror, n);
+                        }
                         _ => self.asm.asr_imm(w64, d, ra, n),
                     }
                 } else {
@@ -4860,6 +4863,7 @@ impl Codegen {
                     match op {
                         BinaryOp::Ishl => self.asm.lslv(w64, d, lhs, shift_r),
                         BinaryOp::Sshr => self.asm.asrv(w64, d, lhs, shift_r),
+                        BinaryOp::Rotr => self.asm.rorv(w64, d, lhs, shift_r),
                         _ => self.asm.lsrv(w64, d, lhs, shift_r),
                     }
                 }

@@ -313,6 +313,7 @@ impl Reference {
                             BinaryOp::Ishl => i.ishl(x, y),
                             BinaryOp::Sshr => i.sshr(x, y),
                             BinaryOp::Ushr => i.ushr(x, y),
+                            BinaryOp::Rotr => i.rotr(x, y),
                             BinaryOp::Fadd => i.fadd(x, y),
                             BinaryOp::Fsub => i.fsub(x, y),
                             BinaryOp::Fmul => i.fmul(x, y),

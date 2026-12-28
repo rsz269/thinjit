@@ -301,7 +301,7 @@ impl InstBuilder<'_, '_> {
         iadd => Iadd, isub => Isub, imul => Imul, umulhi => Umulhi,
         sdiv => Sdiv, udiv => Udiv, srem => Srem, urem => Urem,
         band => Band, bor => Bor, bxor => Bxor,
-        ishl => Ishl, sshr => Sshr, ushr => Ushr,
+        ishl => Ishl, sshr => Sshr, ushr => Ushr, rotr => Rotr,
         fadd => Fadd, fsub => Fsub, fmul => Fmul, fdiv => Fdiv,
     }
 
@@ -318,6 +318,7 @@ impl InstBuilder<'_, '_> {
         iadd_imm => Iadd, imul_imm => Imul,
         band_imm => Band, bor_imm => Bor, bxor_imm => Bxor,
         ishl_imm => Ishl, sshr_imm => Sshr, ushr_imm => Ushr,
+        rotr_imm => Rotr,
     }
 
     /// `x cc imm`, with `imm` a constant of `x`'s type.

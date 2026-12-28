@@ -5105,7 +5105,7 @@ impl Codegen {
                 self.q_first = is_div;
                 self.divide(f, signed, x, y, q, rem);
             }
-            BinaryOp::Ishl | BinaryOp::Sshr | BinaryOp::Ushr => {
+            BinaryOp::Ishl | BinaryOp::Sshr | BinaryOp::Ushr | BinaryOp::Rotr => {
                 let size = size_of(ty);
                 let (d, unread) = self.target(f, r);
                 match op {
@@ -5116,6 +5116,7 @@ impl Codegen {
                 let shift = match op {
                     BinaryOp::Ishl => Shift::Shl,
                     BinaryOp::Sshr => Shift::Sar,
+                    BinaryOp::Rotr => Shift::Ror,
                     _ => Shift::Shr,
                 };
                 // The amount is taken modulo the width, as `shl` does for 32

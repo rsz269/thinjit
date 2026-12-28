@@ -163,6 +163,7 @@ impl Alu {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Shift {
+    Ror = 1,
     Shl = 4,
     Shr = 5,
     Sar = 7,
@@ -1114,6 +1115,10 @@ mod tests {
             enc(|a| a.shift_imm(false, Shift::Sar, RCX, 5)),
             [0xc1, 0xf9, 0x05]
         ); // sar ecx, 5
+        assert_eq!(
+            enc(|a| a.shift_imm(true, Shift::Ror, R10, 3)),
+            [0x49, 0xc1, 0xca, 0x03]
+        ); // ror r10, 3
         assert_eq!(enc(|a| a.mov_load(Size::S64, RCX, RAX)), [0x48, 0x8b, 0xc8]); // mov rcx, rax
         assert_eq!(
             enc(|a| a.alu_imm(false, Alu::And, RCX, 7)),
