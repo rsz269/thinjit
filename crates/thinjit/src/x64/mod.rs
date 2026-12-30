@@ -1009,7 +1009,8 @@ impl Codegen {
                     }
                     InstData::AtomicLoad { .. }
                     | InstData::AtomicStore { .. }
-                    | InstData::Fence => known.clear(),
+                    | InstData::Fence
+                    | InstData::CompilerFence => known.clear(),
                     InstData::TryCall { func, args, dests } => {
                         known.clear();
                         try_calls.push(ord);
@@ -4732,6 +4733,10 @@ impl Codegen {
                 self.put(f, result());
             }
             InstData::Fence => a.mfence(),
+            InstData::CompilerFence => {
+                (self.flags, self.zero_flags) = (flags, zero_flags);
+                self.rax = self.avail;
+            }
             InstData::Jump { dest } => {
                 self.block_args(f, dest);
                 if let Some(head) = self.small_head(f, dest.block) {

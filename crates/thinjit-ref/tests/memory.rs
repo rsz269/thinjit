@@ -201,7 +201,10 @@ impl Gen<'_, '_> {
                     }
                     3 => {
                         self.b.ins().store(v, at, 0);
-                        self.b.ins().fence();
+                        match self.rng.below(2) {
+                            0 => self.b.ins().fence(),
+                            _ => self.b.ins().compiler_fence(),
+                        };
                         self.b.ins().load(I64, at, 0)
                     }
                     _ => {

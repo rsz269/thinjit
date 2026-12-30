@@ -604,4 +604,9 @@ impl InstBuilder<'_, '_> {
     pub fn fence(self) -> Inst {
         self.b.append(InstData::Fence, &[])
     }
+
+    /// Has the loads after it read memory again (`InstData::CompilerFence`).
+    pub fn compiler_fence(self) -> Inst {
+        self.b.append(InstData::CompilerFence, &[])
+    }
 }

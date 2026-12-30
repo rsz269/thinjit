@@ -524,7 +524,10 @@ impl Verifier<'_> {
                 }
                 self.check_block_call(inst, pad);
             }
-            InstData::GetFramePointer | InstData::GetStackPointer | InstData::Fence => {}
+            InstData::GetFramePointer
+            | InstData::GetStackPointer
+            | InstData::Fence
+            | InstData::CompilerFence => {}
             InstData::IsLinked { func } => {
                 if func.index() >= f.func_refs.len() {
                     self.error(Some(inst), format_args!("{func} was not imported"));
@@ -734,6 +737,7 @@ pub fn for_each_operand(f: &Function, inst: Inst, mut visit: impl FnMut(Value)) 
         | InstData::GetStackPointer
         | InstData::IsLinked { .. }
         | InstData::Fence
+        | InstData::CompilerFence
         | InstData::Trap => {}
         InstData::AtomicLoad { addr, .. } => visit(addr),
         InstData::StackStore { value, .. } => visit(value),

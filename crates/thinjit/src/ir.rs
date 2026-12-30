@@ -714,6 +714,11 @@ pub enum InstData {
     },
     /// A full memory barrier.
     Fence,
+    /// No code: a load after it reads memory, and is not given what a load or a
+    /// store before it had there. For a word that another thread may have
+    /// changed since. The processor may still reorder the two (AArch64 does;
+    /// x86-64 keeps loads in order): where that matters, use `AtomicLoad`.
+    CompilerFence,
     Jump {
         dest: BlockCall,
     },
@@ -1524,6 +1529,7 @@ impl Function {
                 write!(f, "atomic_cas {addr}, {expected}, {replacement}")
             }
             InstData::Fence => write!(f, "fence"),
+            InstData::CompilerFence => write!(f, "compiler_fence"),
             InstData::BrTable { index, table } => {
                 let t = self.jump_table(table);
                 let targets: Vec<String> = t.targets.iter().map(|&c| call(c)).collect();

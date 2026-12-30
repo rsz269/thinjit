@@ -2471,6 +2471,9 @@ impl Gen<'_> {
                 let off = (size * self.rng.below(64 / size)) as i64;
                 let base = b.ins().stack_addr(self.slot, 0);
                 let addr = b.ins().iadd_imm(base, off);
+                if self.rng.below(2) == 0 {
+                    b.ins().compiler_fence();
+                }
                 let r = match self.rng.below(4) {
                     0 => b.ins().atomic_load(t, addr),
                     1 => {

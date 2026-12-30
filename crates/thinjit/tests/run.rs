@@ -2443,6 +2443,62 @@ fn atomics_are_atomic_across_threads() {
     assert_eq!(counter.into_inner(), 4 * 2 * n);
 }
 
+/// Two loads of a word that another thread changes come to differ, with a
+/// `compiler_fence` between them; without it the second is given what the first
+/// read, and they never do.
+#[test]
+fn a_load_after_a_compiler_fence_reads_again() {
+    let mut m = Module::new();
+    let mut looks = |fence: bool| {
+        jit!(
+            &mut m,
+            fn(*mut i64, i64) -> i64,
+            &[I64, I64],
+            &[I64],
+            |b, p| {
+                let head = b.create_block();
+                let i = b.append_block_param(head, I64);
+                let [on, differ, end] = [(); 3].map(|()| b.create_block());
+                b.ins().jump(head, &[p[1]]);
+                b.switch_to_block(head);
+                let first = b.ins().load(I64, p[0], 0);
+                if fence {
+                    b.ins().compiler_fence();
+                }
+                let second = b.ins().load(I64, p[0], 0);
+                let same = b.ins().icmp(IntCC::Eq, second, first);
+                b.ins().brif(same, on, &[], differ, &[]);
+                b.switch_to_block(on);
+                let i = b.ins().iadd_imm(i, -1);
+                b.ins().brif(i, head, &[i], end, &[]);
+                b.switch_to_block(differ);
+                let one = b.ins().iconst(I64, 1);
+                b.ins().return_(&[one]);
+                b.switch_to_block(end);
+                let zero = b.ins().iconst(I64, 0);
+                b.ins().return_(&[zero]);
+            }
+        )
+    };
+    let (with, without) = (looks(true), looks(false));
+    let word = std::sync::atomic::AtomicI64::new(0);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let seen = std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                word.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let seen = (
+            with(word.as_ptr(), 1_000_000_000),
+            without(word.as_ptr(), 1_000_000),
+        );
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        seen
+    });
+    assert_eq!(seen, (1, 0));
+}
+
 #[test]
 fn immediate_shorthands() {
     // Each shorthand against Rust, on i64 and on i8 (where the constant and the

@@ -1165,7 +1165,8 @@ impl Codegen {
                     | InstData::AtomicStore { .. }
                     | InstData::AtomicRmw { .. }
                     | InstData::AtomicCas { .. }
-                    | InstData::Fence => known.clear(),
+                    | InstData::Fence
+                    | InstData::CompilerFence => known.clear(),
                     _ => {}
                 }
             }
@@ -4227,6 +4228,7 @@ impl Codegen {
             InstData::Fence => {
                 self.asm.dmb_ish();
             }
+            InstData::CompilerFence => {}
             InstData::Call { func: fref, args } => {
                 let f = func.func_ref(fref);
                 let is_internal = f.sig.call_conv.is_internal();

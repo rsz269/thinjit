@@ -488,7 +488,8 @@ impl Reference {
                         v(&vals, expected),
                         v(&vals, replacement),
                     )],
-                    InstData::Fence => {
+                    // (Cranelift has none without code.)
+                    InstData::Fence | InstData::CompilerFence => {
                         b.ins().fence();
                         vec![]
                     }
