@@ -612,16 +612,35 @@ pub(crate) struct Codegen {
     /// The last block ended by falling through to the next with no moves,
     /// and left the flags as they were.
     fell_through: bool,
-    /// Per stack slot: written whole by the entry block before any read of
-    /// it there and before any call, so it needs no zeroing.
-    set_first: Vec<bool>,
-    /// `set_first`'s scratch: slots the entry block has read so far.
-    read_first: Vec<bool>,
+    /// Per stack slot: written whole by an entry block before any read of it
+    /// there and before any call, one bit per entry (`entry_bit`), so that
+    /// entry's prologue need not zero it.
+    set_first: Vec<u64>,
+    /// `set_first`'s scratch: entries that have read each slot so far.
+    read_first: Vec<u64>,
+    /// Per block: its bit in `set_first` / `read_first` (bit 0 for the first
+    /// entry, bit `1 + n` for `func.entries()[n]`), or 0.
+    entry_bit: Vec<u64>,
+    /// Host supports ARMv8.3-A `rcpc` (`ldapr`).
+    rcpc: bool,
+    /// Host supports ARMv8.4-A `rcpc2` (`ldapur` / `stlur` with 9-bit signed offset).
+    rcpc2: bool,
 }
 
 impl Codegen {
     pub(crate) fn new() -> Codegen {
-        Codegen::default()
+        #[cfg(target_arch = "aarch64")]
+        let (rcpc, rcpc2) = (
+            std::arch::is_aarch64_feature_detected!("rcpc"),
+            std::arch::is_aarch64_feature_detected!("rcpc2"),
+        );
+        #[cfg(not(target_arch = "aarch64"))]
+        let (rcpc, rcpc2) = (false, false);
+        Codegen {
+            rcpc,
+            rcpc2,
+            ..Codegen::default()
+        }
     }
 
     pub(crate) fn set_near(&mut self, near: &[bool]) {
@@ -640,37 +659,33 @@ impl Codegen {
     }
 
     fn compile_once(&mut self, func: &Function, out: &mut CompiledFunction) -> Result<(), Error> {
-        if !func.entries().is_empty() {
-            return Err(Error::Unsupported(format!(
-                "%{}: entries besides the first are not supported on aarch64 yet",
-                func.name
-            )));
-        }
-        // Validate signature limits.
-        let (mut ni, mut nf) = (0usize, 0usize);
-        for &t in &func.signature.params {
-            if t.is_int() {
-                ni += 1;
-            } else {
-                nf += 1;
+        // Validate signature limits for the main entry and any extra entries.
+        for sig in std::iter::once(&func.signature).chain(func.entries().iter().map(|(_, s)| s)) {
+            let (mut ni, mut nf) = (0usize, 0usize);
+            for &t in &sig.params {
+                if t.is_int() {
+                    ni += 1;
+                } else {
+                    nf += 1;
+                }
             }
-        }
-        if ni > INT_ARGS.len() {
-            return Err(Error::Unsupported(format!(
-                "more than {} integer parameters is not supported yet",
-                INT_ARGS.len()
-            )));
-        }
-        if nf > FLOAT_ARGS.len() {
-            return Err(Error::Unsupported(format!(
-                "more than {} float parameters is not supported yet",
-                FLOAT_ARGS.len()
-            )));
-        }
-        if func.signature.returns.len() > 1 {
-            return Err(Error::Unsupported(
-                "more than one return value is not supported yet".into(),
-            ));
+            if ni > INT_ARGS.len() {
+                return Err(Error::Unsupported(format!(
+                    "more than {} integer parameters is not supported yet",
+                    INT_ARGS.len()
+                )));
+            }
+            if nf > FLOAT_ARGS.len() {
+                return Err(Error::Unsupported(format!(
+                    "more than {} float parameters is not supported yet",
+                    FLOAT_ARGS.len()
+                )));
+            }
+            if sig.returns.len() > 1 {
+                return Err(Error::Unsupported(
+                    "more than one return value is not supported yet".into(),
+                ));
+            }
         }
         // Validate pin_param (out-of-range or float fails with Error::Unsupported).
         if let Some(pidx) = func.pinned {
@@ -734,112 +749,8 @@ impl Codegen {
         }
 
         // ---- Prologue ----
-        let frame = self.frame;
-        if self.no_fp {
-            // The return address is at `[sp + frame]`.
-            if frame == 8 && self.saves_lr {
-                self.asm.stp_pre(FP, LR, SP, -16);
-            } else {
-                self.make_frame(frame + 8);
-                if self.saves_lr {
-                    self.asm.str_off(Size::S64, LR, SP, frame, SCRATCH0);
-                }
-            }
-        } else {
-            // `stp x29, x30, [sp, #-16]!; mov x29, sp`, then `sub sp, sp, #frame`.
-            self.asm.stp_pre(FP, LR, SP, -16);
-            self.asm.mov_sp(FP, SP);
-            self.make_frame(frame);
-        }
-
-        // Save callee-saved GPRs in pairs.
-        let mut i = 0;
-        while i < self.saved_gpr.len() {
-            let off = self.saved_gpr_disp + (i as i32) * 8;
-            if i + 1 < self.saved_gpr.len() && (-512..=504).contains(&off) {
-                self.asm
-                    .stp_off(self.saved_gpr[i], self.saved_gpr[i + 1], FP, off);
-                i += 2;
-            } else {
-                self.asm
-                    .str_off(Size::S64, self.saved_gpr[i], FP, off, SCRATCH0);
-                i += 1;
-            }
-        }
-        // Save callee-saved FPRs in pairs.
-        let mut i = 0;
-        while i < self.saved_fpr.len() {
-            let off = self.saved_fpr_disp + (i as i32) * 8;
-            if i + 1 < self.saved_fpr.len() && (-512..=504).contains(&off) {
-                self.asm
-                    .fstp_off(self.saved_fpr[i], self.saved_fpr[i + 1], FP, off);
-                i += 2;
-            } else {
-                self.asm.fstr_off(self.saved_fpr[i], FP, off, SCRATCH0);
-                i += 1;
-            }
-        }
-
-        // Zero stack slots that need zeroing.
-        for &ss in func.zeroed_stack_slots() {
-            // Written first, or read nowhere.
-            let k = ss.index();
-            let unread = self.slot_reads[k] == 0 && self.slot_uses[k] != u32::MAX;
-            if self.set_first[k] || unread && func.frame_slot != Some(ss) {
-                continue;
-            }
-            let r = self.var_reg[ss.index()];
-            if r != NO_REG {
-                if self.slot_ty[ss.index()] == Some(Type::F64) {
-                    self.asm.fmov_from_gpr(Fpr(r), XZR);
-                } else {
-                    self.asm.mov_reg(true, Gpr(r), XZR);
-                }
-                continue;
-            }
-            let (base, at) = self.frame_at(self.slot_disp[ss.index()]);
-            let size = func.stack_slot_size(ss) as i32;
-            let mut off = 0;
-            while off < size {
-                self.asm.str_off(Size::S64, XZR, base, at + off, SCRATCH0);
-                off += 8;
-            }
-        }
-
-        // Copy incoming ABI parameters to their allocated places.
         if let Some(&entry) = func.layout().first() {
-            let params = func.block_params(entry);
-            let mut gi = 0usize;
-            let mut fi = 0usize;
-            for (&v, &t) in params.iter().zip(&func.signature.params) {
-                if t.is_int() {
-                    // `CallConv::Pinned`'s come in their registers.
-                    let pinned = self.pinned.contains(&Some(v));
-                    if pinned && self.pinned_kept {
-                        continue;
-                    }
-                    let arg = INT_ARGS[gi];
-                    gi += 1;
-                    if pinned || self.uses[v.index()] > 0 {
-                        self.store_gpr(v, arg);
-                    }
-                } else {
-                    let arg = FLOAT_ARGS[fi];
-                    fi += 1;
-                    if self.uses[v.index()] > 0 {
-                        self.store_fpr(v, arg);
-                    }
-                }
-            }
-        }
-
-        if self.pinned_saved {
-            for (k, r) in PINS.into_iter().enumerate() {
-                if self.pinned[k].is_some() {
-                    let (base, off) = self.frame_at(self.pinned_disp[k]);
-                    self.asm.str_off(Size::S64, r, base, off, SCRATCH0);
-                }
-            }
+            self.emit_prologue(func, entry, &func.signature);
         }
 
         // ---- Body ----
@@ -873,6 +784,19 @@ impl Codegen {
             self.pins_stale = [false; 2];
             self.block_at = self.block_start[block.index()];
             self.block = Some(block);
+            // Extra entry blocks start with their own prologue.
+            if bi > 0
+                && let Some((_, sig)) = func.entries().iter().find(|e| e.0 == block)
+            {
+                self.flags = None;
+                self.fell_through = false;
+                self.kept_regs = 0;
+                self.kept_for = None;
+                let first = func.block_insts(block).first();
+                let loc = first.map_or(SourceLoc::default(), |&i| func.srcloc(i));
+                self.starts.push((self.asm.pos(), loc));
+                self.emit_prologue(func, block, sig);
+            }
             // The flags hold on into a block only the one before falls
             // through to.
             if !(self.fell_through && self.preds[block.index()] == 1) {
@@ -941,6 +865,10 @@ impl Codegen {
         out.links_read.extend_from_slice(&self.links_read);
         out.internal_calls.extend_from_slice(&self.internal_calls);
         out.data.extend_from_slice(&self.data_ranges);
+        for (b, sig) in func.entries() {
+            out.entries.push(self.asm.offset(self.labels[b.index()]));
+            out.entry_sigs.push(sig.clone());
+        }
         for i in 0..func.num_func_refs() {
             let fref = func.func_ref(FuncRef::new(i));
             (out.callees).add(fref.id, &fref.sig, &mut self.seen_callees);
@@ -950,6 +878,125 @@ impl Codegen {
             false => (8, 16 + self.frame as u32),
         };
         Ok(())
+    }
+
+    /// Emits the prologue for entry block `entry` with signature `sig`.
+    fn emit_prologue(&mut self, func: &Function, entry: Block, sig: &Signature) {
+        let frame = self.frame;
+        if self.no_fp {
+            // The return address is at `[sp + frame]`.
+            if frame == 8 && self.saves_lr {
+                self.asm.stp_pre(FP, LR, SP, -16);
+            } else {
+                self.make_frame(frame + 8);
+                if self.saves_lr {
+                    self.asm.str_off(Size::S64, LR, SP, frame, SCRATCH0);
+                }
+            }
+        } else {
+            // `stp x29, x30, [sp, #-16]!; mov x29, sp`, then `sub sp, sp, #frame`.
+            self.asm.stp_pre(FP, LR, SP, -16);
+            self.asm.mov_sp(FP, SP);
+            self.make_frame(frame);
+        }
+
+        // Save callee-saved GPRs in pairs.
+        let mut i = 0;
+        while i < self.saved_gpr.len() {
+            let off = self.saved_gpr_disp + (i as i32) * 8;
+            if i + 1 < self.saved_gpr.len() && (-512..=504).contains(&off) {
+                self.asm
+                    .stp_off(self.saved_gpr[i], self.saved_gpr[i + 1], FP, off);
+                i += 2;
+            } else {
+                self.asm
+                    .str_off(Size::S64, self.saved_gpr[i], FP, off, SCRATCH0);
+                i += 1;
+            }
+        }
+        // Save callee-saved FPRs in pairs.
+        let mut i = 0;
+        while i < self.saved_fpr.len() {
+            let off = self.saved_fpr_disp + (i as i32) * 8;
+            if i + 1 < self.saved_fpr.len() && (-512..=504).contains(&off) {
+                self.asm
+                    .fstp_off(self.saved_fpr[i], self.saved_fpr[i + 1], FP, off);
+                i += 2;
+            } else {
+                self.asm.fstr_off(self.saved_fpr[i], FP, off, SCRATCH0);
+                i += 1;
+            }
+        }
+
+        // Zero stack slots that need zeroing for this entry.
+        let ebit = self.entry_bit[entry.index()];
+        for &ss in func.zeroed_stack_slots() {
+            // Written first by this entry, or read nowhere.
+            let k = ss.index();
+            let unread = self.slot_reads[k] == 0 && self.slot_uses[k] != u32::MAX;
+            if (self.set_first[k] & ebit != 0) || (unread && func.frame_slot != Some(ss)) {
+                continue;
+            }
+            let r = self.var_reg[ss.index()];
+            if r != NO_REG {
+                if self.slot_ty[ss.index()] == Some(Type::F64) {
+                    self.asm.fmov_from_gpr(Fpr(r), XZR);
+                } else {
+                    self.asm.mov_reg(true, Gpr(r), XZR);
+                }
+                continue;
+            }
+            let (base, at) = self.frame_at(self.slot_disp[ss.index()]);
+            let size = func.stack_slot_size(ss) as i32;
+            let mut off = 0;
+            while off < size {
+                self.asm.str_off(Size::S64, XZR, base, at + off, SCRATCH0);
+                off += 8;
+            }
+        }
+
+        // Copy incoming ABI parameters to their allocated places. An entry
+        // besides the first has no block parameter of its own for a pinned one.
+        let first = func.layout()[0] == entry;
+        let mut params = func.block_params(entry).iter().copied();
+        let mut gi = 0usize;
+        let mut fi = 0usize;
+        for (n, &t) in sig.params.iter().enumerate() {
+            let pin = func.pinned_params().iter().position(|&k| k == n);
+            let v = match pin {
+                Some(k) if !first => func.pinned_values()[k].expect("a pinned parameter"),
+                _ => params
+                    .next()
+                    .expect("a parameter for each of the signature's"),
+            };
+            if t.is_int() {
+                // `CallConv::Pinned`'s come in their registers.
+                if pin.is_some() && self.pinned_kept {
+                    continue;
+                }
+                let pinned = self.pinned.contains(&Some(v));
+                let arg = INT_ARGS[gi];
+                gi += 1;
+                if pinned || self.uses[v.index()] > 0 {
+                    self.store_gpr(v, arg);
+                }
+            } else {
+                let arg = FLOAT_ARGS[fi];
+                fi += 1;
+                if self.uses[v.index()] > 0 {
+                    self.store_fpr(v, arg);
+                }
+            }
+        }
+
+        if self.pinned_saved {
+            for (k, r) in PINS.into_iter().enumerate() {
+                if self.pinned[k].is_some() {
+                    let (base, off) = self.frame_at(self.pinned_disp[k]);
+                    self.asm.str_off(Size::S64, r, base, off, SCRATCH0);
+                }
+            }
+        }
     }
 
     // =========================================================================
@@ -1006,13 +1053,19 @@ impl Codegen {
         self.slot_loads.clear();
         self.slot_stores.clear();
         self.set_first.clear();
-        self.set_first.resize(ns, false);
-        // In the entry block: slots read so far, and whether a call came.
+        self.set_first.resize(ns, 0);
+        // Per entry: slots read so far, and whether a call came.
         let mut read_first = std::mem::take(&mut self.read_first);
         read_first.clear();
-        read_first.resize(ns, false);
-        let mut called = false;
-        let entry = func.layout().first().copied();
+        read_first.resize(ns, 0);
+        self.entry_bit.clear();
+        self.entry_bit.resize(nb, 0);
+        if let Some(&first) = func.layout().first() {
+            self.entry_bit[first.index()] = 1;
+        }
+        for (n, &(e, _)) in func.entries().iter().enumerate() {
+            self.entry_bit[e.index()] = 2u64.checked_shl(n as u32).unwrap_or(0);
+        }
         self.fused.clear();
         self.fused.resize(ni, false);
         self.adjacent.clear();
@@ -1035,6 +1088,9 @@ impl Codegen {
         self.pred_pos.resize(nb, 0);
         if let Some(&entry) = func.layout().first() {
             self.seen_from_before[entry.index()] = true;
+        }
+        for &(e, _) in func.entries() {
+            self.seen_from_before[e.index()] = true;
         }
         let mut block_pos = std::mem::take(&mut self.block_pos);
         block_pos.clear();
@@ -1079,7 +1135,10 @@ impl Codegen {
         for (bi, &b) in func.layout().iter().enumerate() {
             // What is known holds on in a block that only the one before it
             // leads to.
-            if self.preds[b.index()] != 1 || self.pred_pos[b.index()] as usize + 1 != bi {
+            if func.is_entry(b)
+                || self.preds[b.index()] != 1
+                || self.pred_pos[b.index()] as usize + 1 != bi
+            {
                 known.clear();
             }
             for &inst in func.block_insts(b) {
@@ -1194,6 +1253,8 @@ impl Codegen {
             for &v in func.block_params(b) {
                 self.touch(v, bstart, b.index() as u32);
             }
+            let ebit = self.entry_bit[b.index()];
+            let mut called = false;
             for &inst in func.block_insts(b) {
                 if self.no_code[inst.index()] {
                     continue;
@@ -1236,14 +1297,13 @@ impl Codegen {
                 if let Some(x) = copied {
                     self.hint[func.inst_results(inst)[0].index()] = Some(x);
                 }
-                let in_entry = Some(b) == entry;
                 match *func.inst(inst) {
                     InstData::StackLoad { .. }
                         if matches!(self.fold[inst.index()], Fold::Fwd(_)) => {}
                     InstData::StackLoad { ty, slot, offset } => {
                         self.slot_use(func, slot, Some(ty), offset);
                         self.slot_reads[slot.index()] += 1;
-                        read_first[slot.index()] |= in_entry;
+                        read_first[slot.index()] |= ebit;
                         let r = func.inst_results(inst)[0];
                         self.slot_loads.push((inst, r, slot, ord));
                     }
@@ -1256,13 +1316,13 @@ impl Codegen {
                         self.slot_stores.push((ord, slot, value));
                         let whole = offset == 0
                             && func.value_type(value).bytes() == func.stack_slot_size(slot);
-                        if in_entry && whole && !called && !read_first[slot.index()] {
-                            self.set_first[slot.index()] = true;
+                        if ebit != 0 && whole && !called && (read_first[slot.index()] & ebit) == 0 {
+                            self.set_first[slot.index()] |= ebit;
                         }
                     }
                     InstData::StackAddr { slot, .. } => {
                         self.slot_use(func, slot, None, 0);
-                        read_first[slot.index()] |= in_entry;
+                        read_first[slot.index()] |= ebit;
                     }
                     InstData::Call { .. }
                     | InstData::CallIndirect { .. }
@@ -1272,7 +1332,7 @@ impl Codegen {
                 }
                 if let Fold::Slot(slot, _) = self.fold[inst.index()] {
                     self.slot_use(func, slot, None, 0);
-                    read_first[slot.index()] |= in_entry;
+                    read_first[slot.index()] |= ebit;
                 }
                 if matches!(
                     func.inst(inst),
@@ -1579,9 +1639,9 @@ impl Codegen {
             // A block reached only from one before it starts with the
             // stores that block ends with.
             let p = self.pred_pos[b.index()] as usize;
-            if self.preds[b.index()] != 1 || p + 1 != bi {
+            if func.is_entry(b) || self.preds[b.index()] != 1 || p + 1 != bi {
                 self.fwd_live.clear();
-                if self.preds[b.index()] == 1 && p < bi {
+                if !func.is_entry(b) && self.preds[b.index()] == 1 && p < bi {
                     let (lo, hi) = self.fwd_end_at[layout[p].index()];
                     self.fwd_live
                         .extend_from_slice(&self.fwd_end[lo as usize..hi as usize]);
@@ -1725,6 +1785,10 @@ impl Codegen {
                         offset,
                         access,
                     } if value != addr => self.fold_addr(func, inst, addr, offset, access),
+                    InstData::AtomicLoad { addr, .. } => self.fold_atomic_addr(func, inst, addr),
+                    InstData::AtomicStore { value, addr } if value != addr => {
+                        self.fold_atomic_addr(func, inst, addr)
+                    }
                     InstData::Icmp { cc, args: [x, y] }
                         if matches!(cc, IntCC::Eq | IntCC::Ne)
                             && self.konst[y.index()] == Some(0)
@@ -1918,7 +1982,8 @@ impl Codegen {
     fn follows(&self, func: &Function, bi: usize) -> bool {
         let layout = func.layout();
         let b = layout[bi];
-        self.preds[b.index()] == 1
+        !func.is_entry(b)
+            && self.preds[b.index()] == 1
             && self.pred_pos[b.index()] as usize + 1 == bi
             && func.is_cold(b) == func.is_cold(layout[bi - 1])
             && matches!(
@@ -2231,14 +2296,48 @@ impl Codegen {
         self.fold[inst.index()] = fold;
     }
 
+    /// Folds `iadd(base, imm)` into an `AtomicLoad` or `AtomicStore`:
+    /// always for `imm == 0`, and for `-256..=255` when the host has ARMv8.4-A
+    /// `rcpc2` (`ldapur` / `stlur`).
+    fn fold_atomic_addr(&mut self, func: &Function, inst: Inst, addr: Value) {
+        if self.uses[addr.index()] != 1 {
+            return;
+        }
+        let ValueDef::Result(d, 0) = func.value_def(addr) else {
+            return;
+        };
+        if self.no_code[d.index()] {
+            return;
+        }
+        let InstData::Binary {
+            op: BinaryOp::Iadd,
+            args: [x, y],
+        } = *func.inst(d)
+        else {
+            return;
+        };
+        let (base, k) = match (self.konst[x.index()], self.konst[y.index()]) {
+            (_, Some(k)) if self.konst[x.index()].is_none() => (x, k),
+            (Some(k), None) => (y, k),
+            _ => return,
+        };
+        let ok = k == 0 || (self.rcpc2 && (-256..=255).contains(&k));
+        if !ok {
+            return;
+        }
+        self.uses[addr.index()] = 0;
+        self.no_code[d.index()] = true;
+        self.skip[addr.index()] = true;
+        self.fold[inst.index()] = Fold::Reg(base, k as i32);
+    }
+
     /// Fills `goto`: a branch to a block whose only code is `jump` to
     /// another, with no parameters or arguments, goes to that one.
     fn thread_jumps(&mut self, func: &Function) {
         self.goto.clear();
         self.goto.extend_from_slice(&self.labels);
-        let entry = func.layout().first().copied();
         let forward = |me: &Self, b: Block| -> Option<Block> {
-            if Some(b) == entry || !func.block_params(b).is_empty() {
+            if func.is_entry(b) || !func.block_params(b).is_empty() {
                 return None;
             }
             let (&last, rest) = func.block_insts(b).split_last()?;
@@ -2910,11 +3009,30 @@ impl Codegen {
         // no call stays there.
         self.param_reg.clear();
         self.param_reg.resize(nv, NO_REG);
-        if let Some(&entry) = func.layout().first() {
-            let (mut gi, mut fi) = (0, 0);
-            let own = pins_of(func.signature.call_conv);
-            for &p in func.block_params(entry).iter().skip(own) {
-                if func.value_type(p).is_int() {
+        for (first, entry, sig) in func
+            .layout()
+            .first()
+            .map(|&e| (true, e, &func.signature))
+            .into_iter()
+            .chain(func.entries().iter().map(|(e, s)| (false, *e, s)))
+        {
+            let mut params = func.block_params(entry).iter().copied();
+            let (mut gi, mut fi) = (0usize, 0usize);
+            for (n, &t) in sig.params.iter().enumerate() {
+                let pin = func.pinned_params().contains(&n);
+                if pin && !first {
+                    if !self.pinned_kept && t.is_int() {
+                        gi += 1;
+                    }
+                    continue;
+                }
+                let p = params
+                    .next()
+                    .expect("a parameter for each of the signature's");
+                if pin && self.pinned_kept {
+                    continue;
+                }
+                if t.is_int() {
                     self.param_reg[p.index()] = (NUM_CALLER_GPR + gi) as u8;
                     gi += 1;
                 } else {
@@ -4199,16 +4317,32 @@ impl Codegen {
             InstData::AtomicLoad { addr, .. } => {
                 let v = res[0];
                 let sz = type_size(func.value_type(v));
-                let ra = self.load_gpr(addr, SCRATCH0);
+                let (ra, off) = match self.fold[inst.index()] {
+                    Fold::Reg(base, off) => (self.load_gpr(base, SCRATCH0), off),
+                    _ => (self.load_gpr(addr, SCRATCH0), 0),
+                };
                 let d = self.dst_gpr(v);
-                self.asm.ldar(sz, d, ra);
+                if off != 0 {
+                    self.asm.ldapur(sz, d, ra, off);
+                } else if self.rcpc {
+                    self.asm.ldapr(sz, d, ra);
+                } else {
+                    self.asm.ldar(sz, d, ra);
+                }
                 self.finish_gpr(v, d);
             }
             InstData::AtomicStore { value, addr } => {
                 let sz = type_size(func.value_type(value));
-                let ra = self.load_gpr(addr, SCRATCH0);
+                let (ra, off) = match self.fold[inst.index()] {
+                    Fold::Reg(base, off) => (self.load_gpr(base, SCRATCH0), off),
+                    _ => (self.load_gpr(addr, SCRATCH0), 0),
+                };
                 let rv = self.load_gpr(value, SCRATCH1);
-                self.asm.stlr(sz, rv, ra);
+                if off != 0 {
+                    self.asm.stlur(sz, rv, ra, off);
+                } else {
+                    self.asm.stlr(sz, rv, ra);
+                }
             }
             InstData::AtomicRmw { op, addr, value } => {
                 let v = res[0];
@@ -4597,10 +4731,11 @@ impl Codegen {
 
     /// Whether only the block being emitted leads to `to`, from one place.
     fn only_from_here(&self, func: &Function, to: Block) -> bool {
+        if func.is_entry(to) || self.preds[to.index()] != 1 {
+            return false;
+        }
         let from = func.layout()[self.pred_pos[to.index()] as usize];
-        self.preds[to.index()] == 1
-            && self.block_start[from.index()] == self.block_at
-            && !self.copied(func, from)
+        self.block_start[from.index()] == self.block_at && !self.copied(func, from)
     }
 
     /// Whether the code of `block` goes in place of jumps back to it: so what
@@ -6176,5 +6311,87 @@ mod tests {
         let last = u32::from_le_bytes(out[out.len() - 4..].try_into().unwrap());
         // `str xzr, [sp]` = 0xf900_03ff
         assert_eq!((4096 + 64, last), (4096 + 64, 0xf900_03ff));
+    }
+
+    /// Verifies `AtomicLoad` / `AtomicStore` emission across ARMv8.0 (`ldar`/`stlr`),
+    /// ARMv8.3 RCPC (`ldapr`/`stlr`), and ARMv8.4 RCPC2 (`ldapur`/`stlur` folding
+    /// signed 9-bit offsets in `-256..=255`).
+    #[test]
+    fn atomic_rcpc_codegen_modes() {
+        use crate::builder::FunctionBuilder;
+        let sig = Signature::new(&[Type::I64, Type::I64], &[Type::I64]);
+        let mut func = Function::new("atomics", sig);
+        let mut b = FunctionBuilder::new(&mut func);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let base = b.block_params(entry)[0];
+        let val = b.block_params(entry)[1];
+        let a0 = b.ins().iadd_imm(base, 0);
+        let a16 = b.ins().iadd_imm(base, 16);
+        let v0 = b.ins().atomic_load(Type::I64, a0);
+        let v16 = b.ins().atomic_load(Type::I64, a16);
+        let s_addr = b.ins().iadd_imm(base, -8);
+        b.ins().atomic_store(val, s_addr);
+        let sum = b.ins().iadd(v0, v16);
+        b.ins().return_(&[sum]);
+        b.finalize();
+
+        let compile_with = |rcpc: bool, rcpc2: bool| -> Vec<u32> {
+            let mut cg = Codegen::new();
+            cg.rcpc = rcpc;
+            cg.rcpc2 = rcpc2;
+            let mut out = CompiledFunction::default();
+            cg.compile(&func, &mut out).unwrap();
+            out.code
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+
+        let is_ldar = |w: u32| (w & 0x3fff_fc00) == 0x08df_fc00;
+        let is_ldapr = |w: u32| (w & 0x3fff_fc00) == 0x38bf_c000;
+        let is_ldapur = |w: u32| (w & 0x3fe0_0c00) == 0x1940_0000;
+        let is_stlr = |w: u32| (w & 0x3fff_fc00) == 0x089f_fc00;
+        let is_stlur = |w: u32| (w & 0x3fe0_0c00) == 0x1900_0000;
+
+        // Baseline ARMv8.0: two ldar, one stlr, zero ldapr/ldapur/stlur.
+        let v80 = compile_with(false, false);
+        assert_eq!(
+            (
+                v80.iter().filter(|&&w| is_ldar(w)).count(),
+                v80.iter().filter(|&&w| is_ldapr(w)).count(),
+                v80.iter().filter(|&&w| is_ldapur(w)).count(),
+                v80.iter().filter(|&&w| is_stlr(w)).count(),
+                v80.iter().filter(|&&w| is_stlur(w)).count(),
+            ),
+            (2, 0, 0, 1, 0)
+        );
+
+        // RCPC only (ARMv8.3): two ldapr, one stlr.
+        let v83 = compile_with(true, false);
+        assert_eq!(
+            (
+                v83.iter().filter(|&&w| is_ldar(w)).count(),
+                v83.iter().filter(|&&w| is_ldapr(w)).count(),
+                v83.iter().filter(|&&w| is_ldapur(w)).count(),
+                v83.iter().filter(|&&w| is_stlr(w)).count(),
+                v83.iter().filter(|&&w| is_stlur(w)).count(),
+            ),
+            (0, 2, 0, 1, 0)
+        );
+
+        // RCPC2 (ARMv8.4): offset 0 -> ldapr, offset +16 -> ldapur, offset -8 -> stlur!
+        let v84 = compile_with(true, true);
+        assert_eq!(
+            (
+                v84.iter().filter(|&&w| is_ldar(w)).count(),
+                v84.iter().filter(|&&w| is_ldapr(w)).count(),
+                v84.iter().filter(|&&w| is_ldapur(w)).count(),
+                v84.iter().filter(|&&w| is_stlr(w)).count(),
+                v84.iter().filter(|&&w| is_stlur(w)).count(),
+            ),
+            (0, 1, 1, 0, 1)
+        );
     }
 }

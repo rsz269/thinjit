@@ -190,6 +190,12 @@ impl Asm {
         self.too_far = false;
     }
 
+    /// Byte offset where `label` was bound.
+    #[inline]
+    pub(crate) fn offset(&self, label: Label) -> u32 {
+        self.labels[label.0 as usize].expect("label must be bound")
+    }
+
     /// `ldr rt, =value` from the literal pool: `xN` (`fp` false) or `dN`.
     /// Literals that are `shared` are given once per function (looked up
     /// among the first 64); a call target is not, so that it can be patched.
@@ -1259,9 +1265,44 @@ impl Asm {
         self.emit(((size as u32) << 30) | 0x08df_fc00 | ((rn.0 as u32) << 5) | rt.0 as u32);
     }
 
+    /// ARMv8.3-A `ldapr`: load-acquire RCpc without sequential-consistency
+    /// ordering against prior `stlr`.
+    #[inline]
+    pub(crate) fn ldapr(&mut self, size: Size, rt: Gpr, rn: Gpr) {
+        self.emit(((size as u32) << 30) | 0x38bf_c000 | ((rn.0 as u32) << 5) | rt.0 as u32);
+    }
+
+    /// ARMv8.4-A `ldapur`: load-acquire RCpc with a signed 9-bit unscaled
+    /// immediate offset (`-256..=255`).
+    #[inline]
+    pub(crate) fn ldapur(&mut self, size: Size, rt: Gpr, rn: Gpr, imm9: i32) {
+        debug_assert!((-256..=255).contains(&imm9));
+        self.emit(
+            ((size as u32) << 30)
+                | 0x1940_0000
+                | (((imm9 as u32) & 0x1ff) << 12)
+                | ((rn.0 as u32) << 5)
+                | rt.0 as u32,
+        );
+    }
+
     #[inline]
     pub(crate) fn stlr(&mut self, size: Size, rt: Gpr, rn: Gpr) {
         self.emit(((size as u32) << 30) | 0x089f_fc00 | ((rn.0 as u32) << 5) | rt.0 as u32);
+    }
+
+    /// ARMv8.4-A `stlur`: store-release with a signed 9-bit unscaled immediate
+    /// offset (`-256..=255`).
+    #[inline]
+    pub(crate) fn stlur(&mut self, size: Size, rt: Gpr, rn: Gpr, imm9: i32) {
+        debug_assert!((-256..=255).contains(&imm9));
+        self.emit(
+            ((size as u32) << 30)
+                | 0x1900_0000
+                | (((imm9 as u32) & 0x1ff) << 12)
+                | ((rn.0 as u32) << 5)
+                | rt.0 as u32,
+        );
     }
 
     #[inline]
@@ -1750,5 +1791,49 @@ mod tests {
         let last = u32::from_le_bytes(out[out.len() - 4..].try_into().unwrap());
         // `add x17, sp, x17, uxtx` (0x8b31_63f1), not `add x17, xzr, x17` (0x8b11_03f1).
         assert_eq!((20_000_000i64, last), (20_000_000i64, 0x8b31_63f1));
+    }
+
+    #[test]
+    fn rcpc_atomic_encodings() {
+        let mut a = Asm::default();
+        a.ldapr(Size::S8, X1, X2);
+        a.ldapr(Size::S16, X1, X2);
+        a.ldapr(Size::S32, X1, X2);
+        a.ldapr(Size::S64, X1, X2);
+        a.ldapur(Size::S8, X1, X2, -1);
+        a.ldapur(Size::S16, X1, X2, 16);
+        a.ldapur(Size::S32, X1, X2, -256);
+        a.ldapur(Size::S64, X1, X2, 248);
+        a.ldapur(Size::S64, X1, X2, -8);
+        a.stlur(Size::S8, X1, X2, -1);
+        a.stlur(Size::S16, X1, X2, 16);
+        a.stlur(Size::S32, X1, X2, -256);
+        a.stlur(Size::S64, X1, X2, 248);
+        a.stlur(Size::S64, X1, X2, -8);
+        let mut out = Vec::new();
+        a.finish_into(&mut out).unwrap();
+        let got: Vec<u32> = out
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                0x38bf_c041,
+                0x78bf_c041,
+                0xb8bf_c041,
+                0xf8bf_c041,
+                0x195f_f041,
+                0x5941_0041,
+                0x9950_0041,
+                0xd94f_8041,
+                0xd95f_8041,
+                0x191f_f041,
+                0x5901_0041,
+                0x9910_0041,
+                0xd90f_8041,
+                0xd91f_8041,
+            ]
+        );
     }
 }
