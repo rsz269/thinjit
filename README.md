@@ -1,4 +1,9 @@
-# thinjit
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/thinjit-logo-dark.svg">
+    <img src="docs/images/thinjit-logo.svg" alt="thinjit" width="320">
+  </picture>
+</h1>
 
 A small compiler backend in Rust for JIT compilers, such as those of dynamic-language runtimes. It turns a low-level SSA IR into x86-64 or AArch64 machine code in executable memory, and is built to compile fast. Its API follows Cranelift's, so a front end written for Cranelift is easy to move to it.
 
