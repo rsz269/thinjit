@@ -35,7 +35,7 @@ SSA with block parameters, as in Cranelift.
 
 **Jump tables.** `br_table` takes the index as unsigned, of its type's width. An index in range jumps through a table of 32-bit offsets in the code; any other goes to the default. Edges with arguments go through a short stub that moves them.
 
-**Atomics** are sequentially consistent, on integers at naturally aligned addresses, without an offset. On x86-64, as in Cranelift: `atomic_load` is a `mov`, `atomic_store` an `xchg`, add, sub and xchg are `lock xadd` or `xchg`, and, or and xor a `lock cmpxchg` loop, `fence` an `mfence`.
+**Atomics** are sequentially consistent, on integers at naturally aligned addresses, without an offset. On x86-64, as in Cranelift: `atomic_load` is a `mov`, `atomic_store` an `xchg`, add, sub and xchg are `lock xadd` or `xchg`, and, or and xor a `lock cmpxchg` loop, `fence` an `mfence`. On AArch64, `atomic_load` is `ldar` (`ldapr` when ARMv8.3-A RCPC is available, or `ldapur` with a folded 9-bit signed offset on ARMv8.4-A RCPC2), `atomic_store` is `stlr` (`stlur` with a folded offset on RCPC2), read-modify-write and CAS are `ldaxr`/`stlxr` loops, and `fence` is `dmb ish`.
 
 ## Calls, conventions and frames
 
@@ -64,7 +64,7 @@ This works because no value live across a `try_call`, or passed on its edges, is
 
 **For a host that walks frames.** `create_frame_slot(size)` makes the stack slot right under the frame pointer, `[fp - size]`, for what the host keeps in each frame. `CompiledFunction::internal_calls()` gives, for each internal call, the offset it returns to and its source location, so that a return address tells which call a frame made. Tools that walk by `rbp`, such as `perf record --call-graph fp`, do not see through internal frames.
 
-**Entries besides the first** (x86-64 only). `create_entry_block(sig)` makes a block that is an entry of its own, with a signature of its own in the function's convention. Its parameters are `sig`'s, less the pinned parameter, which it shares with the first entry. The verifier computes dominators from a root above all entries, where the pinned value is defined. Nothing may branch to an entry. Each entry gets the whole prologue: the frame (the same size for every entry, so the epilogue and the unwinder need nothing new), the saved registers, the zeroed slots, and its parameters moved from where they arrive. `CompiledFunction::entries` gives the offsets. The host uses one to skip the dispatch at the start of its functions when compiled code calls them.
+**Entries besides the first.** `create_entry_block(sig)` makes a block that is an entry of its own, with a signature of its own in the function's convention. Its parameters are `sig`'s, less the pinned parameter, which it shares with the first entry. The verifier computes dominators from a root above all entries, where the pinned value is defined. Nothing may branch to an entry. Each entry gets the whole prologue: the frame (the same size for every entry, so the epilogue and the unwinder need nothing new), the saved registers, the zeroed slots, and its parameters moved from where they arrive. `CompiledFunction::entries` gives the offsets. The host uses one to skip the dispatch at the start of its functions when compiled code calls them.
 
 ## Code generation
 
@@ -174,6 +174,7 @@ Instruction selection:
 - **Comparisons joined with `and` or `or`** are made in the flags: the second one is a `ccmp`, `ccmn` or `fccmp`, which depends on the first. Chains work too. A comparison is joined with its branch across a jump that makes no code (`follows`, `runs_on`).
 - **`madd` and `msub`** do a multiplication and the addition or subtraction that uses it. A product checked for overflow is made in its own register, low half first.
 - **Small jump tables,** up to four targets, are a chain of comparisons, which is easier to predict than an indirect branch.
+- **RCPC/RCPC2 atomics.** Runtime feature detection selects `ldapr` (ARMv8.3-A RCPC) for `atomic_load` and indirect call cell loads, and `ldapur`/`stlur` (ARMv8.4-A RCPC2) to fold a single-use `iadd` with a 9-bit signed offset (`-256..=255`) into `atomic_load` and `atomic_store`, avoiding `ldar` store-load stalls while falling back to `ldar`/`stlr` on ARMv8.0-A.
 - **Layout.** Landing pads and division traps are placed after the code that normally runs.
 
 ### Tried and not kept
@@ -219,7 +220,7 @@ Each was built, measured and dropped. The numbers are in the git history.
 
 **Listings.** Every instruction carries a `SourceLoc` (`FunctionBuilder::set_srcloc`). `CompiledFunction::srclocs()` gives byte spans by source location, `data_ranges()` the jump tables a disassembler must not decode, `cold_start` where the cold code starts. `cargo run -p thinjit-ref --bin listing` shows a random function's IR with its machine code.
 
-**Calls of module functions go through a cell**, `movabs rax, cell; call [rax]`, so that a function can be defined again and callers pick up the new code. External functions are called by address.
+**Calls of module functions go through a cell**, `movabs rax, cell; call [rax]` on x86-64 and `ldr x16, lit; ldapr/ldar x16, [x16]; blr x16` on AArch64, so that a function can be defined again and callers pick up the new code. External functions are called by address.
 
 **Near calls.** `Module::with_code_near(anchor)` reserves address space within reach of an address in the host's code: 1 GiB on x86-64, where `call rel32` reaches 2 GiB, and 64 MiB on AArch64, where `bl` reaches 128 MiB. It tries random aligned addresses in that window first, so the code's address stays random, then every reservation-sized step from the ends inward. External functions within the window are called with one `call rel32` or `bl` (`Module::near_calls`, `Compiler::set_near_calls`). When the window is full, code without near calls goes anywhere. On x86-64 code with near calls then fails to finalize; on AArch64 it goes anywhere too, its calls through stubs added after it (`reach_from_afar`).
 
@@ -227,13 +228,13 @@ Each was built, measured and dropped. The numbers are in the git history.
 
 **Frames.** Each `finalize` adds its functions' frames to a list, in address order, and one entry for the batch to a map by address. `frame_at` finds the batch and then the function in it.
 
-**Threads.** `Module` is `Send` and `Sync`. Changing it (`declare_*`, `define_function`, `install`, `finalize`, `set_link`, `set_link_to_entry`) takes `&mut`; calling its code, `get_function`, `landing_pad` and `frame_at` take `&`. Redefinition is safe while other threads call: new code goes into fresh memory, made executable before the cell is set with a release store, and a call reads the cell once, so it runs either the old code or the new. Old code stays mapped until the module is dropped, and no thread may run it then.
+**Threads.** `Module` is `Send` and `Sync`. Changing it (`declare_*`, `define_function`, `install`, `finalize`, `set_link`, `set_link_to_entry`) takes `&mut`; calling its code, `get_function`, `landing_pad` and `frame_at` take `&`. Redefinition is safe while other threads call: new code goes into fresh memory, made executable (and on AArch64 Linux synchronized across cores with `membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE)`) before the cell is set with a release store, and a call reads the cell once (with an acquire `ldapr`/`ldar` on AArch64), so it runs either the old code or the new. Old code stays mapped until the module is dropped, and no thread may run it then.
 
 ## Platforms
 
 - **x86-64 Linux:** System V.
 - **x86-64 Windows:** experimental (2027-01-01), tested on GitHub's runners (`.github/workflows/windows.yml`, with MSVC's toolchain) and under Wine (`x86_64-pc-windows-gnullvm`). `CallConv::SystemV` is System V there too, not Windows' convention. Rust declares what compiled code calls, and the types it calls compiled code by, with the macro `system_v!`, which gives `extern "sysv64"` there and `extern "C"` elsewhere; rustc then saves the registers that Windows has a callee keep and System V does not. C functions are called with `CallConv::Win64`. Each page of a frame of one or more is touched before `rsp` moves (`make_frame`), and no function uses the memory under `rsp`. Windows is told how each function's prologue made its frame (`unwind.rs`), a table for each `finalize`, taken back when the module goes: so a fault in compiled code, or a Rust panic in a function it calls (`extern "sysv64-unwind"`), finds the handlers further up the stack, and debuggers see past it. A panic does not stop at landing pads, which are the host's unwinder's. Later entries have the first one's information, which does not describe the instructions of their own prologues. Wine passes the test of large frames without the probes too, so the workflow also checks that the test fails without them on Windows itself.
-- **AArch64 Linux:** ARMv8.0-A, AAPCS64. No entries besides the first yet; compiling one fails with `Error::Unsupported`.
+- **AArch64 Linux:** ARMv8.0-A baseline (with runtime detection of ARMv8.3-A RCPC and ARMv8.4-A RCPC2 for atomics and cell loads), AAPCS64.
 - **macOS on Apple Silicon:** the AArch64 backend unchanged, tested on GitHub's runners (`.github/workflows/macos.yml`, started by hand). Open: `Module::with_code_near` gets no address space near the anchor there, so calls go through their addresses, and the three tests in `run.rs` that expect near calls fail, at times a fourth (see the FIXME in `module.rs`). Open: memory is mapped without `MAP_JIT`, which a signed application with the hardened runtime would need, with `pthread_jit_write_protect_np`. Apple's convention extends `i8` and `i16` arguments to 32 bits in the caller, which a callee may rely on; as everywhere, that is the front end's to do (above).
 - **Windows on Arm:** experimental, not maintained.
 
@@ -251,7 +252,6 @@ A change to code generation is checked by planting bugs in it: a test that canno
 
 - More than 6 integer (8 on AArch64) or 8 float parameters, and more than one result: `Error::Unsupported`.
 - `f32`, `i128` and vectors: not planned.
-- Entries besides the first on AArch64.
 - Large frames are not probed, but for Windows: elsewhere a frame larger than the guard page can step over it.
 - Optimizations across blocks beyond those above: no common subexpressions, loop optimizations or inlining.
 - On x86-64, floats that live across a call get no register, as System V keeps no `xmm` register; they are in the frame.
