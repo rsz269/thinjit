@@ -79,11 +79,12 @@ pub fn helper_signature() -> Signature {
 /// The helper: something a compiler cannot see through.
 /// The address calls reach it at (`clobbering_helper`), for indirect calls.
 ///
-/// (With the pinned convention it is another function's.)
+/// (With the internal and pinned conventions it is another function's.)
 fn helper_address(conv: CallConv) -> i64 {
     let at = match conv {
+        CallConv::Internal => thinjit_ref_internal_helper as *const u8,
         CallConv::Pinned => thinjit_ref_pinned_helper as *const u8,
-        _ => thinjit_ref_clobbering_helper as *const u8,
+        CallConv::SystemV => thinjit_ref_clobbering_helper as *const u8,
     };
     at as i64
 }
@@ -92,6 +93,12 @@ fn helper_address(conv: CallConv) -> i64 {
 /// one for the platform's.
 pub(crate) fn from_pinned_helper() -> i64 {
     helper_address(CallConv::SystemV) - helper_address(CallConv::Pinned)
+}
+
+/// What to add to the helper's address for the internal convention to have the
+/// one for the platform's.
+pub(crate) fn from_internal_helper() -> i64 {
+    helper_address(CallConv::SystemV) - helper_address(CallConv::Internal)
 }
 
 pub extern "C" fn helper(a: i64, b: i64) -> i64 {
@@ -210,6 +217,7 @@ std::arch::global_asm!(
     "bl {i}",
     "ldp x19, x20, [sp, #16]",
     "ldp x29, x30, [sp], #32",
+    "mov x29, #0x2929",
     "ret",
     ".globl {e}",
     "{e}:",
@@ -251,7 +259,10 @@ std::arch::global_asm!(
     "stp x29, x30, [sp, #-16]!",
     "mov x29, sp",
     "bl {c}",
-    "b 3f",
+    "tst x0, #3",
+    "b.eq 4f",
+    "ldp x29, x30, [sp], #16",
+    "ret",
     ".globl {ri}",
     "{ri}:",
     "stp x29, x30, [sp, #-16]!",
@@ -267,6 +278,7 @@ std::arch::global_asm!(
     "tst x0, #3",
     "b.eq 4f",
     "ldp x29, x30, [sp], #16",
+    "mov x29, #0x2929",
     "ret",
     "4:",
     "mov x0, sp",
@@ -495,6 +507,14 @@ unsafe fn resume(fp: usize, pc: usize) -> ! {
             "mov x28, #-10",
             "mov x9, #-11",
             "mov x10, #-12",
+            "fmov d8, x19",
+            "fmov d9, x20",
+            "fmov d10, x21",
+            "fmov d11, x22",
+            "fmov d12, x23",
+            "fmov d13, x24",
+            "fmov d14, x25",
+            "fmov d15, x26",
             "mov x29, x0",
             "mov sp, x0",
             "br x1",

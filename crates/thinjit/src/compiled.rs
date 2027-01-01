@@ -228,13 +228,14 @@ impl CompiledFunction {
     }
 
     /// For each `try_call`: the offset its call returns to, and the offset of
-    /// its landing pad.
+    /// its landing pad, in ascending order of return offset.
     pub fn landing_pads(&self) -> &[(u32, u32)] {
         &self.landing_pads
     }
 
     /// For each call of a function with an internal convention (`Internal`, `Pinned`): the offset it returns
-    /// to, and the source location of the call. A front end that walks the
+    /// to, and the source location of the call, in ascending order of return
+    /// offset. A front end that walks the
     /// native stack along the frame pointers finds by a frame's return address
     /// which call its caller is at.
     pub fn internal_calls(&self) -> &[(u32, SourceLoc)] {

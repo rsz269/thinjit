@@ -1029,8 +1029,7 @@ impl Function {
     /// whether or not a register keeps it), at `[fp - size]`
     /// with the size rounded up to 8 bytes, for what a front end that walks the
     /// native stack keeps in each frame. A function has one at most. What is
-    /// written there is kept, whether or not the function reads it, where it is
-    /// written through `stack_addr`.
+    /// written there is kept in the frame, whether or not the function reads it.
     pub fn create_frame_slot(&mut self, size: u32) -> StackSlot {
         assert!(self.frame_slot.is_none(), "a function has one frame slot");
         let slot = self.create_stack_slot(size);

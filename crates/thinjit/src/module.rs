@@ -663,8 +663,8 @@ impl Module {
             let at = known.unwrap_or_else(|| {
                 code.resize(code.len().next_multiple_of(8), 0);
                 let at = code.len();
-                // `ldr x16, 1f; ldr x16, [x16] | nop; br x16; nop; 1: .quad`
-                let read = if to.1 { 0xf940_0210 } else { 0xd503_201f };
+                // `ldr x16, 1f; ldar x16, [x16] | nop; br x16; nop; 1: .quad`
+                let read = if to.1 { 0xc8df_fe10 } else { 0xd503_201f };
                 for word in [0x5800_0090u32, read, 0xd61f_0200, 0xd503_201f] {
                     code.extend_from_slice(&word.to_le_bytes());
                 }
@@ -1271,6 +1271,38 @@ fn flush_icache(ptr: *const u8, len: usize) {
             p += iline;
         }
         std::arch::asm!("dsb ish", "isb", options(nostack));
+    }
+    sync_cores();
+}
+
+/// Synchronizes instruction fetch on other cores (ARMv8-A B2.4.4) via Linux's
+/// `membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE)`, so threads running
+/// concurrently on other cores discard any stale prefetched instructions before
+/// executing newly published code. Falls back silently on kernels that lack it.
+#[cfg(all(target_arch = "aarch64", unix, not(target_os = "macos")))]
+fn sync_cores() {
+    use std::sync::atomic::AtomicU8;
+    const CMD_SYNC_CORE: libc::c_int = 1 << 5;
+    const CMD_REGISTER_SYNC_CORE: libc::c_int = 1 << 6;
+    // 0 = unknown, 1 = registered, 2 = unavailable.
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let state = STATE.load(Ordering::Relaxed);
+    if state == 2 {
+        return;
+    }
+    if state == 0 {
+        // SAFETY: `membarrier` syscall with valid register command and flags=0.
+        let r = unsafe { libc::syscall(libc::SYS_membarrier, CMD_REGISTER_SYNC_CORE, 0) };
+        if r == 0 {
+            STATE.store(1, Ordering::Relaxed);
+        } else {
+            STATE.store(2, Ordering::Relaxed);
+            return;
+        }
+    }
+    // SAFETY: `membarrier` syscall after successful registration, flags=0.
+    unsafe {
+        libc::syscall(libc::SYS_membarrier, CMD_SYNC_CORE, 0);
     }
 }
 

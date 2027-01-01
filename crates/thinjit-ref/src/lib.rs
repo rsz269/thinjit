@@ -416,7 +416,10 @@ impl Reference {
                             thinjit::CallConv::Pinned => {
                                 b.ins().iadd_imm_s(callee, generate::from_pinned_helper())
                             }
-                            _ => callee,
+                            thinjit::CallConv::Internal => {
+                                b.ins().iadd_imm_s(callee, generate::from_internal_helper())
+                            }
+                            thinjit::CallConv::SystemV => callee,
                         };
                         let c =
                             b.ins()
@@ -555,7 +558,10 @@ impl Reference {
                             thinjit::CallConv::Pinned => {
                                 b.ins().iadd_imm_s(callee, generate::from_pinned_helper())
                             }
-                            _ => callee,
+                            thinjit::CallConv::Internal => {
+                                b.ins().iadd_imm_s(callee, generate::from_internal_helper())
+                            }
+                            thinjit::CallConv::SystemV => callee,
                         };
                         let c =
                             b.ins()

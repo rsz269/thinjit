@@ -326,6 +326,8 @@ impl Gen<'_, '_> {
             let next = self.b.create_block();
             self.b.ins().brif(more, head, &[], next, &[]);
             self.b.switch_to_block(next);
+            let zero = self.b.ins().iconst(I64, 0);
+            self.b.ins().stack_store(zero, count, 0);
         }
     }
 }
@@ -466,7 +468,7 @@ fn memory_is_what_cranelift_makes_it() {
     if let Ok(seed) = std::env::var("THINJIT_MEMORY_SEED") {
         return run(seed.parse().unwrap(), 250);
     }
-    let cases = std::env::var("THINJIT_MEMORY_CASES")
+    let cases: usize = std::env::var("THINJIT_MEMORY_CASES")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(if cfg!(debug_assertions) { 2000 } else { 20000 });
@@ -476,7 +478,7 @@ fn memory_is_what_cranelift_makes_it() {
             .map(|t| {
                 s.spawn(move || {
                     // Modules of a few hundred functions.
-                    for part in 0..(cases / threads).div_ceil(250) {
+                    for part in 0..cases.div_ceil(threads).div_ceil(250) {
                         run((t + part * threads) as u64, 250);
                     }
                 })

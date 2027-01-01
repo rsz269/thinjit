@@ -38,7 +38,7 @@ pub(crate) fn patch_call(code: &mut [u8], offset: usize, addr: usize, is_extern:
     let second: u32 = if is_extern {
         0xd503_201f // nop
     } else {
-        0xf940_0210 // ldr x16, [x16]
+        0xc8df_fe10 // ldar x16, [x16]
     };
     code[offset + 4..offset + 8].copy_from_slice(&second.to_le_bytes());
 }
@@ -270,7 +270,7 @@ impl Default for Known {
 impl Known {
     /// Any memory may be written, or another way leads here.
     fn clear(&mut self) {
-        (self.len, self.num_reads, self.next_read) = (0, 0, 0);
+        (self.len, self.oldest, self.num_reads, self.next_read) = (0, 0, 0, 0);
     }
 
     /// `v` is read from the whole of `slot`.
@@ -997,6 +997,10 @@ impl Codegen {
         self.slot_uses.resize(ns, 0);
         self.slot_reads.clear();
         self.slot_reads.resize(ns, 0);
+        if let Some(slot) = func.frame_slot {
+            self.slot_uses[slot.index()] = u32::MAX;
+            self.slot_reads[slot.index()] += 1;
+        }
         self.slot_ty.clear();
         self.slot_ty.resize(ns, None);
         self.slot_loads.clear();
@@ -1492,6 +1496,9 @@ impl Codegen {
                         self.no_code[inst.index()] = true;
                         self.uses[v.index()] -= 1;
                     } else if is_pure(func.inst(inst)) {
+                        if let InstData::IsLinked { func: f } = *func.inst(inst) {
+                            self.links_read.push(func.func_ref(f).id);
+                        }
                         self.no_code[inst.index()] = true;
                         for_each_operand(func, inst, |v| {
                             self.uses[v.index()] -= 1;
@@ -1553,6 +1560,9 @@ impl Codegen {
         let ns = func.num_stack_slots();
         self.slot_bad.clear();
         self.slot_bad.resize(ns, false);
+        if let Some(slot) = func.frame_slot {
+            self.slot_bad[slot.index()] = true;
+        }
         self.slot_nloads.clear();
         self.slot_nloads.resize(ns, 0);
         self.slot_nstores.clear();
@@ -5606,9 +5616,9 @@ impl Codegen {
             near: false,
         });
         // `ldr x16, lit` of the address `patch_call` writes, then
-        // `ldr x16, [x16]` (through a function's cell) or `nop`.
+        // `ldar x16, [x16]` (through a function's cell) or `nop`.
         self.asm.ldr_lit(X16.0, false, 0, false);
-        self.asm.ldr_off(Size::S64, false, X16, X16, 0, X17);
+        self.asm.ldar(Size::S64, X16, X16);
     }
 
     /// `sub sp, sp, #frame`.

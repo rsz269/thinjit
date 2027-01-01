@@ -539,11 +539,12 @@ fn build(
     };
     let ty = match pair.0 {
         _ if float => F64,
-        Load(..) | Call | Conv(ConvertOp::Bitcast) | Bin(Umulhi) => I64,
-        Over(..) | Conv(ConvertOp::FcvtFromSint) => rng.pick(&[I64, I32]),
+        Load(..) | Call | Bin(Umulhi) => I64,
+        Conv(ConvertOp::Bitcast) => rng.pick(&[I64, F64]),
+        Bin(Rotr) | Over(..) | Conv(ConvertOp::FcvtFromSint) => rng.pick(&[I64, I32]),
         Conv(ConvertOp::Ireduce) => rng.pick(&[I64, I32, I16]),
         Conv(_) => rng.pick(&[I32, I16, I8]),
-        Same => rng.pick(&[I64, I64, I64, I32, I16, I8, F64]),
+        Same | Select => rng.pick(&[I64, I64, I64, I32, I16, I8, F64]),
         _ => rng.pick(&[I64, I64, I64, I32, I16, I8]),
     };
     let mut p = Pair {

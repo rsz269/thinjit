@@ -165,6 +165,9 @@ pub struct Codegen {
     pads: Vec<(u32, Label)>,
     /// Landing stubs to emit after the blocks: their label and the `try_call`.
     pad_stubs: Vec<(Label, Inst)>,
+    /// Links tested by `is_linked` in the current function (recorded during
+    /// `analyze`, even if unused and eliminated).
+    links_read: Vec<FuncId>,
     /// Where each instruction's code starts, and its source location, in the
     /// order emitted.
     starts: Vec<(u32, SourceLoc)>,
@@ -687,6 +690,9 @@ impl Codegen {
             self.block_code(func, block, next, out)?;
         }
         // Landing stubs: an unwinder resumes here with this frame's `rbp`.
+        if !self.pad_stubs.is_empty() {
+            out.cold_start.get_or_insert(self.asm.pos() as u32);
+        }
         for n in 0..self.pad_stubs.len() {
             let (label, inst) = self.pad_stubs[n];
             let (InstData::TryCall { dests, .. } | InstData::TryCallIndirect { dests, .. }) =
@@ -715,6 +721,11 @@ impl Codegen {
             out.entries.push(self.asm.offset(self.labels[b.index()]));
             out.entry_sigs.push(sig.clone());
         }
+        for i in 0..func.num_func_refs() {
+            let ext = func.func_ref(FuncRef::new(i));
+            out.callees.add(ext.id, &ext.sig, &mut self.seen_callees);
+        }
+        out.links_read.extend_from_slice(&self.links_read);
         out.code.extend_from_slice(&self.asm.buf);
         // The return address, the saved `rbp` if there is one, and the frame.
         out.frame.return_at = if self.no_rbp { 0 } else { 8 };
@@ -790,10 +801,12 @@ impl Codegen {
         self.bit_tests.clear();
         self.compared = None;
         self.fwd_load.clear();
+        self.links_read.clear();
+        let links_read = &mut self.links_read;
         self.taken.clear();
         let taken = &mut self.taken;
         let known = &mut self.known;
-        (known.len, known.start) = (0, 0);
+        known.clear();
         let bit_tests = &mut self.bit_tests;
         let addr_insts = &mut self.addr_insts;
         let (slot_loads, slot_stores) = (&mut self.slot_loads, &mut self.slot_stores);
@@ -869,6 +882,10 @@ impl Codegen {
         refill(&mut self.slot_ty, f.num_stack_slots(), None);
         let (slot_uses, slot_ty) = (&mut self.slot_uses[..], &mut self.slot_ty[..]);
         let (slot_reads, set_first) = (&mut self.slot_reads[..], &mut self.set_first[..]);
+        if let Some(slot) = f.frame_slot {
+            slot_uses[slot.index()] = u32::MAX;
+            slot_reads[slot.index()] += 1;
+        }
         let mut slot_use = |slot: StackSlot, ty: Option<Type>, whole: bool| {
             let k = slot.index();
             let same = ty.is_some() && slot_ty[k].is_none_or(|t| Some(t) == ty);
@@ -894,11 +911,8 @@ impl Codegen {
             }
             // Whether the block before is the only way here. (That no branch
             // from after it comes here is seen at the end.)
-            if known.len > 0 && (entered[b.index()].count != 1 || !unmet || f.is_entry(b)) {
-                known.len = 0;
-            }
-            if known.len == 0 {
-                known.start = ord;
+            if entered[b.index()].count != 1 || !unmet || f.is_entry(b) {
+                known.clear();
             }
             ord += 1;
             for (inst_pos, &inst) in f.block_insts(b).iter().enumerate() {
@@ -946,8 +960,12 @@ impl Codegen {
                         }
                     }
                     InstData::StackLoad { ty, slot, offset } => {
+                        let r = f.inst_results(inst)[0];
+                        if offset == 0 && ty == Type::I64 {
+                            known.read(slot, r, ord);
+                        }
                         slot_use(slot, Some(ty), offset == 0);
-                        slot_loads.push((inst, f.inst_results(inst)[0], slot.index() as u32, ord));
+                        slot_loads.push((inst, r, slot.index() as u32, ord));
                         slot_reads[slot.index()] += 1;
                         read_first[slot.index()] |= entry_bit[b.index()];
                     }
@@ -1069,7 +1087,7 @@ impl Codegen {
                             rdx_clobbers.push(ord);
                         }
                         if access == ty && ty.bytes() == 8 {
-                            let (place, from) = known.place(f, span, slot_stores, addr, ord);
+                            let (place, from) = known.place(addr, ord);
                             let r = f.inst_results(inst)[0];
                             match known.find(place, offset) {
                                 Some(&held) if f.value_type(held.value) == ty => {
@@ -1094,7 +1112,7 @@ impl Codegen {
                             ord += 1;
                             continue;
                         }
-                        let (place, from) = known.place(f, span, slot_stores, addr, ord);
+                        let (place, from) = known.place(addr, ord);
                         known.written(place, offset, access.bytes(), from);
                         if access.bytes() == 8 && f.value_type(value) == access {
                             known.note(place, offset, value, from);
@@ -1103,6 +1121,9 @@ impl Codegen {
                             addr_insts.push((inst, ord));
                             rdx_clobbers.push(ord);
                         }
+                    }
+                    InstData::IsLinked { func } => {
+                        links_read.push(f.func_ref(func).id);
                     }
                     InstData::GetFramePointer => pointers.push(inst),
                     InstData::GetStackPointer => {
@@ -6510,8 +6531,12 @@ struct Known {
     len: usize,
     /// The one to give up next when there is no more room.
     oldest: usize,
-    /// The start of the blocks gone through with one way in each.
-    start: u32,
+    /// Values read from slots that hold them still, with the ordinal of the
+    /// `StackLoad` (independent of `span[v].first`, which may be earlier when
+    /// `dom_order == false`).
+    reads: [(Value, u32, u32); 4],
+    num_reads: usize,
+    next_read: usize,
 }
 
 impl Default for Known {
@@ -6527,39 +6552,31 @@ impl Default for Known {
             places: [none; 8],
             len: 0,
             oldest: 0,
-            start: 0,
+            reads: [(Value::new(0), 0, 0); 4],
+            num_reads: 0,
+            next_read: 0,
         }
     }
 }
 
 impl Known {
-    /// Any memory may be written.
+    /// Any memory may be written, or another way leads here.
     fn clear(&mut self) {
-        self.len = 0;
+        (self.len, self.oldest, self.num_reads, self.next_read) = (0, 0, 0, 0);
+    }
+
+    /// `v` is read from the whole of `slot` at `ord`.
+    fn read(&mut self, slot: StackSlot, v: Value, ord: u32) {
+        self.reads[self.next_read] = (v, slot.index() as u32, ord);
+        self.next_read = (self.next_read + 1) % self.reads.len();
+        self.num_reads = self.reads.len().min(self.num_reads + 1);
     }
 
     /// The place `addr` points to for the instruction at `ord`, and since when
     /// that is so.
-    fn place(
-        &self,
-        f: &Function,
-        span: &[Span],
-        slot_stores: &[(u32, u32, Value)],
-        addr: Value,
-        ord: u32,
-    ) -> (Place, u32) {
-        if let ValueDef::Result(i, 0) = f.value_def(addr)
-            && let InstData::StackLoad {
-                slot, offset: 0, ..
-            } = *f.inst(i)
-        {
-            // It is what the slot holds still, if nothing was written there.
-            let (slot, read) = (slot.index() as u32, span[addr.index()].first);
-            let same = |&(_, to, _): &(u32, u32, Value)| to != slot;
-            if read > self.start && (slot_stores.iter().rev().take_while(|s| s.0 > read)).all(same)
-            {
-                return (Place(slot | Place::SLOT), read);
-            }
+    fn place(&self, addr: Value, ord: u32) -> (Place, u32) {
+        if let Some(&(_, slot, read)) = self.reads[..self.num_reads].iter().find(|r| r.0 == addr) {
+            return (Place(slot | Place::SLOT), read);
         }
         (Place(addr.index() as u32), ord)
     }
@@ -6613,6 +6630,15 @@ impl Known {
 
     fn slot_written(&mut self, slot: StackSlot) {
         let k = slot.index() as u32;
+        let mut kept = 0;
+        for i in 0..self.num_reads {
+            if self.reads[i].1 != k {
+                self.reads[kept] = self.reads[i];
+                kept += 1;
+            }
+        }
+        self.num_reads = kept;
+        self.next_read = kept % self.reads.len();
         self.keep(|p| {
             p.slots |= 1u64.checked_shl(k).unwrap_or(0);
             k < 64 && p.place != Place(k | Place::SLOT)

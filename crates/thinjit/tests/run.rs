@@ -1179,7 +1179,6 @@ fn an_unused_notrap_load_makes_no_code() {
 /// meet in one block, which reads a variable (zeroed by each prologue) and
 /// the pinned pointer.
 #[test]
-#[cfg(target_arch = "x86_64")]
 fn entries_besides_the_first() {
     let mut m = Module::new();
     let sig = Signature::new(&[I64, I64], &[I64]);
@@ -1255,7 +1254,6 @@ fn entries_besides_the_first() {
 /// function's entries are those of its last finalized definition. Near calls
 /// and calls through a cell.
 #[test]
-#[cfg(target_arch = "x86_64")]
 fn links_to_entries() {
     let sig = Signature::new(&[I64, I64], &[I64]).with_call_conv(CallConv::Pinned);
     // f(c, x) = x + k, and an entry for each of `more`: x + it.
@@ -1389,20 +1387,48 @@ fn verifier_checks_entries() {
     );
 }
 
-/// Off x86-64, entries besides the first are not supported yet.
+/// Atomic load/store with constant offsets (exercising RCPC/RCPC2 `ldapur`/`stlur`
+/// folding in `-256..=255` as well as out-of-range offsets on AArch64).
 #[test]
-#[cfg(target_arch = "aarch64")]
-fn entries_besides_the_first_are_x86_only() {
+fn atomic_load_store_with_offsets() {
     let mut m = Module::new();
-    let (id, func) = build(&mut m, "two", &[I64], &[I64], |b, p| {
-        let e = b.create_entry_block(Signature::new(&[I64], &[I64]));
-        b.ins().return_(&[p[0]]);
-        b.switch_to_block(e);
-        let x = b.block_params(e)[0];
-        b.ins().return_(&[x]);
+    let (id, func) = build(&mut m, "atomic_off", &[I64], &[I64], |b, p| {
+        let base = p[0];
+        let v1 = b.ins().iconst(I64, 0x1122_3344_5566_7788);
+        let v2 = b.ins().iconst(I64, 0x0102_0304_0506_0708);
+        let v3 = b.ins().iconst(I64, 42);
+        // Offset 0, positive in-range (+16), negative in-range (-16), out-of-range (+320)
+        let a0 = b.ins().iadd_imm(base, 0);
+        let a1 = b.ins().iadd_imm(base, 16);
+        let a2 = b.ins().iadd_imm(base, -16);
+        let a3 = b.ins().iadd_imm(base, 320);
+        b.ins().atomic_store(v1, a0);
+        b.ins().atomic_store(v2, a1);
+        b.ins().atomic_store(v3, a2);
+        b.ins().atomic_store(v3, a3);
+        let r0 = b.ins().iadd_imm(base, 0);
+        let r1 = b.ins().iadd_imm(base, 16);
+        let r2 = b.ins().iadd_imm(base, -16);
+        let r3 = b.ins().iadd_imm(base, 320);
+        let l0 = b.ins().atomic_load(I64, r0);
+        let l1 = b.ins().atomic_load(I64, r1);
+        let l2 = b.ins().atomic_load(I64, r2);
+        let l3 = b.ins().atomic_load(I64, r3);
+        let s = b.ins().iadd(l0, l1);
+        let s = b.ins().iadd(s, l2);
+        let s = b.ins().iadd(s, l3);
+        b.ins().return_(&[s]);
     });
-    let err = m.define_function(id, &func).unwrap_err().to_string();
-    assert!(err.contains("not supported on aarch64 yet"), "{err}");
+    m.define_function(id, &func).unwrap();
+    m.finalize().unwrap();
+    let f: extern "C" fn(*mut i64) -> i64 =
+        unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
+    let mut buf = [0i64; 64];
+    let got = f(unsafe { buf.as_mut_ptr().add(4) });
+    assert_eq!(
+        got,
+        0x1122_3344_5566_7788i64 + 0x0102_0304_0506_0708 + 42 + 42
+    );
 }
 
 #[test]
@@ -2782,7 +2808,6 @@ mod listing {
     }
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
     fn an_entry_prologue_has_its_first_instructions_location() {
         // The first entry at loc 1, the second at loc 2: the second's
         // prologue is in loc 2's span, which starts where the entry does.
@@ -2808,7 +2833,6 @@ mod listing {
     }
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
     fn an_entry_not_marked_cold_is_laid_out_with_the_hot_code() {
         // The first entry branches to a cold block (loc 9); the second entry,
         // not cold, comes after it in the layout, with a block only it leads
@@ -3094,7 +3118,7 @@ mod listing {
             assert_eq!(decode_addr(r0), helper as *const () as usize as u64);
             assert_eq!(insn(r0 + 4), 0xd503_201f); // nop (direct extern call)
             assert_ne!(decode_addr(r1), 0);
-            assert_eq!(insn(r1 + 4), 0xf940_0210); // ldr x16, [x16] (local cell call)
+            assert_eq!(insn(r1 + 4), 0xc8df_fe10); // ldar x16, [x16] (local cell call)
         }
         // `relocated` gives the same bytes without reading the installed code.
         assert_eq!(m.relocated(&code, at as usize), installed);
@@ -8328,4 +8352,285 @@ fn shifted_bit_across_call_and_loop_join() {
         }
         assert_eq!((start, n, f(start, n)), (start, n, want));
     }
+}
+
+/// `Known::place` must not use `span[addr].first` as the `StackLoad` ordinal
+/// when blocks are not laid out in dominance order (`u5_f1`).
+#[test]
+fn known_place_in_non_dominance_order() {
+    let mut m = Module::new();
+    let (id, func) = build(&mut m, "f", &[I64, I64], &[I64], |b, p| {
+        let slot = b.create_stack_slot(8);
+        let b1 = b.create_block();
+        let b2 = b.create_block();
+        b.ins().stack_store(p[0], slot, 0);
+        let p_old = b.ins().stack_load(I64, slot, 0);
+        b.ins().stack_store(p[1], slot, 0);
+        b.ins().jump(b2, &[]);
+
+        // Laid out BEFORE `b2` (so `dom_order == false`): uses `p_new` before
+        // `b2` defines it in layout order.
+        b.switch_to_block(b1);
+        let p_new = b.append_block_param(b1, I64);
+        let forty_two = b.ins().iconst(I64, 42);
+        b.ins().store(forty_two, p_new, 0);
+        let v = b.ins().load(I64, p_old, 0);
+        b.ins().return_(&[v]);
+
+        b.switch_to_block(b2);
+        let loaded = b.ins().stack_load(I64, slot, 0);
+        b.ins().jump(b1, &[loaded]);
+    });
+    m.define_function(id, &func).unwrap();
+    m.finalize().unwrap();
+    type F = extern "C" fn(*mut i64, *mut i64) -> i64;
+    // SAFETY: `f` has signature `(i64, i64) -> i64`.
+    let f: F = unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
+    let (mut a, mut b_val) = (99i64, 0i64);
+    let got = f(&mut a, &mut b_val);
+    assert_eq!((a, b_val, got), (99, 42, 99));
+}
+
+/// Direct `stack_store` writes to `frame_slot` (without `stack_addr`) must stay
+/// in memory at `[fp - 8]` whether unread, used < 4 times, or used >= 4 times.
+#[test]
+fn frame_slot_kept_with_direct_stack_store() {
+    for mode in 0..3 {
+        let mut m = Module::new();
+        let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+            let fs = b.create_frame_slot(8);
+            match mode {
+                // Write-only: no internal `stack_load` or `stack_addr`.
+                0 => {
+                    b.ins().stack_store(p[0], fs, 0);
+                }
+                // < 4 uses (`forward_loads` candidate).
+                1 => {
+                    b.ins().stack_store(p[0], fs, 0);
+                    let _ = b.ins().stack_load(I64, fs, 0);
+                }
+                // >= 4 uses (`choose_vars` candidate on AArch64).
+                _ => {
+                    b.ins().stack_store(p[0], fs, 0);
+                    let v1 = b.ins().stack_load(I64, fs, 0);
+                    let v2 = b.ins().iadd_imm(v1, 1);
+                    b.ins().stack_store(v2, fs, 0);
+                    let _ = b.ins().stack_load(I64, fs, 0);
+                }
+            }
+            let fp = b.ins().get_frame_pointer();
+            let got = b.ins().load(I64, fp, -8);
+            b.ins().return_(&[got]);
+        });
+        let want = if mode == 2 { 43 } else { 42 };
+        assert_eq!((mode, f(42)), (mode, want));
+    }
+}
+
+/// Compiling a function with many loads/stores must not leak `Known::oldest`
+/// into subsequent functions compiled on the same `Compiler` (`F5-1`).
+#[test]
+fn known_oldest_does_not_leak_across_compilations() {
+    let mut big = Function::new("big", Signature::new(&[I64], &[I64]));
+    {
+        let mut b = FunctionBuilder::new(&mut big);
+        let e = b.create_block();
+        b.append_block_params_for_function_params(e);
+        b.switch_to_block(e);
+        let p = b.block_params(e)[0];
+        let mut acc = b.ins().iconst(I64, 0);
+        for k in 0..11 {
+            let v = b.ins().load(I64, p, k * 8);
+            acc = b.ins().iadd(acc, v);
+        }
+        b.ins().return_(&[acc]);
+        b.finalize();
+    }
+    let mut target = Function::new("target", Signature::new(&[I64], &[I64]));
+    {
+        let mut b = FunctionBuilder::new(&mut target);
+        let e = b.create_block();
+        b.append_block_params_for_function_params(e);
+        b.switch_to_block(e);
+        let p = b.block_params(e)[0];
+        let mut acc = b.ins().iconst(I64, 0);
+        for k in 0..9 {
+            let v = b.ins().load(I64, p, k * 8);
+            acc = b.ins().iadd(acc, v);
+        }
+        // Re-load offset 0 (evicted or kept depending on `Known::oldest`).
+        let again = b.ins().load(I64, p, 0);
+        acc = b.ins().iadd(acc, again);
+        b.ins().return_(&[acc]);
+        b.finalize();
+    }
+    let fresh = thinjit::Compiler::new().compile(&target).unwrap();
+    let mut reused = thinjit::Compiler::new();
+    reused.compile(&big).unwrap();
+    let after = reused.compile(&target).unwrap();
+    assert_eq!(fresh.code(), after.code());
+}
+
+/// `is_linked` must be rejected by `Module::install` when targeting a non-link
+/// even if its result is unused (`F2-1`), and when imported with a mismatched
+/// signature even if never called (`F2-2`).
+#[test]
+fn is_linked_validation_even_when_unused_or_mismatched() {
+    let sig0 = Signature::new(&[], &[I64]);
+    let sig1 = Signature::new(&[I64], &[I64]);
+    // 1. Unused `is_linked` on a local function.
+    let mut m = Module::new();
+    let local = m.declare_function("local", sig0.clone());
+    let f = m.declare_function("f", sig0.clone());
+    let mut func = Function::new("f", sig0.clone());
+    {
+        let mut b = FunctionBuilder::new(&mut func);
+        let e = b.create_block();
+        b.switch_to_block(e);
+        let fr = b.import_function(local, sig0.clone());
+        let _unused = b.ins().is_linked(fr);
+        let z = b.ins().iconst(I64, 0);
+        b.ins().return_(&[z]);
+        b.finalize();
+    }
+    assert_eq!(
+        ("unused_non_link", m.define_function(f, &func).is_err()),
+        ("unused_non_link", true)
+    );
+
+    // 2. Mismatched signature on a link used only by `is_linked`.
+    let mut m = Module::new();
+    let link = m.declare_link("link", sig0.clone());
+    let f = m.declare_function("f", sig0.clone());
+    let mut func = Function::new("f", sig0);
+    {
+        let mut b = FunctionBuilder::new(&mut func);
+        let e = b.create_block();
+        b.switch_to_block(e);
+        let fr = b.import_function(link, sig1);
+        let r = b.ins().is_linked(fr);
+        b.ins().return_(&[r]);
+        b.finalize();
+    }
+    assert_eq!(
+        ("mismatched_sig", m.define_function(f, &func).is_err()),
+        ("mismatched_sig", true)
+    );
+}
+
+/// `sdiv(x, iconst(-1))` and narrow `i8`/`i16` bit-test constants with bits
+/// above the type's width (mutation gaps M21, M22).
+#[test]
+fn sdiv_by_const_neg_one_and_narrow_bit_test() {
+    let mut m = Module::new();
+    let div_neg1 = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+        let neg1 = b.ins().iconst(I64, -1);
+        let q = b.ins().sdiv(p[0], neg1);
+        b.ins().return_(&[q]);
+    });
+    for x in [0i64, 1, -1, 42, -42, i64::MAX] {
+        assert_eq!((x, div_neg1(x)), (x, -x));
+    }
+    let narrow_bit = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+        let x8 = b.ins().ireduce(I8, p[0]);
+        // 0x100 is 0 mod 256, so `(x8 & 0x100) != 0` must always be false.
+        let mask = b.ins().iconst(I8, 0x100);
+        let masked = b.ins().band(x8, mask);
+        let zero = b.ins().iconst(I8, 0);
+        let nz = b.ins().icmp(IntCC::Ne, masked, zero);
+        let one = b.ins().iconst(I64, 1);
+        let z64 = b.ins().iconst(I64, 0);
+        let res = b.ins().select(nz, one, z64);
+        b.ins().return_(&[res]);
+    });
+    for x in [0i64, 0xff, 0x100, 0x1ff, -1] {
+        assert_eq!((x, narrow_bit(x)), (x, 0));
+    }
+}
+
+/// `slot_xmms` must be invalidated across a direct call (mutation gap M16),
+/// `compute_into_vars` must not overwrite a variable while an aliased load is
+/// still live (M13b / M15), and `var_liveness` must propagate across a
+/// conditional `brif` loop back-edge (M23).
+#[test]
+fn variable_and_xmm_slot_liveness_edge_cases() {
+    extern "C" fn clobber_xmms(x: f64) -> f64 {
+        x + 1.0
+    }
+    // 1. Private f64 stack slot read before and after a direct call.
+    let mut m = Module::new();
+    let h_sig = Signature::new(&[F64], &[F64]);
+    let h = m.declare_extern("clobber_xmms", h_sig.clone(), clobber_xmms as *const u8);
+    let (id, func) = build(&mut m, "xmm_call", &[F64], &[F64], |b, p| {
+        let h = b.import_function(h, h_sig.clone());
+        let s = b.create_stack_slot(8);
+        b.ins().stack_store(p[0], s, 0);
+        let a = b.ins().stack_load(F64, s, 0);
+        let c = b.ins().call(h, &[a]);
+        let r = b.inst_results(c)[0];
+        let again = b.ins().stack_load(F64, s, 0);
+        let sum = b.ins().fadd(r, again);
+        b.ins().return_(&[sum]);
+    });
+    m.define_function(id, &func).unwrap();
+    m.finalize().unwrap();
+    // SAFETY: `xmm_call` has signature `(f64) -> f64`.
+    let xmm_call: extern "C" fn(f64) -> f64 =
+        unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
+    assert_eq!(xmm_call(3.5), 8.0);
+
+    // 2. Promoted variable overwritten while an aliased load of it is still live.
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        let v = b.declare_var(I64);
+        b.def_var(v, p[0]);
+        let a = b.use_var(v);
+        let b1 = b.use_var(v);
+        let next = b.ins().iadd(b1, p[1]);
+        b.def_var(v, next);
+        let c = b.use_var(v);
+        // `a` must still hold `p[0]`, not `next`!
+        let r = b.ins().isub(c, a);
+        b.ins().return_(&[r]);
+    });
+    assert_eq!((10, 7, f(10, 7)), (10, 7, 7));
+
+    // 3. Promoted variable live across a conditional `brif` loop back-edge with a call.
+    extern "C" fn ping(x: i64) -> i64 {
+        x.wrapping_add(1)
+    }
+    let mut m = Module::new();
+    let p_sig = Signature::new(&[I64], &[I64]);
+    let ping_id = m.declare_extern("ping", p_sig.clone(), ping as *const u8);
+    let (id, func) = build(&mut m, "var_brif_back", &[I64], &[I64], |b, p| {
+        let pf = b.import_function(ping_id, p_sig.clone());
+        let v = b.declare_var(I64);
+        let i = b.declare_var(I64);
+        let zero = b.ins().iconst(I64, 0);
+        b.def_var(v, p[0]);
+        b.def_var(i, zero);
+        let head = b.create_block();
+        let exit = b.create_block();
+        b.ins().jump(head, &[]);
+        b.switch_to_block(head);
+        let cur = b.use_var(v);
+        let _ = b.ins().call(pf, &[cur]);
+        let cur2 = b.use_var(v);
+        let cur3 = b.ins().iadd_imm(cur2, 2);
+        b.def_var(v, cur3);
+        let n = b.use_var(i);
+        let n1 = b.ins().iadd_imm(n, 1);
+        b.def_var(i, n1);
+        let more = b.ins().icmp_imm(IntCC::Slt, n1, 4);
+        b.ins().brif(more, head, &[], exit, &[]);
+        b.switch_to_block(exit);
+        let out = b.use_var(v);
+        b.ins().return_(&[out]);
+    });
+    m.define_function(id, &func).unwrap();
+    m.finalize().unwrap();
+    // SAFETY: `var_brif_back` has signature `(i64) -> i64`.
+    let var_brif_back: extern "C" fn(i64) -> i64 =
+        unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
+    assert_eq!((10, var_brif_back(10)), (10, 18));
 }
