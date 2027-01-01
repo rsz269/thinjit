@@ -1,6 +1,6 @@
 # Standalone benchmarks for a bytecode VM
 
-2026-12-15. `thinjit-bench` generates 27 deterministic SSA functions with the public builder. It depends only on thinjit. No VM, saved traces, Cranelift or external input files are needed. This is the primary development benchmark. Compare execution first and check compilation against the 2× limit. Use the [whole-program measurements](x86-64-optimization-review.md) to check how well improvements transfer to the host.
+2026-12-15. `thinjit-bench` generates 27 deterministic SSA functions with the public builder. It depends only on thinjit. No VM, saved traces, Cranelift or external input files are needed. This is the primary development benchmark. Compare execution first and check compilation against the 2× limit; see [benchmarks.md](benchmarks.md) for cross-machine and host measurements.
 
 ## Development loop
 

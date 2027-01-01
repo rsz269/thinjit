@@ -1,6 +1,6 @@
 # Guidelines for agents working on thinjit
 
-thinjit is a JIT compiler built for compilation speed, from its own low-level SSA IR to x86-64, with Cranelift as the baseline. [docs/design.md](docs/design.md) describes the design: how it works and why, the optimizations each backend makes, those tried and not kept, and what is missing. It holds no measurements and no history of changes: those go in [docs/benchmarks.md](docs/benchmarks.md) and in commit messages. Keep both current: update design.md when the design or the list of optimizations changes, and benchmarks.md after a change that affects speed.
+thinjit is a JIT compiler built for compilation speed, from its own low-level SSA IR to x86-64 and AArch64, with Cranelift as the baseline. [docs/design.md](docs/design.md) describes the design: how it works and why, the optimizations each backend makes, those tried and not kept, and what is missing. It holds no measurements and no history of changes: those go in [docs/benchmarks.md](docs/benchmarks.md) and in commit messages. Keep both current: update design.md when the design or the list of optimizations changes, and benchmarks.md after a change that affects speed.
 
 Read AGENTS_internal.md for additional guidelines.
 
@@ -26,8 +26,8 @@ cargo run --release -p thinjit-ref --bin compare
 - Compile speed is the point. Before claiming a speed-up or accepting a slow-down, measure it with `compare` in a release build and quote the numbers. Avoid allocation per instruction: reuse buffers across functions (`Codegen`, `Function::clear`).
 - Something not supported yet must fail with `Error::Unsupported` and a plain message ("… is not supported yet"), never be miscompiled or silently approximated.
 - The IR's semantics match Cranelift's wherever both have an instruction, so the differential test can compare them. Any deliberate difference is documented on the instruction (`ir.rs`) and in `docs/design.md`.
-- `crates/thinjit` depends only on `libc`. Do not add dependencies without a reason you can state. Cranelift is for `thinjit-ref` only.
-- `unsafe` code lives in `module.rs` (executable memory), and in tests and tools that call compiled code. Every `unsafe` block gets a `SAFETY:` comment.
+- `crates/thinjit` depends only on `libc` on Unix (no dependencies on Windows). Do not add dependencies without a reason you can state. Cranelift is for `thinjit-ref` only.
+- `unsafe` code lives in `module.rs` (executable memory) and `unwind.rs` (Windows unwind tables), and in tests and tools that call compiled code. Every `unsafe` block gets a `SAFETY:` comment.
 - Rust edition 2024.
 
 ## Writing documents

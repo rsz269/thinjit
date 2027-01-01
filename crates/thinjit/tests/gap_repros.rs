@@ -1,4 +1,4 @@
-//! Tests of the bugs of docs/gap-audit-2026-12-22.md, which each reproduced.
+//! Regression tests for bugs found during the 2026-12-22 gap audit.
 
 use Type::*;
 use thinjit::ir::JumpTable;
