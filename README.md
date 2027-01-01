@@ -7,11 +7,11 @@
 
 A small compiler backend in Rust for JIT compilers, such as those of dynamic-language runtimes. It turns a low-level SSA IR into x86-64 or AArch64 machine code in executable memory, and is built to compile fast. Its API follows Cranelift's, so a front end written for Cranelift is easy to move to it.
 
-- **It compiles 8–13 times faster than Cranelift** at `opt_level=speed`, and 3.6–6.7 times faster than Cranelift's fastest settings, without IR verification.
-- **The code it generates is competitive with Cranelift's optimized code,** though thinjit does only cheap optimizations. On 27 functions modeled on those of a real JIT runtime, Cranelift's code takes 1.06–1.22 times as long. On random functions, thinjit's takes 0.55–1.0 times as long as Cranelift's on x86-64, but 1.4–1.75 times on ARM.
-- **In a real JIT runtime** that uses thinjit as its backend, benchmarks take 1.28–1.31 times as long with Cranelift's optimized code as with thinjit's (geometric mean, compiling included). About two thirds of that is compile time: without compiling it is 1.09–1.10. The runtime has been tuned for thinjit, not for Cranelift.
+- **It compiles 7–13 times faster than Cranelift** at `opt_level=speed`, and 3.2–6.7 times faster than Cranelift's fastest settings, without IR verification.
+- **The code it generates is competitive with Cranelift's optimized code,** though thinjit does only cheap optimizations. On 27 functions modeled on those of a real JIT runtime, Cranelift's code takes 1.06–1.22 times as long. On random functions, thinjit's takes 0.55–1.0 times as long as Cranelift's on x86-64, but 1.1–1.75 times on ARM.
+- **In a real JIT runtime** that uses thinjit as its backend, benchmarks take 1.24–1.31 times as long with Cranelift's optimized code as with thinjit's (geometric mean, compiling included). About two thirds of that is compile time: without compiling it is 1.09–1.10 on the three server processors, where we measured that. The runtime has been tuned for thinjit, not for Cranelift.
 
-These are the ranges over three server processors, two x86-64 (AMD EPYC 9B45 and Intel Xeon 8581C) and one ARM (Google Axion), measured on 2027-01-01 against the latest Cranelift release (0.139.1).
+These are the ranges over four processors, two x86-64 (AMD EPYC 9B45 and Intel Xeon 8581C) and two ARM (Google Axion and Apple M4 Pro), measured on 2027-01-01 against the latest Cranelift release (0.139.1).
 
 [docs/design.md](docs/design.md) has the design, optimizations, and what is missing.
 
@@ -46,7 +46,7 @@ The IR is verified before it is compiled. A front end known to make correct IR c
 |---|---|
 | x86-64 Linux | Supported |
 | AArch64 Linux | Supported (ARMv8.0-A baseline; uses ARMv8.3/8.4 RCPC atomics when available) |
-| macOS on Apple Silicon | New: tested on GitHub's macOS 26 and 27 runners (`.github/workflows/macos.yml`, started by hand); near calls do not work there yet, and three or four of their tests fail, and it has had no other use yet |
+| macOS on Apple Silicon | New: tested on GitHub's macOS 26 and 27 runners (`.github/workflows/macos.yml`, started by hand); near calls do not work there yet, and three or four of their tests fail, and apart from our benchmarks on an M4 Pro it has had no other use yet |
 | Windows on Arm | Experimental, and not actively maintained or developed |
 | Other Unix systems | Untested |
 | x86-64 Windows | Experimental: tested on GitHub's runners (`.github/workflows/windows.yml`), no other use yet. Compiled code has System V's calling convention (`system_v!`), registers Windows unwind tables, and can call functions with Windows' (`Win64`) |
