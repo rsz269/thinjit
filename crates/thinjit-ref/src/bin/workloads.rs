@@ -97,6 +97,8 @@ fn thinjit(case: Case, name: &str, copies: usize) -> (f64, Code) {
 /// As `thinjit`, with Cranelift.
 fn cranelift(case: Case, name: &str, copies: usize, opt: &str, regalloc: &str) -> (f64, Code) {
     let mut r = Reference::with_regalloc(opt, regalloc, &[("mix", helper_addr())]);
+    // `resume` and `recursive` call their own body through its address.
+    r.indirect_calls_as_given();
     r.declare_extern("mix", &helper_sig());
     let f = case.build(name, FuncId::from_index(0));
     let ids: Vec<FuncId> = (0..copies)

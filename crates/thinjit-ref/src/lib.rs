@@ -34,6 +34,9 @@ pub struct Reference {
     /// result is a multiple of 4 (`declare_raising_extern`).
     raising: Vec<bool>,
     externs: Vec<(String, usize)>,
+    /// Whether indirect calls are of the generator's helpers
+    /// ([`Reference::indirect_calls_as_given`]).
+    helpers: bool,
 }
 
 fn cl_type(t: Type) -> cl::Type {
@@ -92,7 +95,15 @@ impl Reference {
                 .iter()
                 .map(|&(n, a)| (n.to_string(), a as usize))
                 .collect(),
+            helpers: true,
         }
+    }
+
+    /// Indirect calls go to the address the code has. Otherwise, in a
+    /// convention other than `SystemV`, they are taken for calls of the
+    /// generator's helpers, and go to the one for Cranelift's convention.
+    pub fn indirect_calls_as_given(&mut self) {
+        self.helpers = false;
     }
 
     fn signature(&self, sig: &Signature) -> cl::Signature {
@@ -419,11 +430,13 @@ impl Reference {
                         let callee = match func.sig_ref(sig).call_conv {
                             conv @ (thinjit::CallConv::Internal
                             | thinjit::CallConv::Pinned
-                            | thinjit::CallConv::Win64) => {
+                            | thinjit::CallConv::Win64)
+                                if self.helpers =>
+                            {
                                 let more = generate::to_reference_helper(conv);
                                 b.ins().iadd_imm_s(callee, more)
                             }
-                            thinjit::CallConv::SystemV => callee,
+                            _ => callee,
                         };
                         let c =
                             b.ins()
@@ -561,11 +574,13 @@ impl Reference {
                         let callee = match func.sig_ref(sig).call_conv {
                             conv @ (thinjit::CallConv::Internal
                             | thinjit::CallConv::Pinned
-                            | thinjit::CallConv::Win64) => {
+                            | thinjit::CallConv::Win64)
+                                if self.helpers =>
+                            {
                                 let more = generate::to_reference_helper(conv);
                                 b.ins().iadd_imm_s(callee, more)
                             }
-                            thinjit::CallConv::SystemV => callee,
+                            _ => callee,
                         };
                         let c =
                             b.ins()
