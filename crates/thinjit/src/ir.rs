@@ -208,13 +208,19 @@ pub enum CallConv {
     /// caller's plus a constant makes one addition before the call, and one
     /// subtraction after it).
     Pinned,
+    /// The C convention of x86-64 Windows, for calling functions that have it:
+    /// those of the system and of C libraries there. Only calls have it, not
+    /// functions thinjit compiles, and only on x86-64. (A variadic function
+    /// wants its float arguments in integer registers too, which a call does
+    /// not do.)
+    Win64,
 }
 
 impl CallConv {
     /// Whether a callee keeps no register (but for what `Pinned` passes in
     /// them), and is called only from thinjit code.
     pub(crate) fn is_internal(self) -> bool {
-        self != CallConv::SystemV
+        matches!(self, CallConv::Internal | CallConv::Pinned)
     }
 }
 
@@ -991,7 +997,7 @@ impl Function {
         let [first, second] = self.pinned_values();
         let lost = [first.is_some(), second.is_some()];
         match conv {
-            CallConv::SystemV => [false; 2],
+            CallConv::SystemV | CallConv::Win64 => [false; 2],
             CallConv::Internal => lost,
             CallConv::Pinned => [
                 lost[0] && self.list(args).first().copied() != first,

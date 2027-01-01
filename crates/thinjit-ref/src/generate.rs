@@ -79,19 +79,21 @@ pub fn helper_signature() -> Signature {
 /// The helper: something a compiler cannot see through.
 /// The address calls reach it at (`clobbering_helper`), for indirect calls.
 ///
-/// (With the pinned convention it is another function's.)
+/// (With the pinned convention, and Windows', it is another function's.)
 fn helper_address(conv: CallConv) -> i64 {
     let at = match conv {
         CallConv::Pinned => thinjit_ref_pinned_helper as *const u8,
+        #[cfg(target_arch = "x86_64")]
+        CallConv::Win64 => thinjit_ref_win64_helper as *const u8,
         _ => thinjit_ref_clobbering_helper as *const u8,
     };
     at as i64
 }
 
-/// What to add to the helper's address for the pinned convention to have the
-/// one for the platform's.
-pub(crate) fn from_pinned_helper() -> i64 {
-    helper_address(CallConv::SystemV) - helper_address(CallConv::Pinned)
+/// What to add to the helper's address for `conv` to have the one Cranelift
+/// calls.
+pub(crate) fn to_reference_helper(conv: CallConv) -> i64 {
+    helper_address(CallConv::SystemV) - helper_address(conv)
 }
 
 thinjit::system_v! {
@@ -406,6 +408,36 @@ std::arch::global_asm!(
     rp = sym thinjit_ref_raising_pinned_helper,
     u = sym unwind_to_pad,
 );
+
+// The helper with Windows' convention: it writes the room its caller leaves it
+// above the return address, and keeps `rdi` and `rsi` (but no `xmm` register,
+// though Windows has it keep ten: thinjit counts on none).
+#[cfg(target_arch = "x86_64")]
+std::arch::global_asm!(
+    ".globl {w}",
+    "{w}:",
+    "mov qword ptr [rsp + 8], -1",
+    "mov qword ptr [rsp + 16], -2",
+    "mov qword ptr [rsp + 24], -3",
+    "mov qword ptr [rsp + 32], -4",
+    "push rdi",
+    "push rsi",
+    "sub rsp, 8",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "call {c}",
+    "add rsp, 8",
+    "pop rsi",
+    "pop rdi",
+    "ret",
+    w = sym thinjit_ref_win64_helper,
+    c = sym thinjit_ref_clobbering_helper,
+);
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "win64" {
+    fn thinjit_ref_win64_helper(a: i64, b: i64) -> i64;
+}
 
 thinjit::system_v!(
     unsafe extern "C" {
@@ -1540,12 +1572,14 @@ impl Gen<'_> {
     /// The helper's signature for an indirect call: sometimes with the
     /// internal convention, after which no register is kept (the helper
     /// saves what it must anyway), so variables in registers are stored
-    /// before and loaded after if they are live.
+    /// before and loaded after if they are live; on x86-64 sometimes with
+    /// Windows'.
     fn helper_sig(&mut self, b: &mut FunctionBuilder) -> thinjit::SigRef {
         let mut sig = helper_signature();
-        sig.call_conv = match self.rng.below(4) {
+        sig.call_conv = match self.rng.below(5) {
             0 | 1 => CallConv::Internal,
             2 => CallConv::Pinned,
+            3 if cfg!(target_arch = "x86_64") => CallConv::Win64,
             _ => CallConv::SystemV,
         };
         b.import_signature(sig)

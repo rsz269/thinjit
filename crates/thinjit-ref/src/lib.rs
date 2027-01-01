@@ -417,8 +417,9 @@ impl Reference {
                         let callee = v(&vals, callee);
                         // The helper's address for Cranelift's convention.
                         let callee = match func.sig_ref(sig).call_conv {
-                            thinjit::CallConv::Pinned => {
-                                b.ins().iadd_imm_s(callee, generate::from_pinned_helper())
+                            conv @ (thinjit::CallConv::Pinned | thinjit::CallConv::Win64) => {
+                                let more = generate::to_reference_helper(conv);
+                                b.ins().iadd_imm_s(callee, more)
                             }
                             _ => callee,
                         };
@@ -556,8 +557,9 @@ impl Reference {
                         let callee = v(&vals, callee);
                         // The helper's address for Cranelift's convention.
                         let callee = match func.sig_ref(sig).call_conv {
-                            thinjit::CallConv::Pinned => {
-                                b.ins().iadd_imm_s(callee, generate::from_pinned_helper())
+                            conv @ (thinjit::CallConv::Pinned | thinjit::CallConv::Win64) => {
+                                let more = generate::to_reference_helper(conv);
+                                b.ins().iadd_imm_s(callee, more)
                             }
                             _ => callee,
                         };

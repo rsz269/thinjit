@@ -72,6 +72,8 @@ mod fold;
 pub mod ir;
 pub mod module;
 mod split;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod unwind;
 pub mod verify;
 #[cfg(target_arch = "x86_64")]
 mod x64;

@@ -1,9 +1,11 @@
-# thinjit's tests on x86-64 Windows. Started by hand only:
-# `gh workflow run windows.yml --ref BRANCH`, or the "Run workflow" button on
-# the Actions tab.
+# thinjit's tests on x86-64 Windows. Started by a push to a `windows-x64` branch,
+# or by hand: `gh workflow run windows.yml --ref BRANCH`, or the "Run workflow"
+# button on the Actions tab, once `master` has this file.
 name: Windows
 
 on:
+  push:
+    branches: ["windows-x64*"]
   workflow_dispatch:
     inputs:
       diff_cases:
@@ -35,7 +37,7 @@ jobs:
       - name: Differential test against Cranelift
         if: ${{ !cancelled() }}
         env:
-          THINJIT_DIFF_CASES: ${{ inputs.diff_cases }}
+          THINJIT_DIFF_CASES: ${{ inputs.diff_cases || 20000 }}
         run: cargo test --release -p thinjit-ref --test differential
       - name: Tests of pairs and memory against Cranelift
         if: ${{ !cancelled() }}
@@ -43,3 +45,16 @@ jobs:
           THINJIT_PAIR_ROUNDS: 300
           THINJIT_MEMORY_CASES: 1000000
         run: cargo test --release -p thinjit-ref --test pairs --test memory --no-fail-fast
+      # Last, as it changes the source: the test of large frames must fail when
+      # their pages are not touched. (Wine passes it then too.)
+      - name: Large frames need their probes
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          f=crates/thinjit/src/x64/mod.rs
+          sed -i 's|if cfg!(windows) { frame / PAGE } else { 0 }|if frame < 0 { PAGE } else { 0 }|' $f
+          if git diff --quiet $f; then echo "::error::nothing changed"; exit 1; fi
+          cargo test -p thinjit --test run --no-run
+          if cargo test -p thinjit --test run large_frames; then
+            echo "::error::passed without the probes"; exit 1
+          fi

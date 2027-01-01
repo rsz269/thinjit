@@ -4382,6 +4382,178 @@ fn large_frames_reach_their_far_end() {
     }
 }
 
+/// Calls of functions with Windows' convention: arguments of both kinds by
+/// their place among all, and some on the stack, from wherever they are.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn win64_calls() {
+    type Args = (i64, f64, i64, f64, f64, i64, f64, i64);
+    /// Each argument counts differently, and the callee uses the room above its
+    /// return address as it likes.
+    fn mixed((a, b, c, d, e, f, g, h): Args) -> i64 {
+        let ints = [a, c, f, h].into_iter().zip([3, 5, 7, 11]);
+        let floats = [b, d, e, g].into_iter().zip([13, 17, 19, 23]);
+        ints.map(|(x, k)| x.wrapping_mul(k)).sum::<i64>()
+            + floats.map(|(x, k)| x as i64 * k).sum::<i64>()
+    }
+    #[allow(clippy::too_many_arguments)]
+    extern "win64" fn eight(a: i64, b: f64, c: i64, d: f64, e: f64, f: i64, g: f64, h: i64) -> i64 {
+        mixed((a, b, c, d, e, f, g, h))
+    }
+    extern "win64" fn two(a: f64, b: i64) -> f64 {
+        a * 2.0 + b as f64
+    }
+    const TYPES: [Type; 8] = [I64, F64, I64, F64, F64, I64, F64, I64];
+    let mut seed = 0x1234_5678_9abc_def1u64;
+    let mut below = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 20) % n
+    };
+    let (ints, floats) = ([1000i64, -2, 30], [4.0f64, -50.0, 6.0]);
+    for case in 0..600 {
+        let conv = [CallConv::SystemV, CallConv::Internal][below(2) as usize];
+        let mut m = Module::new();
+        let sig = Signature::new(&TYPES, &[I64]).with_call_conv(CallConv::Win64);
+        let sig2 = Signature::new(&[F64, I64], &[F64]).with_call_conv(CallConv::Win64);
+        let eight_id = m.declare_extern("eight", sig.clone(), eight as *const u8);
+        let two_id = m.declare_extern("two", sig2.clone(), two as *const u8);
+        let params = [I64, I64, I64, F64, F64, F64];
+        let own = Signature::new(&params, &[I64]).with_call_conv(conv);
+        let inner = m.declare_function("inner", own.clone());
+        let mut func = Function::new("inner", own.clone());
+        let mut b = FunctionBuilder::new(&mut func);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let p = b.block_params(entry).to_vec();
+        // What is known to be in each value.
+        let mut known: Vec<(Value, i64)> = Vec::new();
+        for k in 0..3 {
+            known.push((p[k], ints[k]));
+            known.push((p[k + 3], floats[k] as i64));
+        }
+        if below(2) == 0 {
+            // Values from before a call, and its result.
+            let two = b.import_function(two_id, sig2);
+            let c = b.ins().call(two, &[p[4], p[0]]);
+            known.push((b.inst_results(c)[0], 900));
+        }
+        let callee = b.ins().iconst(I64, !(eight as *const () as i64));
+        let callee = b.ins().bnot(callee);
+        let mut args = Vec::new();
+        for t in TYPES {
+            let all = known.iter().copied();
+            let same: Vec<_> = all.filter(|&(v, _)| b.func.value_type(v) == t).collect();
+            let (v, x) = same[below(same.len() as u64) as usize];
+            let new = match (t, below(4)) {
+                (_, 0) => (v, x),
+                (F64, 1) => {
+                    let c = b.ins().f64const(77.0);
+                    (c, 77)
+                }
+                (F64, _) => (b.ins().fadd(v, v), x + x),
+                (_, 1) => (b.ins().iconst(I64, -9), -9),
+                _ => (b.ins().iadd_imm(v, 1), x + 1),
+            };
+            known.push(new);
+            args.push(new);
+        }
+        let values: Vec<Value> = args.iter().map(|a| a.0).collect();
+        let r = match below(3) {
+            0 => {
+                let f = b.import_function(eight_id, sig);
+                let c = b.ins().call(f, &values);
+                b.inst_results(c)[0]
+            }
+            1 => {
+                let s = b.import_signature(sig);
+                let c = b.ins().call_indirect(s, callee, &values);
+                b.inst_results(c)[0]
+            }
+            _ => {
+                let f = b.import_function(eight_id, sig);
+                let (next, pad) = (b.create_block(), b.create_block());
+                let r = b.append_block_param(next, I64);
+                b.ins().try_call(f, &values, next, &[], pad, &[]);
+                b.switch_to_block(pad);
+                b.ins().trap();
+                b.switch_to_block(next);
+                r
+            }
+        };
+        // Everything again after the call, which must have kept it.
+        let mut sum = r;
+        let mut want = 0;
+        for &(v, x) in &known {
+            let v = match b.func.value_type(v) {
+                F64 => b.ins().fcvt_to_sint(I64, v),
+                _ => v,
+            };
+            sum = b.ins().imul_imm(sum, 3);
+            sum = b.ins().iadd(sum, v);
+            want = (want * 3i64).wrapping_add(x);
+        }
+        b.ins().return_(&[sum]);
+        b.finalize();
+        m.define_function(inner, &func)
+            .unwrap_or_else(|e| panic!("{e}\n{func}"));
+        let f = jit!(
+            &mut m,
+            fn(i64, i64, i64, f64, f64, f64) -> i64,
+            &params,
+            &[I64],
+            |b, p| {
+                let inner = b.import_function(inner, own);
+                let c = b.ins().call(inner, p);
+                let r = b.inst_results(c)[0];
+                b.ins().return_(&[r]);
+            }
+        );
+        let a: Vec<i64> = args.iter().map(|a| a.1).collect();
+        let result = mixed((
+            a[0],
+            a[1] as f64,
+            a[2],
+            a[3] as f64,
+            a[4] as f64,
+            a[5],
+            a[6] as f64,
+            a[7],
+        ));
+        let want = want + result * 3i64.pow(known.len() as u32);
+        let got = f(ints[0], ints[1], ints[2], floats[0], floats[1], floats[2]);
+        assert_eq!((case, got), (case, want), "{func}");
+    }
+}
+
+/// Only calls have Windows' convention, and only on x86-64.
+#[test]
+fn other_uses_of_win64_return_unsupported() {
+    let plain = Signature::new(&[I64], &[I64]);
+    let win64 = plain.clone().with_call_conv(CallConv::Win64);
+    for own in [&win64, &plain] {
+        let mut m = Module::new();
+        let callee = m.declare_extern("callee", win64.clone(), std::ptr::null());
+        let mut func = Function::new("f", own.clone());
+        let mut b = FunctionBuilder::new(&mut func);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let x = b.block_params(entry)[0];
+        let callee = b.import_function(callee, win64.clone());
+        let c = b.ins().call(callee, &[x]);
+        let r = b.inst_results(c)[0];
+        b.ins().return_(&[r]);
+        b.finalize();
+        let got = thinjit::Compiler::new().compile(&func);
+        let unsupported = matches!(got, Err(thinjit::Error::Unsupported(_)));
+        let want = own.call_conv == CallConv::Win64 || cfg!(target_arch = "aarch64");
+        assert_eq!((own, unsupported), (own, want));
+    }
+}
+
 #[test]
 fn a_call_with_too_many_arguments_returns_unsupported() {
     // Nine integer arguments: more than either target passes in registers.
@@ -6668,27 +6840,14 @@ fn divisions_that_trap() {
         }
         #[cfg(windows)]
         {
-            /// Ends the process with the exception's code.
-            unsafe extern "system" fn end(info: *const *const u32) -> i32 {
-                // SAFETY: an `EXCEPTION_POINTERS`, whose first field points to
-                // the record, whose first field is the code.
-                let code = unsafe { **info };
-                if TRAPS.contains(&code) {
-                    std::process::exit(code as i32);
-                }
-                0
-            }
             #[link(name = "kernel32")]
             unsafe extern "system" {
-                fn AddVectoredExceptionHandler(
-                    first: u32,
-                    handler: unsafe extern "system" fn(*const *const u32) -> i32,
-                ) -> *mut u8;
+                fn SetErrorMode(mode: u32) -> u32;
             }
-            // Before Windows looks for handlers by unwinding the stack: it has no
-            // unwind information for compiled code.
-            // SAFETY: the handler stays as long as the process.
-            unsafe { AddVectoredExceptionHandler(1, end) };
+            const SEM_NOGPFAULTERRORBOX: u32 = 2;
+            // No report, which may wait for someone to answer it.
+            // SAFETY: it only sets a flag of this process.
+            unsafe { SetErrorMode(SEM_NOGPFAULTERRORBOX) };
         }
         let mut m = Module::new();
         let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
