@@ -782,10 +782,12 @@ impl Module {
     }
 }
 
-/// Where calls to a declared function go until its code is finalized.
-extern "C" fn unresolved() -> ! {
-    eprintln!("thinjit: called a function that was declared but whose code was not finalized");
-    std::process::abort()
+crate::system_v! {
+    /// Where calls to a declared function go until its code is finalized.
+    extern "C" fn unresolved() -> ! {
+        eprintln!("thinjit: called a function that was declared but whose code was not finalized");
+        std::process::abort()
+    }
 }
 
 /// Executable memory holding a batch of functions, unmapped on drop.

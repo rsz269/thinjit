@@ -24,7 +24,7 @@ use thinjit_ref::generate::{
     Rng, declare_helpers, declare_reference_helpers, helper_signature, reference_externs, signature,
 };
 
-type F = extern "C" fn(i64, i64) -> i64;
+type F = thinjit::system_v!(extern "C" fn(i64, i64) -> i64);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Op {

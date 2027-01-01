@@ -4,10 +4,12 @@ use Type::*;
 use thinjit::ir::JumpTable;
 use thinjit::{Block, Compiler, Error, FuncId, Function, FunctionBuilder, Module, Signature, Type};
 
-/// The C function the tests declare as an external one, and the anchor of their
-/// near code.
-extern "C" fn forty_two() -> i64 {
-    42
+thinjit::system_v! {
+    /// The C function the tests declare as an external one, and the anchor of their
+    /// near code.
+    extern "C" fn forty_two() -> i64 {
+        42
+    }
 }
 
 fn returns_i64() -> Signature {
@@ -180,7 +182,8 @@ fn block_added_after_finalize_is_compiled() {
     };
     m.finalize().unwrap();
     // SAFETY: a finalized function of this signature.
-    let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
+    let f: thinjit::system_v!(extern "C" fn(i64) -> i64) =
+        unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
     assert_eq!((0, f(0)), (0, 42));
 }
 
@@ -216,39 +219,43 @@ mod x64 {
         (m.get_function(id).unwrap(), entries)
     }
 
-    /// Gives back `x`, after overwriting the registers System V lets it.
-    #[unsafe(naked)]
-    extern "C" fn clobber_c(_x: i64) -> i64 {
-        std::arch::naked_asm!(
-            "mov rax, rdi",
-            "mov r10, 0x1010",
-            "mov r11, 0x1111",
-            "mov rcx, 0x0c0c",
-            "mov rdx, 0x0d0d",
-            "mov rsi, 0x0e0e",
-            "mov rdi, 0x0f0f",
-            "mov r8, 0x0808",
-            "mov r9, 0x0909",
-            "movq xmm8, r8",
-            "movq xmm9, r9",
-            "ret",
-        );
+    thinjit::system_v! {
+        /// Gives back `x`, after overwriting the registers System V lets it.
+        #[unsafe(naked)]
+        extern "C" fn clobber_c(_x: i64) -> i64 {
+            std::arch::naked_asm!(
+                "mov rax, rdi",
+                "mov r10, 0x1010",
+                "mov r11, 0x1111",
+                "mov rcx, 0x0c0c",
+                "mov rdx, 0x0d0d",
+                "mov rsi, 0x0e0e",
+                "mov rdi, 0x0f0f",
+                "mov r8, 0x0808",
+                "mov r9, 0x0909",
+                "movq xmm8, r8",
+                "movq xmm9, r9",
+                "ret",
+            );
+        }
     }
 
-    /// The same with `CallConv::Internal`, which keeps no register.
-    #[unsafe(naked)]
-    extern "C" fn clobber_internal(_x: i64) -> i64 {
-        std::arch::naked_asm!(
-            "mov rax, rdi",
-            "mov r10, 0x1010",
-            "mov r11, 0x1111",
-            "mov rbx, 0x1b1b",
-            "mov r12, 0x1212",
-            "mov r13, 0x1313",
-            "mov r14, 0x1414",
-            "mov r15, 0x1515",
-            "ret",
-        );
+    thinjit::system_v! {
+        /// The same with `CallConv::Internal`, which keeps no register.
+        #[unsafe(naked)]
+        extern "C" fn clobber_internal(_x: i64) -> i64 {
+            std::arch::naked_asm!(
+                "mov rax, rdi",
+                "mov r10, 0x1010",
+                "mov r11, 0x1111",
+                "mov rbx, 0x1b1b",
+                "mov r12, 0x1212",
+                "mov r13, 0x1313",
+                "mov r14, 0x1414",
+                "mov r15, 0x1515",
+                "ret",
+            );
+        }
     }
 
     /// A constant between the `band` and what tests it.
@@ -264,7 +271,8 @@ mod x64 {
             b.ins().return_(&[t]);
         });
         // SAFETY: a function of that signature.
-        let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(p) };
+        let f: thinjit::system_v!(extern "C" fn(i64, i64) -> i64) =
+            unsafe { std::mem::transmute(p) };
         for x in [0i64, 1, 1 << 40, -1, 1 << 62, (1 << 40) | 2] {
             let want = if x & !(1 << 40) != 0 { x } else { 7 } | 1 << 41;
             assert_eq!((x, f(x, 7)), (x, want));
@@ -288,7 +296,8 @@ mod x64 {
             b.ins().return_(&[s]);
         });
         // SAFETY: a function of that signature.
-        let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(p) };
+        let f: thinjit::system_v!(extern "C" fn(i64, i64) -> i64) =
+            unsafe { std::mem::transmute(p) };
         for x in [0i64, 1, 1 << 40, -1, 1 << 62, (1 << 40) | 2] {
             let want = if x & !(1 << 40) != 0 { 49 } else { 7 };
             assert_eq!((x, f(x, 7)), (x, want));
@@ -314,7 +323,8 @@ mod x64 {
                 b.ins().return_(&[t]);
             });
             // SAFETY: a function of that signature.
-            let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(p) };
+            let f: thinjit::system_v!(extern "C" fn(i64, i64) -> i64) =
+                unsafe { std::mem::transmute(p) };
             assert_eq!((swapped, f(5, 9)), (swapped, 5 | 1 << 41));
         }
     }
@@ -347,7 +357,8 @@ mod x64 {
             b.ins().try_call(h, &[sum], head, &[], pad, &[]);
         });
         // SAFETY: a function of that signature.
-        let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(p) };
+        let f: thinjit::system_v!(extern "C" fn(i64, i64) -> i64) =
+            unsafe { std::mem::transmute(p) };
         let want = |x: i64, y: i64| {
             let mut i = x;
             while i + x * y <= 100 {
@@ -380,7 +391,8 @@ mod x64 {
             b.ins().return_(&[z]);
         });
         // SAFETY: a function of that signature.
-        let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(p) };
+        let f: thinjit::system_v!(extern "C" fn(i64, i64) -> i64) =
+            unsafe { std::mem::transmute(p) };
         assert_eq!((5, 30, f(5, 30)), (5, 30, 25));
     }
 
@@ -412,7 +424,8 @@ mod x64 {
             b.ins().try_call(h, &[sum], head, &[], pad, &[]);
         });
         // SAFETY: a function of that signature.
-        let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(p) };
+        let f: thinjit::system_v!(extern "C" fn(i64, i64) -> i64) =
+            unsafe { std::mem::transmute(p) };
         assert_eq!((7, 3, f(7, 3)), (7, 3, 101));
     }
 
@@ -441,7 +454,7 @@ mod x64 {
             b.ins().jump(use_, &[]);
         });
         // SAFETY: the second entry has that signature.
-        let f: extern "C" fn(i64) -> i64 =
+        let f: thinjit::system_v!(extern "C" fn(i64) -> i64) =
             unsafe { std::mem::transmute(p.add(entries[0] as usize)) };
         assert_eq!((5, f(5)), (5, 1005));
     }
@@ -460,33 +473,39 @@ mod a64 {
     thread_local! {
         static MOD: Cell<*const Module> = const { Cell::new(std::ptr::null()) };
     }
-    /// Goes on at `pc` in the frame `fp`, all other registers overwritten.
-    #[unsafe(naked)]
-    extern "C" fn resume(_fp: usize, _pc: usize) -> ! {
-        std::arch::naked_asm!(
-            "mov x19, #0x777",
-            "mov x20, #0x777",
-            "mov x21, #0x777",
-            "mov x22, #0x777",
-            "mov x23, #0x777",
-            "mov x24, #0x777",
-            "mov x25, #0x777",
-            "mov x26, #0x777",
-            "mov x27, #0x777",
-            "mov x28, #0x777",
-            "mov x29, x0",
-            "mov sp, x0",
-            "br x1",
-        );
+    thinjit::system_v! {
+        /// Goes on at `pc` in the frame `fp`, all other registers overwritten.
+        #[unsafe(naked)]
+        extern "C" fn resume(_fp: usize, _pc: usize) -> ! {
+            std::arch::naked_asm!(
+                "mov x19, #0x777",
+                "mov x20, #0x777",
+                "mov x21, #0x777",
+                "mov x22, #0x777",
+                "mov x23, #0x777",
+                "mov x24, #0x777",
+                "mov x25, #0x777",
+                "mov x26, #0x777",
+                "mov x27, #0x777",
+                "mov x28, #0x777",
+                "mov x29, x0",
+                "mov sp, x0",
+                "br x1",
+            );
+        }
     }
-    extern "C" fn raise_impl(fp: usize, ret_addr: usize) {
-        // SAFETY: `MOD` points to the live module for the duration of the test.
-        let module = unsafe { &*MOD.with(|m| m.get()) };
-        resume(fp, module.landing_pad(ret_addr).expect("landing pad"))
+    thinjit::system_v! {
+        extern "C" fn raise_impl(fp: usize, ret_addr: usize) {
+            // SAFETY: `MOD` points to the live module for the duration of the test.
+            let module = unsafe { &*MOD.with(|m| m.get()) };
+            resume(fp, module.landing_pad(ret_addr).expect("landing pad"))
+        }
     }
-    #[unsafe(naked)]
-    extern "C" fn raise(_fp: usize) {
-        std::arch::naked_asm!("mov x1, x30", "b {f}", f = sym raise_impl);
+    thinjit::system_v! {
+        #[unsafe(naked)]
+        extern "C" fn raise(_fp: usize) {
+            std::arch::naked_asm!("mov x1, x30", "b {f}", f = sym raise_impl);
+        }
     }
 
     fn build_and_finalize(
@@ -513,9 +532,11 @@ mod a64 {
     /// starts with the `kept_regs` of the default edge's moves, though the table
     /// goes to it past them.
     fn br_table_next_block(num_targets: usize) {
-        #[unsafe(naked)]
-        extern "C" fn noop_internal() {
-            std::arch::naked_asm!("ret");
+        thinjit::system_v! {
+            #[unsafe(naked)]
+            extern "C" fn noop_internal() {
+                std::arch::naked_asm!("ret");
+            }
         }
         let mut m = Module::new();
         let isig = Signature::new(&[], &[]).with_call_conv(CallConv::Internal);
@@ -550,7 +571,8 @@ mod a64 {
             b.ins().return_(&[val]);
         });
         // SAFETY: a finalized function of this signature.
-        let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(ptr) };
+        let f: thinjit::system_v!(extern "C" fn(i64, i64) -> i64) =
+            unsafe { std::mem::transmute(ptr) };
         assert_eq!(
             (num_targets, 0i64, 1234i64, f(0, 1234)),
             (num_targets, 0i64, 1234i64, 1234)
@@ -602,7 +624,8 @@ mod a64 {
         });
         MOD.with(|c| c.set(&m as *const Module));
         // SAFETY: a finalized function of this signature.
-        let f: extern "C" fn(*const i64) -> i64 = unsafe { std::mem::transmute(ptr) };
+        let f: thinjit::system_v!(extern "C" fn(*const i64) -> i64) =
+            unsafe { std::mem::transmute(ptr) };
         let data: [i64; N] = std::array::from_fn(|k| 1 << k);
         let got = f(data.as_ptr());
         MOD.with(|c| c.set(std::ptr::null()));
@@ -632,7 +655,7 @@ mod a64 {
         });
         MOD.with(|c| c.set(&m as *const Module));
         // SAFETY: a finalized function of this signature.
-        let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(ptr) };
+        let f: thinjit::system_v!(extern "C" fn(i64) -> i64) = unsafe { std::mem::transmute(ptr) };
         let got = f(1234);
         MOD.with(|c| c.set(std::ptr::null()));
         assert_eq!((1234i64, got), (1234i64, 1234));

@@ -43,7 +43,7 @@ Calls are plain `call` and `ret` (`bl` and `ret` on AArch64). There are no tail 
 
 **Conventions** (`CallConv`):
 
-- `SystemV` is the platform's C convention: System V on x86-64, AAPCS64 on AArch64.
+- `SystemV` is System V on x86-64, on Windows too, and AAPCS64 on AArch64: the platform's C convention, except on x86-64 Windows.
 - `Internal` is for calls between compiled functions. The callee saves no callee-saved register, even with a `try_call` in it. So a caller treats every register as clobbered by an internal call: values live across it are in the frame, variables in registers are stored before it where they are live after it, and a pinned parameter is read back after it. A `SystemV` function that makes an internal call saves all callee-saved registers.
 - `Pinned` is `Internal`, but its first two parameters, which must be integers, are in `rbx` and `r15` (`x19` and `x20` on AArch64) in every function of the convention, for the whole function. The callee gives them back as it got them. A call that passes on the caller's own first one does nothing for it. One that passes the caller's second one plus a constant adds before the call and subtracts after it (`Function::pinned_step`), and the `iadd` makes no code of its own. A call that passes other values loses the caller's (`Function::pins_lost`); they are read back from the frame after it. A function of another convention that calls a pinned one keeps nothing in the two registers (`sets_pins`). This fits a host whose functions all take a context and a pointer into a stack of its own.
 
@@ -230,7 +230,8 @@ Each was built, measured and dropped. The numbers are in the git history.
 
 ## Platforms
 
-- **x86-64 Linux:** System V only. Windows' convention is not supported.
+- **x86-64 Linux:** System V.
+- **x86-64 Windows:** experimental (2027-01-01), tested under Wine only. `CallConv::SystemV` is System V there too, not Windows' convention. Rust declares what compiled code calls, and the types it calls compiled code by, with the macro `system_v!`, which gives `extern "sysv64"` there and `extern "C"` elsewhere; rustc then saves the registers that Windows has a callee keep and System V does not. A frame of a page or more is made a page at a time, each touched (`make_frame`), and no function uses the memory under `rsp`. Open: a C function with Windows' convention cannot be called without a wrapper in Rust. Open: Windows gets no unwind information for compiled code (`RtlAddFunctionTable`), so a fault in it cannot be handled by a handler further up the stack, and debuggers do not see past it. Open: Wine passes the test of large frames without the probes too, so only Windows itself can test them.
 - **AArch64 Linux:** ARMv8.0-A, AAPCS64. No entries besides the first yet; compiling one fails with `Error::Unsupported`.
 - **macOS on Apple Silicon:** the AArch64 backend unchanged, tested on GitHub's runners (`.github/workflows/macos.yml`, started by hand). Open: `Module::with_code_near` gets no address space near the anchor there, so calls go through their addresses, and the three tests in `run.rs` that expect near calls fail, at times a fourth (see the FIXME in `module.rs`). Open: memory is mapped without `MAP_JIT`, which a signed application with the hardened runtime would need, with `pthread_jit_write_protect_np`. Apple's convention extends `i8` and `i16` arguments to 32 bits in the caller, which a callee may rely on; as everywhere, that is the front end's to do (above).
 - **Windows on Arm:** experimental, not maintained.
@@ -250,7 +251,7 @@ A change to code generation is checked by planting bugs in it: a test that canno
 - More than 6 integer (8 on AArch64) or 8 float parameters, and more than one result: `Error::Unsupported`.
 - `f32`, `i128` and vectors: not planned.
 - Entries besides the first on AArch64.
-- Large frames are not probed, but for AArch64 on Windows: a frame larger than the guard page can step over it.
+- Large frames are not probed, but for Windows: elsewhere a frame larger than the guard page can step over it.
 - Optimizations across blocks beyond those above: no common subexpressions, loop optimizations or inlining.
 - On x86-64, floats that live across a call get no register, as System V keeps no `xmm` register; they are in the frame.
 - On x86-64, `rax` is given only to what leads straight to a `return` (`place_returned`), so a call's result, or most values returned from another block, are moved through it.

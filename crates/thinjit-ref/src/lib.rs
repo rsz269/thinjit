@@ -97,6 +97,10 @@ impl Reference {
 
     fn signature(&self, sig: &Signature) -> cl::Signature {
         let mut s = self.module.make_signature();
+        if cfg!(all(target_arch = "x86_64", windows)) {
+            // thinjit's convention there (`thinjit::system_v`), not Windows'.
+            s.call_conv = cranelift_codegen::isa::CallConv::SystemV;
+        }
         s.params
             .extend(sig.params.iter().map(|&t| AbiParam::new(cl_type(t))));
         s.returns

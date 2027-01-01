@@ -16,7 +16,7 @@ use thinjit::{
 use thinjit_ref::Reference;
 use thinjit_ref::generate::Rng;
 
-type F = extern "C" fn(i64, i64) -> i64;
+type F = thinjit::system_v!(extern "C" fn(i64, i64) -> i64);
 
 /// The caller's words. The last is their own address.
 const WORDS: usize = 10;
@@ -25,11 +25,13 @@ fn signature() -> Signature {
     Signature::new(&[I64, I64], &[I64])
 }
 
-/// Writes the word at `at`, and gives what was there.
-extern "C" fn swap(at: i64, x: i64) -> i64 {
-    // SAFETY: the functions below pass the address of one of the caller's words
-    // or of their own slot.
-    unsafe { std::ptr::replace(at as *mut i64, x) }
+thinjit::system_v! {
+    /// Writes the word at `at`, and gives what was there.
+    extern "C" fn swap(at: i64, x: i64) -> i64 {
+        // SAFETY: the functions below pass the address of one of the caller's words
+        // or of their own slot.
+        unsafe { std::ptr::replace(at as *mut i64, x) }
+    }
 }
 
 struct Gen<'a, 'b> {

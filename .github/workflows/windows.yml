@@ -1,0 +1,45 @@
+# thinjit's tests on x86-64 Windows. Started by hand only:
+# `gh workflow run windows.yml --ref BRANCH`, or the "Run workflow" button on
+# the Actions tab.
+name: Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      diff_cases:
+        description: Cases for the differential test against Cranelift
+        type: number
+        default: 20000
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustc -Vv
+          cargo clippy --version
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --workspace --all-targets
+      - name: Test
+        run: cargo test --workspace --no-fail-fast
+      # The steps below run even if tests failed above.
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Differential test against Cranelift
+        if: ${{ !cancelled() }}
+        env:
+          THINJIT_DIFF_CASES: ${{ inputs.diff_cases }}
+        run: cargo test --release -p thinjit-ref --test differential
+      - name: Tests of pairs and memory against Cranelift
+        if: ${{ !cancelled() }}
+        env:
+          THINJIT_PAIR_ROUNDS: 300
+          THINJIT_MEMORY_CASES: 1000000
+        run: cargo test --release -p thinjit-ref --test pairs --test memory --no-fail-fast

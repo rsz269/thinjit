@@ -94,8 +94,10 @@ pub(crate) fn from_pinned_helper() -> i64 {
     helper_address(CallConv::SystemV) - helper_address(CallConv::Pinned)
 }
 
-pub extern "C" fn helper(a: i64, b: i64) -> i64 {
-    a.wrapping_mul(31) ^ b.rotate_left(7)
+thinjit::system_v! {
+    pub extern "C" fn helper(a: i64, b: i64) -> i64 {
+        a.wrapping_mul(31) ^ b.rotate_left(7)
+    }
 }
 
 /// The helper with the internal convention, which keeps no register.
@@ -405,15 +407,17 @@ std::arch::global_asm!(
     u = sym unwind_to_pad,
 );
 
-unsafe extern "C" {
-    fn thinjit_ref_clobbering_helper(a: i64, b: i64) -> i64;
-    fn thinjit_ref_internal_helper(a: i64, b: i64) -> i64;
-    fn thinjit_ref_pinned_helper(a: i64, b: i64) -> i64;
-    fn thinjit_ref_enter_pinned(code: *const u8, a: i64, b: i64) -> i64;
-    fn thinjit_ref_raising_helper(a: i64, b: i64) -> i64;
-    fn thinjit_ref_raising_internal_helper(a: i64, b: i64) -> i64;
-    fn thinjit_ref_raising_pinned_helper(a: i64, b: i64) -> i64;
-}
+thinjit::system_v!(
+    unsafe extern "C" {
+        fn thinjit_ref_clobbering_helper(a: i64, b: i64) -> i64;
+        fn thinjit_ref_internal_helper(a: i64, b: i64) -> i64;
+        fn thinjit_ref_pinned_helper(a: i64, b: i64) -> i64;
+        fn thinjit_ref_enter_pinned(code: *const u8, a: i64, b: i64) -> i64;
+        fn thinjit_ref_raising_helper(a: i64, b: i64) -> i64;
+        fn thinjit_ref_raising_internal_helper(a: i64, b: i64) -> i64;
+        fn thinjit_ref_raising_pinned_helper(a: i64, b: i64) -> i64;
+    }
+);
 
 thread_local! {
     /// The module whose code the raising helpers unwind to (`raise_in`).
@@ -435,22 +439,24 @@ pub fn raise_in(module: Option<&Module>) {
     RAISE_IN.with(|m| m.set(module.map_or(std::ptr::null(), |m| m as *const Module)));
 }
 
-/// What a runtime's unwinder does, from a raising helper whose frame record is
-/// at `fp` (its return address 8 bytes above): goes on at the landing pad of
-/// the `try_call` that called it, in its caller's frame.
-extern "C" fn unwind_to_pad(fp: usize) -> ! {
-    let module = RAISE_IN.with(|m| m.get());
-    assert!(!module.is_null(), "raise_in was not called");
-    RAISED.with(|r| r.set(r.get() + 1));
-    // SAFETY: `raise_in` was given the module, which is still there.
-    let module = unsafe { &*module };
-    let at = fp + 8;
-    // SAFETY: the helper's frame record, with its return address.
-    let ret = unsafe { *(at as *const usize) };
-    let frame = module.frame_at(ret).expect("called by compiled code");
-    let pad = module.landing_pad(ret).expect("called by a try_call");
-    // SAFETY: the pad belongs to the frame of the caller, which is live.
-    unsafe { resume(at + frame.size as usize - frame.return_at as usize, pad) }
+thinjit::system_v! {
+    /// What a runtime's unwinder does, from a raising helper whose frame record is
+    /// at `fp` (its return address 8 bytes above): goes on at the landing pad of
+    /// the `try_call` that called it, in its caller's frame.
+    extern "C" fn unwind_to_pad(fp: usize) -> ! {
+        let module = RAISE_IN.with(|m| m.get());
+        assert!(!module.is_null(), "raise_in was not called");
+        RAISED.with(|r| r.set(r.get() + 1));
+        // SAFETY: `raise_in` was given the module, which is still there.
+        let module = unsafe { &*module };
+        let at = fp + 8;
+        // SAFETY: the helper's frame record, with its return address.
+        let ret = unsafe { *(at as *const usize) };
+        let frame = module.frame_at(ret).expect("called by compiled code");
+        let pad = module.landing_pad(ret).expect("called by a try_call");
+        // SAFETY: the pad belongs to the frame of the caller, which is live.
+        unsafe { resume(at + frame.size as usize - frame.return_at as usize, pad) }
+    }
 }
 
 /// Jumps to `pc` with the frame pointer set to `fp`; the pad sets the stack
@@ -543,7 +549,7 @@ pub fn declare_raising_helpers(m: &mut Module) -> FuncId {
 }
 
 fn declare_helpers_raising(m: &mut Module, raising: bool) -> FuncId {
-    let code: [unsafe extern "C" fn(i64, i64) -> i64; 6] = [
+    let code: [thinjit::system_v!(unsafe extern "C" fn(i64, i64) -> i64); 6] = [
         thinjit_ref_clobbering_helper,
         thinjit_ref_internal_helper,
         thinjit_ref_pinned_helper,

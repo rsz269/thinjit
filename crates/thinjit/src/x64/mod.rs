@@ -103,6 +103,34 @@ const SHARED: u32 = u32::MAX - 1;
 
 const INT_ARGS: [Gpr; 6] = [RDI, RSI, RDX, RCX, R8, R9];
 
+/// `sub rsp, frame`. Windows maps a thread's stack a page at a time, as the page
+/// below the lowest one touched is reached: there a frame of a page or more is
+/// made a page at a time, each touched as it comes. Uses `rax`.
+fn make_frame(a: &mut Asm, frame: i32) {
+    const PAGE: i32 = 4096;
+    if cfg!(not(windows)) || frame < PAGE {
+        return a.alu_imm(true, Alu::Sub, RSP, frame);
+    }
+    let (pages, rest) = (frame / PAGE, frame % PAGE);
+    let page = |a: &mut Asm| {
+        a.alu_imm(true, Alu::Sub, RSP, PAGE);
+        a.mov_imm32(true, mem(RSP, 0), 0);
+    };
+    if pages <= 8 {
+        (0..pages).for_each(|_| page(a));
+    } else {
+        a.mov_imm32(false, RAX, pages);
+        let again = a.new_label();
+        a.bind(again);
+        page(a);
+        a.alu_imm(false, Alu::Sub, RAX, 1);
+        a.jcc(Cond::NE, again);
+    }
+    if rest > 0 {
+        a.alu_imm(true, Alu::Sub, RSP, rest);
+    }
+}
+
 /// The registers System V has a callee keep. Tier 0 never uses them, but a
 /// landing pad is reached with every register clobbered, so a function with a
 /// `try_call` saves them in its prologue and restores them before returning,
@@ -504,12 +532,12 @@ impl Codegen {
         if self.late {
             // The blocks that call make it.
         } else if self.no_rbp {
-            a.alu_imm(true, Alu::Sub, RSP, frame);
+            make_frame(a, frame);
         } else {
             a.push_rbp();
             a.mov_rbp_rsp();
             if frame > 0 {
-                a.alu_imm(true, Alu::Sub, RSP, frame);
+                make_frame(a, frame);
             }
         }
         if let Some(disp) = self.saved_disp {

@@ -189,8 +189,8 @@ impl fmt::Display for Type {
 /// The calling convention of a function.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum CallConv {
-    /// The platform's C convention (System V on x86-64 Linux): `rbx` and
-    /// `r12`–`r15` are callee-saved.
+    /// System V on x86-64 (`rbx` and `r12`–`r15` are callee-saved), on Windows
+    /// too (`system_v!`), and the platform's C convention on AArch64.
     #[default]
     SystemV,
     /// An internal convention for functions called only from thinjit code:

@@ -121,9 +121,11 @@ fn cranelift(funcs: &[Function], opt: &str, regalloc: &str, translate_only: bool
 
 /// The time to call every function once per input, best of several runs.
 fn run_time(addrs: &[*const u8], inputs: &[(i64, i64)]) -> Duration {
-    let fs: Vec<extern "C" fn(i64, i64) -> i64> = addrs
+    let fs: Vec<thinjit::system_v!(extern "C" fn(i64, i64) -> i64)> = addrs
         .iter()
-        .map(|&p| unsafe { std::mem::transmute::<*const u8, extern "C" fn(i64, i64) -> i64>(p) })
+        .map(|&p| unsafe {
+            std::mem::transmute::<*const u8, thinjit::system_v!(extern "C" fn(i64, i64) -> i64)>(p)
+        })
         .collect();
     (0..RUNS)
         .map(|_| {

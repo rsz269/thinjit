@@ -39,8 +39,10 @@ fn scaled(name: &str, k: i64, callee: Option<FuncId>) -> Function {
     func
 }
 
-extern "C" fn plus_one(x: i64) -> i64 {
-    x + 1
+thinjit::system_v! {
+    extern "C" fn plus_one(x: i64) -> i64 {
+        x + 1
+    }
 }
 
 #[test]
@@ -88,7 +90,7 @@ fn compile_on_other_threads_and_call_from_many() {
         for t in 0..8i64 {
             s.spawn(move || {
                 // SAFETY: the function was finalized with this signature, and `m` outlives the calls.
-                let f0: extern "C" fn(i64) -> i64 =
+                let f0: thinjit::system_v!(extern "C" fn(i64) -> i64) =
                     unsafe { std::mem::transmute(m.get_function(first).unwrap()) };
                 for x in 0..10_000 {
                     let x = x * 8 + t;
@@ -112,7 +114,8 @@ fn a_module_moves_to_another_thread() {
     .join()
     .unwrap();
     // SAFETY: the function was finalized with this signature, and `m` outlives the calls.
-    let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
+    let f: thinjit::system_v!(extern "C" fn(i64) -> i64) =
+        unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
     assert_eq!(f(14), 42);
 }
 
@@ -135,7 +138,7 @@ fn redefinition_while_other_threads_call() {
         .unwrap();
     m.finalize().unwrap();
     // SAFETY: the function was finalized with this signature, and `m` outlives the calls.
-    let f: extern "C" fn(i64) -> i64 =
+    let f: thinjit::system_v!(extern "C" fn(i64) -> i64) =
         unsafe { std::mem::transmute(m.get_function(caller).unwrap()) };
     let done = AtomicBool::new(false);
     let (started, total) = (AtomicU64::new(0), AtomicU64::new(0));
