@@ -9,7 +9,7 @@ A small compiler backend in Rust for JIT compilers, such as those of dynamic-lan
 
 - **It compiles 7–13 times faster than Cranelift** at `opt_level=speed`, and 3.2–6.7 times faster than Cranelift's fastest settings, without IR verification.
 - **The code it generates is competitive with Cranelift's optimized code,** though thinjit does only cheap optimizations. On 27 functions modeled on those of a real JIT runtime, Cranelift's code takes 1.06–1.22 times as long. On random functions, thinjit's takes 0.55–1.0 times as long as Cranelift's on x86-64, but 1.1–1.75 times on ARM.
-- **In a real JIT runtime** that uses thinjit as its backend, benchmarks take 1.24–1.31 times as long with Cranelift's optimized code as with thinjit's (geometric mean, compiling included). About two thirds of that is compile time: without compiling it is 1.09–1.10 on the three server processors, where we measured that. The runtime has been tuned for thinjit, not for Cranelift.
+- **In a real JIT runtime** that uses thinjit as its backend, benchmarks take 1.23–1.31 times as long with Cranelift's optimized code as with thinjit's (geometric mean, compiling included). Two thirds to three quarters of that is compile time: without compiling it is 1.05–1.10. The runtime has been tuned for thinjit, not for Cranelift.
 
 These are the ranges over four processors, two x86-64 (AMD EPYC 9B45 and Intel Xeon 8581C) and two ARM (Google Axion and Apple M4 Pro), measured on 2027-01-01 against the latest Cranelift release (0.139.1).
 
