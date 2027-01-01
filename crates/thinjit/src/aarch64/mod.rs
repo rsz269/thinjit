@@ -27,8 +27,32 @@ use crate::split::{self, Split};
 use crate::verify::for_each_operand;
 use asm::*;
 
+#[inline]
+fn has_rcpc() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("rcpc")
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+#[inline]
+fn has_rcpc2() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("rcpc2")
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
 /// Patches an address emitted by `emit_address`, here for a call:
-///   `ldr x16, lit; ldr x16, [x16] | nop; blr x16`
+///   `ldr x16, lit; ldapr/ldar x16, [x16] | nop; blr x16`
 pub(crate) fn patch_call(code: &mut [u8], offset: usize, addr: usize, is_extern: bool) {
     // `ldr x16, lit`: the literal it reads gets the address.
     let w = u32::from_le_bytes(code[offset..offset + 4].try_into().expect("4 bytes"));
@@ -37,6 +61,8 @@ pub(crate) fn patch_call(code: &mut [u8], offset: usize, addr: usize, is_extern:
     code[lit..lit + 8].copy_from_slice(&(addr as u64).to_le_bytes());
     let second: u32 = if is_extern {
         0xd503_201f // nop
+    } else if has_rcpc() {
+        0xf8bf_c210 // ldapr x16, [x16]
     } else {
         0xc8df_fe10 // ldar x16, [x16]
     };
@@ -629,16 +655,9 @@ pub(crate) struct Codegen {
 
 impl Codegen {
     pub(crate) fn new() -> Codegen {
-        #[cfg(target_arch = "aarch64")]
-        let (rcpc, rcpc2) = (
-            std::arch::is_aarch64_feature_detected!("rcpc"),
-            std::arch::is_aarch64_feature_detected!("rcpc2"),
-        );
-        #[cfg(not(target_arch = "aarch64"))]
-        let (rcpc, rcpc2) = (false, false);
         Codegen {
-            rcpc,
-            rcpc2,
+            rcpc: has_rcpc(),
+            rcpc2: has_rcpc2(),
             ..Codegen::default()
         }
     }
@@ -5760,9 +5779,13 @@ impl Codegen {
             near: false,
         });
         // `ldr x16, lit` of the address `patch_call` writes, then
-        // `ldar x16, [x16]` (through a function's cell) or `nop`.
+        // `ldapr`/`ldar x16, [x16]` (through a function's cell) or `nop`.
         self.asm.ldr_lit(X16.0, false, 0, false);
-        self.asm.ldar(Size::S64, X16, X16);
+        if self.rcpc {
+            self.asm.ldapr(Size::S64, X16, X16);
+        } else {
+            self.asm.ldar(Size::S64, X16, X16);
+        }
     }
 
     /// `sub sp, sp, #frame`.
@@ -6363,8 +6386,10 @@ mod tests {
             let mut out = CompiledFunction::default();
             cg.compile(&func, &mut out).unwrap();
             out.code
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u32::from_le_bytes(c))
                 .collect()
         };
 
@@ -6411,6 +6436,59 @@ mod tests {
                 v84.iter().filter(|&&w| is_stlur(w)).count(),
             ),
             (0, 1, 1, 0, 1)
+        );
+    }
+
+    #[test]
+    fn call_cell_load_uses_ldapr_when_rcpc() {
+        use crate::FunctionBuilder;
+
+        let mut func = Function::new("call_cell", Signature::new(&[Type::I64], &[Type::I64]));
+        let mut b = FunctionBuilder::new(&mut func);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let x = b.block_params(entry)[0];
+        let fref = b.import_function(FuncId(0), Signature::new(&[Type::I64], &[Type::I64]));
+        let call = b.ins().call(fref, &[x]);
+        let r = b.inst_results(call)[0];
+        b.ins().return_(&[r]);
+        b.finalize();
+
+        let compile_with = |rcpc: bool| -> CompiledFunction {
+            let mut cg = Codegen::new();
+            cg.rcpc = rcpc;
+            cg.rcpc2 = false;
+            let mut out = CompiledFunction::default();
+            cg.compile(&func, &mut out).unwrap();
+            out
+        };
+
+        let v80 = compile_with(false);
+        let off80 = v80.relocs[0].offset as usize;
+        assert_eq!(
+            u32::from_le_bytes(v80.code[off80 + 4..off80 + 8].try_into().unwrap()),
+            0xc8df_fe10 // ldar x16, [x16]
+        );
+
+        let mut v83 = compile_with(true);
+        let off83 = v83.relocs[0].offset as usize;
+        assert_eq!(
+            u32::from_le_bytes(v83.code[off83 + 4..off83 + 8].try_into().unwrap()),
+            0xf8bf_c210 // ldapr x16, [x16]
+        );
+
+        patch_call(&mut v83.code, off83, 0x1234_5678, false);
+        let expected = if has_rcpc() { 0xf8bf_c210 } else { 0xc8df_fe10 };
+        assert_eq!(
+            u32::from_le_bytes(v83.code[off83 + 4..off83 + 8].try_into().unwrap()),
+            expected
+        );
+
+        patch_call(&mut v83.code, off83, 0x1234_5678, true);
+        assert_eq!(
+            u32::from_le_bytes(v83.code[off83 + 4..off83 + 8].try_into().unwrap()),
+            0xd503_201f // nop
         );
     }
 }
