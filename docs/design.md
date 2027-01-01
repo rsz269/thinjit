@@ -23,7 +23,7 @@ SSA with block parameters, as in Cranelift.
 - **Semantics** follow Cranelift's where both have the instruction, so that the differential test can compare them. One deliberate difference: `fcvt_to_sint` does not trap, and gives x86's result for NaN and out-of-range values.
 - **Storage:** flat vectors and `u32` handles, with operand lists in one pool and `Signature` storing up to eight parameter or return types inline. A `Function` can be cleared and reused, so building one allocates little.
 - **Builder** (`builder.rs`): the names of `cranelift_frontend` (`b.ins().iadd(x, y)`, `create_block`, `switch_to_block`, `append_block_param`), so that porting a front end written for Cranelift is mostly renaming. Blocks are laid out in the order they are first switched to.
-- **Verifier** (`verify.rs`): types, block structure, and that each definition dominates its uses. It runs by default and adds about 30% to the compile time. A front end known to make correct IR turns it off (`Module::set_verify(false)`).
+- **Verifier** (`verify.rs`): types, block structure, and that each definition dominates its uses. It runs by default and adds about a third to the compile time. A front end known to make correct IR turns it off (`Module::set_verify(false)`).
 
 **SSA, not mutable registers** (decided 2026-12-08). The front end passes values between blocks as block arguments, and thinjit builds no SSA. The host's emitter was written against Cranelift's builder, so a close IR made the port cheap. A register allocator needs each value's one definition and its last use, which SSA gives without a dataflow pass.
 
