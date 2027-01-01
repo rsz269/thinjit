@@ -40,11 +40,11 @@ The IR is verified before it is compiled. A front end known to make correct IR c
 | Platform | State |
 |---|---|
 | x86-64 Linux | Supported |
-| AArch64 Linux (ARMv8.0-A) | Supported |
+| AArch64 Linux | Supported (ARMv8.0-A baseline; uses ARMv8.3/8.4 RCPC atomics when available) |
 | macOS on Apple Silicon | New: tested on GitHub's macOS 26 and 27 runners (`.github/workflows/macos.yml`, started by hand); near calls do not work there yet, and three or four of their tests fail, and it has had no other use yet |
 | Windows on Arm | Experimental, and not actively maintained or developed |
 | Other Unix systems | Untested |
-| x86-64 Windows | Experimental: tested on GitHub's runners (`.github/workflows/windows.yml`), no other use yet. Compiled code has System V's calling convention (`system_v!`) and can call functions with Windows' (`Win64`) |
+| x86-64 Windows | Experimental: tested on GitHub's runners (`.github/workflows/windows.yml`), no other use yet. Compiled code has System V's calling convention (`system_v!`), registers Windows unwind tables, and can call functions with Windows' (`Win64`) |
 
 **The IR**
 
@@ -57,13 +57,13 @@ The IR is verified before it is compiled. A front end known to make correct IR c
   - `Pinned` is `Internal` with the first two parameters kept in the same registers in every function, such as a context and a stack pointer.
 - **Exceptions:** `try_call` calls a function and names a landing pad. The unwinder is the runtime's own; thinjit tells it where the landing pads are and how large each frame is.
 - **Cold blocks:** `set_cold_block` marks code that rarely runs. It is placed after the rest.
-- **Several entries** (x86-64 only so far): `create_entry_block` makes another way into a function, with a signature of its own.
+- **Several entries:** `create_entry_block` makes another way into a function, with a signature of its own.
 
 **Running the code**
 
 - **Recompiling:** a function can be defined again while other threads run it. Callers pick up the new code.
 - **Background compiling:** `Compiler` makes code without a module, on any thread; `Module::install` adds it.
-- **Links:** `declare_link` declares a function that stands for another, set or changed later, for calls to functions that are not compiled yet.
+- **Links:** `declare_link` declares a function that stands for another (or one of its entries, via `set_link_to_entry`), set or changed later, for calls to functions that are not compiled yet.
 
 Not yet: functions with more than one result, more than 6 integer (8 on AArch64) or 8 float parameters, `f32`, and vectors.
 
@@ -75,19 +75,21 @@ There is no optimizing pass over the IR. A few linear walks over the function re
 
 | Path | Contents |
 |---|---|
-| `crates/thinjit` | The compiler: IR, builder, verifier, x86-64 and AArch64 code generation, module and executable memory. Depends only on `libc`. |
+| `crates/thinjit` | The compiler: IR, builder, verifier, x86-64 and AArch64 code generation, module and executable memory. Depends only on `libc` on Unix (no dependencies on Windows). |
 | `crates/thinjit-bench` | [Standalone benchmarks](docs/host-benchmarks.md) for the code a bytecode VM generates. Depends only on thinjit. |
-| `crates/thinjit-ref` | Development only: thinjit IR translated to Cranelift, a random program generator, the differential test, and the `compare` and `workloads` benchmarks against Cranelift. |
+| `crates/thinjit-ref` | Development only: thinjit IR translated to Cranelift, a random program generator, the differential, pair and memory tests, and the `compare` and `workloads` benchmarks against Cranelift. |
 | `docs/design.md` | The design: the IR, conventions and frames, code generation and its optimizations, the module, and what is missing. |
 | `docs/benchmarks.md` | Compile time and run time against Cranelift, per machine. |
 
 ## Development
 
 ```sh
-cargo test                                              # all tests, including 400 random functions against Cranelift
-THINJIT_DIFF_CASES=20000 cargo test --release -p thinjit-ref   # a longer differential run
-cargo run --release -p thinjit-bench                    # compile and run 27 VM workloads
-cargo run --release -p thinjit-ref --bin compare        # compile time, code size and run time against Cranelift
+cargo test                                                                        # all tests, including 400 random functions against Cranelift
+THINJIT_DIFF_CASES=20000 cargo test --release -p thinjit-ref --test differential  # a longer differential run
+THINJIT_PAIR_ROUNDS=300 cargo test --release -p thinjit-ref --test pairs          # instruction pairs against Cranelift
+THINJIT_MEMORY_CASES=1000000 cargo test --release -p thinjit-ref --test memory    # load/store chains against Cranelift
+cargo run --release -p thinjit-bench                                              # compile and run 27 VM workloads
+cargo run --release -p thinjit-ref --bin compare                                  # compile time, code size and run time against Cranelift
 ```
 
 ## License
