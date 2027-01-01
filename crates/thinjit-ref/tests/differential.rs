@@ -11,7 +11,7 @@ use thinjit_ref::generate::{
     generate_in, pads_reached, raise_in, reference_externs, signature,
 };
 
-type F = extern "C" fn(i64, i64) -> i64;
+type F = thinjit::system_v!(extern "C" fn(i64, i64) -> i64);
 
 #[test]
 fn same_results_as_cranelift() {

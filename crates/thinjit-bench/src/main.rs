@@ -7,7 +7,7 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 use thinjit::{CallConv, CompiledFunction, Compiler, Function, FunctionBuilder, Module, Type::I64};
 
-type Entry = extern "C" fn(*const i64, i64, *mut i64) -> i64;
+type Entry = thinjit::system_v!(extern "C" fn(*const i64, i64, *mut i64) -> i64);
 
 // Cross the C ABI once per workload. The benchmark bodies and recursive
 // calls use the internal convention. Only the body counts towards code size.

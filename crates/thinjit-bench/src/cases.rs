@@ -181,8 +181,10 @@ pub fn signature() -> Signature {
 pub fn helper_sig() -> Signature {
     Signature::new(&[I64, I64], &[I64])
 }
-extern "C" fn mix(x: i64, y: i64) -> i64 {
-    x.wrapping_mul(33) ^ y
+thinjit::system_v! {
+    extern "C" fn mix(x: i64, y: i64) -> i64 {
+        x.wrapping_mul(33) ^ y
+    }
 }
 pub fn helper_addr() -> *const u8 {
     mix as *const u8

@@ -97,6 +97,10 @@ impl Reference {
 
     fn signature(&self, sig: &Signature) -> cl::Signature {
         let mut s = self.module.make_signature();
+        if cfg!(all(target_arch = "x86_64", windows)) {
+            // thinjit's convention there (`thinjit::system_v`), not Windows'.
+            s.call_conv = cranelift_codegen::isa::CallConv::SystemV;
+        }
         s.params
             .extend(sig.params.iter().map(|&t| AbiParam::new(cl_type(t))));
         s.returns
@@ -413,11 +417,11 @@ impl Reference {
                         let callee = v(&vals, callee);
                         // The helper's address for Cranelift's convention.
                         let callee = match func.sig_ref(sig).call_conv {
-                            thinjit::CallConv::Pinned => {
-                                b.ins().iadd_imm_s(callee, generate::from_pinned_helper())
-                            }
-                            thinjit::CallConv::Internal => {
-                                b.ins().iadd_imm_s(callee, generate::from_internal_helper())
+                            conv @ (thinjit::CallConv::Internal
+                            | thinjit::CallConv::Pinned
+                            | thinjit::CallConv::Win64) => {
+                                let more = generate::to_reference_helper(conv);
+                                b.ins().iadd_imm_s(callee, more)
                             }
                             thinjit::CallConv::SystemV => callee,
                         };
@@ -555,11 +559,11 @@ impl Reference {
                         let callee = v(&vals, callee);
                         // The helper's address for Cranelift's convention.
                         let callee = match func.sig_ref(sig).call_conv {
-                            thinjit::CallConv::Pinned => {
-                                b.ins().iadd_imm_s(callee, generate::from_pinned_helper())
-                            }
-                            thinjit::CallConv::Internal => {
-                                b.ins().iadd_imm_s(callee, generate::from_internal_helper())
+                            conv @ (thinjit::CallConv::Internal
+                            | thinjit::CallConv::Pinned
+                            | thinjit::CallConv::Win64) => {
+                                let more = generate::to_reference_helper(conv);
+                                b.ins().iadd_imm_s(callee, more)
                             }
                             thinjit::CallConv::SystemV => callee,
                         };

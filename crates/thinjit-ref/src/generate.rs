@@ -79,30 +79,28 @@ pub fn helper_signature() -> Signature {
 /// The helper: something a compiler cannot see through.
 /// The address calls reach it at (`clobbering_helper`), for indirect calls.
 ///
-/// (With the internal and pinned conventions it is another function's.)
+/// (With the internal and pinned conventions, and Windows', it is another function's.)
 fn helper_address(conv: CallConv) -> i64 {
     let at = match conv {
         CallConv::Internal => thinjit_ref_internal_helper as *const u8,
         CallConv::Pinned => thinjit_ref_pinned_helper as *const u8,
-        CallConv::SystemV => thinjit_ref_clobbering_helper as *const u8,
+        #[cfg(target_arch = "x86_64")]
+        CallConv::Win64 => thinjit_ref_win64_helper as *const u8,
+        _ => thinjit_ref_clobbering_helper as *const u8,
     };
     at as i64
 }
 
-/// What to add to the helper's address for the pinned convention to have the
-/// one for the platform's.
-pub(crate) fn from_pinned_helper() -> i64 {
-    helper_address(CallConv::SystemV) - helper_address(CallConv::Pinned)
+/// What to add to the helper's address for `conv` to have the one Cranelift
+/// calls.
+pub(crate) fn to_reference_helper(conv: CallConv) -> i64 {
+    helper_address(CallConv::SystemV) - helper_address(conv)
 }
 
-/// What to add to the helper's address for the internal convention to have the
-/// one for the platform's.
-pub(crate) fn from_internal_helper() -> i64 {
-    helper_address(CallConv::SystemV) - helper_address(CallConv::Internal)
-}
-
-pub extern "C" fn helper(a: i64, b: i64) -> i64 {
-    a.wrapping_mul(31) ^ b.rotate_left(7)
+thinjit::system_v! {
+    pub extern "C" fn helper(a: i64, b: i64) -> i64 {
+        a.wrapping_mul(31) ^ b.rotate_left(7)
+    }
 }
 
 /// The helper with the internal convention, which keeps no register.
@@ -417,15 +415,47 @@ std::arch::global_asm!(
     u = sym unwind_to_pad,
 );
 
-unsafe extern "C" {
-    fn thinjit_ref_clobbering_helper(a: i64, b: i64) -> i64;
-    fn thinjit_ref_internal_helper(a: i64, b: i64) -> i64;
-    fn thinjit_ref_pinned_helper(a: i64, b: i64) -> i64;
-    fn thinjit_ref_enter_pinned(code: *const u8, a: i64, b: i64) -> i64;
-    fn thinjit_ref_raising_helper(a: i64, b: i64) -> i64;
-    fn thinjit_ref_raising_internal_helper(a: i64, b: i64) -> i64;
-    fn thinjit_ref_raising_pinned_helper(a: i64, b: i64) -> i64;
+// The helper with Windows' convention: it writes the room its caller leaves it
+// above the return address, and keeps `rdi` and `rsi` (but no `xmm` register,
+// though Windows has it keep ten: thinjit counts on none).
+#[cfg(target_arch = "x86_64")]
+std::arch::global_asm!(
+    ".globl {w}",
+    "{w}:",
+    "mov qword ptr [rsp + 8], -1",
+    "mov qword ptr [rsp + 16], -2",
+    "mov qword ptr [rsp + 24], -3",
+    "mov qword ptr [rsp + 32], -4",
+    "push rdi",
+    "push rsi",
+    "sub rsp, 8",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "call {c}",
+    "add rsp, 8",
+    "pop rsi",
+    "pop rdi",
+    "ret",
+    w = sym thinjit_ref_win64_helper,
+    c = sym thinjit_ref_clobbering_helper,
+);
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "win64" {
+    fn thinjit_ref_win64_helper(a: i64, b: i64) -> i64;
 }
+
+thinjit::system_v!(
+    unsafe extern "C" {
+        fn thinjit_ref_clobbering_helper(a: i64, b: i64) -> i64;
+        fn thinjit_ref_internal_helper(a: i64, b: i64) -> i64;
+        fn thinjit_ref_pinned_helper(a: i64, b: i64) -> i64;
+        fn thinjit_ref_enter_pinned(code: *const u8, a: i64, b: i64) -> i64;
+        fn thinjit_ref_raising_helper(a: i64, b: i64) -> i64;
+        fn thinjit_ref_raising_internal_helper(a: i64, b: i64) -> i64;
+        fn thinjit_ref_raising_pinned_helper(a: i64, b: i64) -> i64;
+    }
+);
 
 thread_local! {
     /// The module whose code the raising helpers unwind to (`raise_in`).
@@ -447,22 +477,24 @@ pub fn raise_in(module: Option<&Module>) {
     RAISE_IN.with(|m| m.set(module.map_or(std::ptr::null(), |m| m as *const Module)));
 }
 
-/// What a runtime's unwinder does, from a raising helper whose frame record is
-/// at `fp` (its return address 8 bytes above): goes on at the landing pad of
-/// the `try_call` that called it, in its caller's frame.
-extern "C" fn unwind_to_pad(fp: usize) -> ! {
-    let module = RAISE_IN.with(|m| m.get());
-    assert!(!module.is_null(), "raise_in was not called");
-    RAISED.with(|r| r.set(r.get() + 1));
-    // SAFETY: `raise_in` was given the module, which is still there.
-    let module = unsafe { &*module };
-    let at = fp + 8;
-    // SAFETY: the helper's frame record, with its return address.
-    let ret = unsafe { *(at as *const usize) };
-    let frame = module.frame_at(ret).expect("called by compiled code");
-    let pad = module.landing_pad(ret).expect("called by a try_call");
-    // SAFETY: the pad belongs to the frame of the caller, which is live.
-    unsafe { resume(at + frame.size as usize - frame.return_at as usize, pad) }
+thinjit::system_v! {
+    /// What a runtime's unwinder does, from a raising helper whose frame record is
+    /// at `fp` (its return address 8 bytes above): goes on at the landing pad of
+    /// the `try_call` that called it, in its caller's frame.
+    extern "C" fn unwind_to_pad(fp: usize) -> ! {
+        let module = RAISE_IN.with(|m| m.get());
+        assert!(!module.is_null(), "raise_in was not called");
+        RAISED.with(|r| r.set(r.get() + 1));
+        // SAFETY: `raise_in` was given the module, which is still there.
+        let module = unsafe { &*module };
+        let at = fp + 8;
+        // SAFETY: the helper's frame record, with its return address.
+        let ret = unsafe { *(at as *const usize) };
+        let frame = module.frame_at(ret).expect("called by compiled code");
+        let pad = module.landing_pad(ret).expect("called by a try_call");
+        // SAFETY: the pad belongs to the frame of the caller, which is live.
+        unsafe { resume(at + frame.size as usize - frame.return_at as usize, pad) }
+    }
 }
 
 /// Jumps to `pc` with the frame pointer set to `fp`; the pad sets the stack
@@ -563,7 +595,7 @@ pub fn declare_raising_helpers(m: &mut Module) -> FuncId {
 }
 
 fn declare_helpers_raising(m: &mut Module, raising: bool) -> FuncId {
-    let code: [unsafe extern "C" fn(i64, i64) -> i64; 6] = [
+    let code: [thinjit::system_v!(unsafe extern "C" fn(i64, i64) -> i64); 6] = [
         thinjit_ref_clobbering_helper,
         thinjit_ref_internal_helper,
         thinjit_ref_pinned_helper,
@@ -1554,12 +1586,14 @@ impl Gen<'_> {
     /// The helper's signature for an indirect call: sometimes with the
     /// internal convention, after which no register is kept (the helper
     /// saves what it must anyway), so variables in registers are stored
-    /// before and loaded after if they are live.
+    /// before and loaded after if they are live; on x86-64 sometimes with
+    /// Windows'.
     fn helper_sig(&mut self, b: &mut FunctionBuilder) -> thinjit::SigRef {
         let mut sig = helper_signature();
-        sig.call_conv = match self.rng.below(4) {
+        sig.call_conv = match self.rng.below(5) {
             0 | 1 => CallConv::Internal,
             2 => CallConv::Pinned,
+            3 if cfg!(target_arch = "x86_64") => CallConv::Win64,
             _ => CallConv::SystemV,
         };
         b.import_signature(sig)

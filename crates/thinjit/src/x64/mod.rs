@@ -103,6 +103,35 @@ const SHARED: u32 = u32::MAX - 1;
 
 const INT_ARGS: [Gpr; 6] = [RDI, RSI, RDX, RCX, R8, R9];
 
+/// `CallConv::Win64`'s: by an argument's place among all, those in `xmm0` to
+/// `xmm3` too. The rest are on the stack, above room for these four, which is
+/// the callee's to use.
+const WIN64_ARGS: [Gpr; 4] = [RCX, RDX, R8, R9];
+
+/// `sub rsp, frame`. Windows maps a thread's stack a page at a time, as the page
+/// below the lowest one touched is reached: there each page of a frame of one or
+/// more is touched first. (`rsp` moves once, after that, so that Windows can
+/// unwind a stack overflow here.) Uses `rax` and `r11`.
+fn make_frame(a: &mut Asm, frame: i32) {
+    const PAGE: i32 = 4096;
+    let pages = if cfg!(windows) { frame / PAGE } else { 0 };
+    if pages <= 8 {
+        for k in 1..=pages {
+            a.mov_imm32(true, mem(RSP, -PAGE * k), 0);
+        }
+    } else {
+        a.lea(true, RAX, mem(RSP, 0));
+        a.lea(true, R11, mem(RSP, -PAGE * pages));
+        let again = a.new_label();
+        a.bind(again);
+        a.alu_imm(true, Alu::Sub, RAX, PAGE);
+        a.mov_imm32(true, mem(RAX, 0), 0);
+        a.alu(true, Alu::Cmp, RAX, R11);
+        a.jcc(Cond::NE, again);
+    }
+    a.alu_imm(true, Alu::Sub, RSP, frame);
+}
+
 /// The registers System V has a callee keep. Tier 0 never uses them, but a
 /// landing pad is reached with every register clobbered, so a function with a
 /// `try_call` saves them in its prologue and restores them before returning,
@@ -145,6 +174,12 @@ pub struct Codegen {
     /// back, not in the prologue: where all of them are in cold code, and
     /// there is no landing pad.
     pinned_late: bool,
+    /// The bytes at the frame's low end that calls with `CallConv::Win64` need:
+    /// room for their arguments.
+    outgoing: i64,
+    /// What the prologue did (`unwind_info`).
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    unwind: crate::unwind::Prologue,
     /// Whether there are calls with an internal convention, which clobber
     /// the callee-saved registers, and the block of each that loses a pinned
     /// parameter.
@@ -507,18 +542,24 @@ impl Codegen {
         if self.late {
             // The blocks that call make it.
         } else if self.no_rbp {
-            a.alu_imm(true, Alu::Sub, RSP, frame);
+            make_frame(a, frame);
         } else {
             a.push_rbp();
             a.mov_rbp_rsp();
             if frame > 0 {
-                a.alu_imm(true, Alu::Sub, RSP, frame);
+                make_frame(a, frame);
             }
         }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let made = a.pos() as u32;
         if let Some(disp) = self.saved_disp {
             for (k, &r) in self.saved.iter().enumerate() {
                 a.store64(frame_at!(self, disp + 8 * k as i32), r);
             }
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if func.layout()[0] == entry {
+            self.unwind = self.unwind_info(made);
         }
         for &ss in func.zeroed_stack_slots() {
             // Read nowhere, or written whole by the entry block first.
@@ -585,11 +626,38 @@ impl Codegen {
         Ok(())
     }
 
+    /// What the prologue did, just after it did it: the frame made at `made`.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn unwind_info(&self, made: u32) -> crate::unwind::Prologue {
+        let mut saved = [0; CALLEE_SAVED.len()];
+        for (to, r) in saved.iter_mut().zip(&self.saved) {
+            *to = r.0;
+        }
+        crate::unwind::Prologue {
+            rbp: !self.no_rbp,
+            frame: self.frame as u32,
+            made,
+            saved,
+            num_saved: self.saved.len(),
+            saved_at: self.saved_disp.map_or(0, |d| (self.frame + d) as u32),
+            end: self.asm.pos() as u32,
+        }
+    }
+
     /// Compiles `func`, which must have been verified, into `out`: machine code
     /// valid at any address once its relocations are patched.
     pub fn compile(&mut self, func: &Function, out: &mut CompiledFunction) -> Result<(), Error> {
         out.clear();
         self.seen_callees.next_round();
+        let entries = func.entries().iter().map(|(_, sig)| sig);
+        for sig in std::iter::once(&func.signature).chain(entries) {
+            if sig.call_conv == CallConv::Win64 {
+                return Err(Error::Unsupported(format!(
+                    "%{}: compiling a function with `CallConv::Win64` is not supported yet",
+                    func.name
+                )));
+            }
+        }
         if func.signature.returns.len() > 1 {
             return Err(Error::Unsupported(format!(
                 "%{}: more than one return value is not supported yet",
@@ -727,6 +795,8 @@ impl Codegen {
         }
         out.links_read.extend_from_slice(&self.links_read);
         out.code.extend_from_slice(&self.asm.buf);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        (out.prologue = self.unwind);
         // The return address, the saved `rbp` if there is one, and the frame.
         out.frame.return_at = if self.no_rbp { 0 } else { 8 };
         out.frame.size = 8 + out.frame.return_at + self.frame as u32;
@@ -779,7 +849,13 @@ impl Codegen {
             &mut self.pin_calls,
             &mut self.sets_pins,
         );
+        self.outgoing = 0;
+        let outgoing = &mut self.outgoing;
         let mut internal_call = |conv: CallConv, b: Block, args: ValueList| {
+            if conv == CallConv::Win64 {
+                let n = f.list(args).len().max(WIN64_ARGS.len());
+                *outgoing = (*outgoing).max(8 * n as i64);
+            }
             *internal_calls |= conv.is_internal();
             *sets_pins |= conv == CallConv::Pinned && own != conv;
             if f.pins_lost(conv, args).contains(&true) {
@@ -4045,6 +4121,9 @@ impl Codegen {
         } else {
             None
         };
+        // At the frame's low end.
+        size += self.outgoing;
+        check(size)?;
         // `rsp` is a multiple of 16 at the calls made from here: under the
         // return address and `rbp`, or the return address alone.
         self.frame = match self.no_rbp {
@@ -6268,6 +6347,10 @@ impl Codegen {
 
     /// Puts the arguments in their registers, but for those `pass_pins` does.
     fn call_args(&mut self, f: &Function, args: ValueList, conv: CallConv) -> Result<(), Error> {
+        if conv == CallConv::Win64 {
+            self.win64_args(f, args);
+            return Ok(());
+        }
         let (mut ints, mut floats) = (0, 0);
         for &x in &f.list(args)[pins_of(conv)..] {
             if f.value_type(x) == Type::F64 {
@@ -6285,6 +6368,30 @@ impl Codegen {
             }
         }
         Ok(())
+    }
+
+    /// Puts the arguments of a `CallConv::Win64` call in their places: those on
+    /// the stack first, through `rcx`, which is the first one's register.
+    fn win64_args(&mut self, f: &Function, args: ValueList) {
+        let args = f.list(args);
+        for (n, &x) in args.iter().enumerate().skip(WIN64_ARGS.len()) {
+            let at = mem(RSP, 8 * n as i32);
+            if let Some(c) = self.konst[x.index()] {
+                self.asm.mov_imm32(true, at, c);
+            } else if self.avail == Some(x) {
+                self.asm.store64(at, RAX);
+            } else {
+                self.ld(RCX, x);
+                self.asm.store64(at, RCX);
+            }
+        }
+        for (n, (&x, r)) in args.iter().zip(WIN64_ARGS).enumerate() {
+            if f.value_type(x) == Type::F64 {
+                self.fload(Xmm(n as u8), x);
+            } else {
+                self.ld(r, x);
+            }
+        }
     }
 
     fn call_result(&mut self, f: &Function, inst: Inst) {
@@ -6805,12 +6912,13 @@ fn record_arg_hints(
 ) {
     let mut ints = 0usize;
     let args = f.list(args);
-    for &v in args.get(pins_of(conv)..).unwrap_or_default() {
+    for (n, &v) in (args.get(pins_of(conv)..).unwrap_or_default().iter()).enumerate() {
         if f.value_type(v) == Type::F64 {
             continue;
         }
         // `REGS` indices: RDI=8, RSI=7, RDX=11, R8=9, R9=10.
         let r = match ints {
+            _ if conv == CallConv::Win64 => *[NO_REG, 11, 9, 10].get(n).unwrap_or(&NO_REG),
             0 => 8,
             1 => 7,
             2 => 11,

@@ -661,6 +661,9 @@ impl Codegen {
     fn compile_once(&mut self, func: &Function, out: &mut CompiledFunction) -> Result<(), Error> {
         // Validate signature limits for the main entry and any extra entries.
         for sig in std::iter::once(&func.signature).chain(func.entries().iter().map(|(_, s)| s)) {
+            if sig.call_conv == CallConv::Win64 {
+                return Err(win64(func));
+            }
             let (mut ni, mut nf) = (0usize, 0usize);
             for &t in &sig.params {
                 if t.is_int() {
@@ -731,6 +734,12 @@ impl Codegen {
 
         self.analyze(func);
         if self.bad_call {
+            let sigs = (0..func.num_sig_refs()).map(|n| func.sig_ref(SigRef::from_index(n)));
+            let externs =
+                (0..func.num_func_refs()).map(|n| &func.func_ref(FuncRef::from_index(n)).sig);
+            if sigs.chain(externs).any(|s| s.call_conv == CallConv::Win64) {
+                return Err(win64(func));
+            }
             return Err(Error::Unsupported(
                 "call with more than 8 int/float arguments or more than one return value is not supported yet".into(),
             ));
@@ -6202,9 +6211,19 @@ fn call_of(f: &Function, inst: Inst) -> Option<(&Signature, ValueList)> {
     }
 }
 
+fn win64(f: &Function) -> Error {
+    Error::Unsupported(format!(
+        "%{}: `CallConv::Win64` is not supported on aarch64",
+        f.name
+    ))
+}
+
 fn unsupported_call(sig: &Signature) -> bool {
     let ints = sig.params.iter().filter(|t| t.is_int()).count();
-    ints > INT_ARGS.len() || sig.params.len() - ints > FLOAT_ARGS.len() || sig.returns.len() > 1
+    ints > INT_ARGS.len()
+        || sig.params.len() - ints > FLOAT_ARGS.len()
+        || sig.returns.len() > 1
+        || sig.call_conv == CallConv::Win64
 }
 
 fn type_size(t: Type) -> Size {

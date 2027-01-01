@@ -215,6 +215,12 @@ pub struct Module {
     /// By the address that the code of each `finalize` starts at, which of
     /// `frames` are in it: they are in the order of their addresses.
     frame_runs: BTreeMap<usize, Range<usize>>,
+    /// What Windows is told of pending code, and was told of finalized code, for
+    /// unwinding. (Before the memory of the code, so as to be dropped first.)
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pending_unwind: crate::unwind::Pending,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    tables: Vec<crate::unwind::Table>,
     regions: Vec<Region>,
     /// Address space near the host's code (`with_code_near`), if reserved.
     near: Option<Near>,
@@ -247,6 +253,10 @@ impl Module {
             pending_frames: Vec::new(),
             frames: Vec::new(),
             frame_runs: BTreeMap::new(),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            pending_unwind: Default::default(),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            tables: Vec::new(),
             regions: Vec::new(),
             near: None,
             near_ids: Vec::new(),
@@ -529,6 +539,8 @@ impl Module {
         self.pending.extend_from_slice(&compiled.code);
         let end = self.pending.len();
         self.pending_frames.push((start, end, compiled.frame));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        self.pending_unwind.add(start, end, &compiled.prologue);
         let mut pending = std::mem::take(&mut self.pending);
         let mut near = std::mem::take(&mut self.pending_near);
         self.relocate(compiled, &mut pending[start..], |offset, callee| {
@@ -564,7 +576,16 @@ impl Module {
         if self.pending_funcs.is_empty() {
             return Ok(());
         }
-        let base = match self.place_pending() {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        self.pending_unwind.append_to(&mut self.pending);
+        let placed = self.place_pending();
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let placed = placed.and_then(|base| {
+            let table = self.pending_unwind.register(base).map_err(Error::Memory)?;
+            self.tables.push(table);
+            Ok(base)
+        });
+        let base = match placed {
             Ok(base) => base,
             Err(e) => {
                 self.clear_pending();
@@ -598,6 +619,8 @@ impl Module {
         self.pending_funcs.clear();
         self.pending_pads.clear();
         self.pending_frames.clear();
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        self.pending_unwind.clear();
         self.pending_near.clear();
         self.pending_links.clear();
     }
@@ -782,10 +805,12 @@ impl Module {
     }
 }
 
-/// Where calls to a declared function go until its code is finalized.
-extern "C" fn unresolved() -> ! {
-    eprintln!("thinjit: called a function that was declared but whose code was not finalized");
-    std::process::abort()
+crate::system_v! {
+    /// Where calls to a declared function go until its code is finalized.
+    extern "C" fn unresolved() -> ! {
+        eprintln!("thinjit: called a function that was declared but whose code was not finalized");
+        std::process::abort()
+    }
 }
 
 /// Executable memory holding a batch of functions, unmapped on drop.
@@ -831,7 +856,7 @@ impl Region {
 }
 
 #[cfg(windows)]
-mod win {
+pub(crate) mod win {
     pub const MEM_COMMIT: u32 = 0x1000;
     pub const MEM_RESERVE: u32 = 0x2000;
     pub const MEM_RELEASE: u32 = 0x8000;
@@ -845,6 +870,21 @@ mod win {
         pub fn VirtualFree(addr: *mut u8, size: usize, kind: u32) -> i32;
         pub fn GetCurrentProcess() -> *mut u8;
         pub fn FlushInstructionCache(process: *mut u8, addr: *const u8, size: usize) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        pub fn RtlAddFunctionTable(table: *const RuntimeFunction, count: u32, base: u64) -> u8;
+        #[cfg(target_arch = "x86_64")]
+        pub fn RtlDeleteFunctionTable(table: *const RuntimeFunction) -> u8;
+    }
+
+    /// `RUNTIME_FUNCTION`: where a function starts and ends and where its
+    /// `UNWIND_INFO` is, from the base its table was added with.
+    #[cfg(target_arch = "x86_64")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct RuntimeFunction {
+        pub start: u32,
+        pub end: u32,
+        pub info: u32,
     }
 }
 

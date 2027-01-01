@@ -20,7 +20,7 @@ use std::time::Instant;
 use thinjit::{CallConv, FuncId, Function, FunctionBuilder, Module, Type::I64};
 use thinjit_ref::Reference;
 
-type Entry = extern "C" fn(*const i64, i64, *mut i64) -> i64;
+type Entry = thinjit::system_v!(extern "C" fn(*const i64, i64, *mut i64) -> i64);
 
 /// Cranelift's settings compared: name, `opt_level`, `regalloc_algorithm`.
 const CRANELIFT: [(&str, &str, &str); 3] = [

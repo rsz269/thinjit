@@ -44,14 +44,15 @@ The IR is verified before it is compiled. A front end known to make correct IR c
 | macOS on Apple Silicon | New: tested on GitHub's macOS 26 and 27 runners (`.github/workflows/macos.yml`, started by hand); near calls do not work there yet, and three or four of their tests fail, and it has had no other use yet |
 | Windows on Arm | Experimental, and not actively maintained or developed |
 | Other Unix systems | Untested |
-| x86-64 Windows | Not supported: its calling convention differs |
+| x86-64 Windows | Experimental: tested on GitHub's runners (`.github/workflows/windows.yml`), no other use yet. Compiled code has System V's calling convention (`system_v!`) and can call functions with Windows' (`Win64`) |
 
 **The IR**
 
 - **Types:** `i8`, `i16`, `i32`, `i64` and `f64`. Pointers are `i64`.
 - **Instructions:** integer arithmetic, also with overflow checks; float arithmetic; comparisons and conversions; memory, stack slots and atomics; direct and indirect calls; jump tables.
 - **Calling conventions:**
-  - `SystemV` is the platform's C convention: System V on x86-64, AAPCS64 on AArch64.
+  - `SystemV` is System V on x86-64, on Windows too, and AAPCS64 on AArch64.
+  - `Win64` is the C convention of x86-64 Windows, for calling functions that have it (x86-64 only).
   - `Internal` is for calls between compiled functions. It saves no callee-saved registers.
   - `Pinned` is `Internal` with the first two parameters kept in the same registers in every function, such as a context and a stack pointer.
 - **Exceptions:** `try_call` calls a function and names a landing pad. The unwinder is the runtime's own; thinjit tells it where the landing pads are and how large each frame is.

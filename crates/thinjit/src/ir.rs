@@ -189,8 +189,8 @@ impl fmt::Display for Type {
 /// The calling convention of a function.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum CallConv {
-    /// The platform's C convention (System V on x86-64 Linux): `rbx` and
-    /// `r12`–`r15` are callee-saved.
+    /// System V on x86-64 (`rbx` and `r12`–`r15` are callee-saved), on Windows
+    /// too (`system_v!`), and the platform's C convention on AArch64.
     #[default]
     SystemV,
     /// An internal convention for functions called only from thinjit code:
@@ -208,13 +208,19 @@ pub enum CallConv {
     /// caller's plus a constant makes one addition before the call, and one
     /// subtraction after it).
     Pinned,
+    /// The C convention of x86-64 Windows, for calling functions that have it:
+    /// those of the system and of C libraries there. Only calls have it, not
+    /// functions thinjit compiles, and only on x86-64. (A variadic function
+    /// wants its float arguments in integer registers too, which a call does
+    /// not do.)
+    Win64,
 }
 
 impl CallConv {
     /// Whether a callee keeps no register (but for what `Pinned` passes in
     /// them), and is called only from thinjit code.
     pub(crate) fn is_internal(self) -> bool {
-        self != CallConv::SystemV
+        matches!(self, CallConv::Internal | CallConv::Pinned)
     }
 }
 
@@ -991,7 +997,7 @@ impl Function {
         let [first, second] = self.pinned_values();
         let lost = [first.is_some(), second.is_some()];
         match conv {
-            CallConv::SystemV => [false; 2],
+            CallConv::SystemV | CallConv::Win64 => [false; 2],
             CallConv::Internal => lost,
             CallConv::Pinned => [
                 lost[0] && self.list(args).first().copied() != first,

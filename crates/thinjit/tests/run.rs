@@ -44,7 +44,7 @@ fn build(
 macro_rules! jit {
     ($m:expr, fn($($p:ty),*) -> $r:ty, $params:expr, $returns:expr, $body:expr) => {{
         let p = compile($m, $params, $returns, $body);
-        unsafe { std::mem::transmute::<*const u8, extern "C" fn($($p),*) -> $r>(p) }
+        unsafe { std::mem::transmute::<*const u8, thinjit::system_v!(extern "C" fn($($p),*) -> $r)>(p) }
     }};
 }
 
@@ -288,7 +288,7 @@ fn recursive_calls_through_the_module() {
     b.ins().return_(&[s]);
     m.define_function(id, &func).unwrap();
     m.finalize().unwrap();
-    let fib: extern "C" fn(i64) -> i64 =
+    let fib: thinjit::system_v!(extern "C" fn(i64) -> i64) =
         unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
     assert_eq!(fib(20), 6765);
 }
@@ -335,7 +335,7 @@ fn temporaries_share_slots() {
     m.define_function(id, &func).unwrap();
     m.finalize().unwrap();
     // SAFETY: `rec` was built with one i64 in and one out.
-    let rec: extern "C" fn(i64) -> i64 =
+    let rec: thinjit::system_v!(extern "C" fn(i64) -> i64) =
         unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
     let got = std::thread::Builder::new()
         .stack_size(256 << 10)
@@ -346,8 +346,10 @@ fn temporaries_share_slots() {
     assert_eq!(got, want(1000));
 }
 
-extern "C" fn mix(a: i64, b: i64, c: f64, d: i32) -> f64 {
-    (a * 10 + b) as f64 + c * d as f64
+thinjit::system_v! {
+    extern "C" fn mix(a: i64, b: i64, c: f64, d: i32) -> f64 {
+        (a * 10 + b) as f64 + c * d as f64
+    }
 }
 
 #[test]
@@ -798,13 +800,15 @@ fn returning_what_several_steps_compute() {
 /// its frame than fits under the stack pointer, or calls that go on.
 #[test]
 fn a_frame_made_only_where_it_calls() {
-    extern "C" fn told(x: i64, y: i64, fp: i64) -> i64 {
-        #[repr(align(16))]
-        struct Aligned([i64; 2]);
-        let kept = std::hint::black_box(Aligned([x, y]));
-        assert_eq!(&raw const kept as usize % 16, 0);
-        assert_ne!(fp, 0);
-        kept.0[0] * 1000 + kept.0[1]
+    thinjit::system_v! {
+        extern "C" fn told(x: i64, y: i64, fp: i64) -> i64 {
+            #[repr(align(16))]
+            struct Aligned([i64; 2]);
+            let kept = std::hint::black_box(Aligned([x, y]));
+            assert_eq!(&raw const kept as usize % 16, 0);
+            assert_ne!(fp, 0);
+            kept.0[0] * 1000 + kept.0[1]
+        }
     }
     let ints = |n: usize| Signature::new(&vec![I64; n], &[I64]);
     for (words, goes_on) in [(1, false), (6, false), (40, false), (2, true)] {
@@ -866,7 +870,9 @@ fn a_frame_made_only_where_it_calls() {
         m.finalize().unwrap();
         let f = m.get_function(outer).unwrap();
         // SAFETY: the signature it was made with.
-        let f = unsafe { std::mem::transmute::<*const u8, extern "C" fn(i64, i64) -> i64>(f) };
+        let f = unsafe {
+            std::mem::transmute::<*const u8, thinjit::system_v!(extern "C" fn(i64, i64) -> i64)>(f)
+        };
         let last = i64::from(words) - 1;
         let slow = match goes_on {
             true => 3 - (9 * 1000 + 3 + 9),
@@ -1234,11 +1240,15 @@ fn entries_besides_the_first() {
     // SAFETY: each entry has the signature it is called with.
     let (f, g, h) = unsafe {
         (
-            std::mem::transmute::<*const u8, extern "C" fn(*const i64, i64) -> i64>(code),
-            std::mem::transmute::<*const u8, extern "C" fn(*const i64, i64, f64, i64) -> i64>(
-                code.add(entries[0] as usize),
-            ),
-            std::mem::transmute::<*const u8, extern "C" fn(*const i64) -> i64>(
+            std::mem::transmute::<
+                *const u8,
+                thinjit::system_v!(extern "C" fn(*const i64, i64) -> i64),
+            >(code),
+            std::mem::transmute::<
+                *const u8,
+                thinjit::system_v!(extern "C" fn(*const i64, i64, f64, i64) -> i64),
+            >(code.add(entries[0] as usize)),
+            std::mem::transmute::<*const u8, thinjit::system_v!(extern "C" fn(*const i64) -> i64)>(
                 code.add(entries[1] as usize),
             ),
         )
@@ -1311,7 +1321,8 @@ fn links_to_entries() {
         m.finalize().unwrap();
         let code = m.get_function(caller).unwrap();
         // SAFETY: `caller`, with its signature; `m` is dropped after the calls.
-        let call: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(code) };
+        let call: thinjit::system_v!(extern "C" fn(i64) -> i64) =
+            unsafe { std::mem::transmute(code) };
         let mut got = vec![call(1)];
         for entry in [Some(0), None, Some(1), Some(0)] {
             match entry {
@@ -1421,7 +1432,7 @@ fn atomic_load_store_with_offsets() {
     });
     m.define_function(id, &func).unwrap();
     m.finalize().unwrap();
-    let f: extern "C" fn(*mut i64) -> i64 =
+    let f: thinjit::system_v!(extern "C" fn(*mut i64) -> i64) =
         unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
     let mut buf = [0i64; 64];
     let got = f(unsafe { buf.as_mut_ptr().add(4) });
@@ -1668,7 +1679,7 @@ fn a_value_live_in_a_block_laid_out_before_its_own() {
         b.ins().return_(&[r]);
     });
     // SAFETY: built with one i64 in and one out.
-    let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(f) };
+    let f: thinjit::system_v!(extern "C" fn(i64) -> i64) = unsafe { std::mem::transmute(f) };
     for x in [0i64, 5, -7, 1 << 40] {
         let g = (1..=8).fold(0, |s, k| s ^ x.wrapping_mul(k));
         let want = (x + 1).wrapping_add(g);
@@ -1692,13 +1703,15 @@ fn clobberer_model(x: i64) -> i64 {
     (1..=8).fold(0, |s, k| s ^ x.wrapping_mul(k))
 }
 
-extern "C" fn weigh6(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
-    [a, b, c, d, e, f]
-        .iter()
-        .enumerate()
-        .fold(0i64, |s, (k, &x)| {
-            s.wrapping_add(x.wrapping_mul(k as i64 + 1))
-        })
+thinjit::system_v! {
+    extern "C" fn weigh6(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+        [a, b, c, d, e, f]
+            .iter()
+            .enumerate()
+            .fold(0i64, |s, (k, &x)| {
+                s.wrapping_add(x.wrapping_mul(k as i64 + 1))
+            })
+    }
 }
 
 #[test]
@@ -1834,15 +1847,19 @@ mod unwinding {
         static RAISED: Cell<i64> = const { Cell::new(0) };
     }
 
-    /// Raises `value` from the frame of a `SystemV` function, whose frame
-    /// pointer is `fp`.
-    extern "C" fn raise(fp: usize, value: i64) -> i64 {
-        raise_from(fp + 8, value)
+    thinjit::system_v! {
+        /// Raises `value` from the frame of a `SystemV` function, whose frame
+        /// pointer is `fp`.
+        extern "C" fn raise(fp: usize, value: i64) -> i64 {
+            raise_from(fp + 8, value)
+        }
     }
 
-    /// As `raise`, from an internal function's.
-    extern "C" fn raise_internal(fp: usize, value: i64) -> i64 {
-        raise_from(fp + RETURN_ADDRESS_AT as usize, value)
+    thinjit::system_v! {
+        /// As `raise`, from an internal function's.
+        extern "C" fn raise_internal(fp: usize, value: i64) -> i64 {
+            raise_from(fp + RETURN_ADDRESS_AT as usize, value)
+        }
     }
 
     /// Raises `value` from the compiled frame whose return address is at `at`.
@@ -1915,8 +1932,10 @@ mod unwinding {
         }
     }
 
-    extern "C" fn last_raised() -> i64 {
-        RAISED.with(|r| r.get())
+    thinjit::system_v! {
+        extern "C" fn last_raised() -> i64 {
+            RAISED.with(|r| r.get())
+        }
     }
 
     #[test]
@@ -1972,7 +1991,7 @@ mod unwinding {
             .unwrap_or_else(|e| panic!("{e}\n{func}"));
         m.finalize().unwrap();
         MODULE.with(|c| c.set(&m));
-        let f: extern "C" fn(i64, i64) -> i64 =
+        let f: thinjit::system_v!(extern "C" fn(i64, i64) -> i64) =
             unsafe { std::mem::transmute(m.get_function(catcher).unwrap()) };
         // The callee-saved registers come back as they were, raised or not.
         for (x, indirect) in [(5, 0), (-3, 0), (-3, 1)] {
@@ -2063,7 +2082,7 @@ mod unwinding {
         m.finalize().unwrap();
         MODULE.with(|c| c.set(&m));
         // SAFETY: `enter` was built with this signature.
-        let f: extern "C" fn(*mut i64, *mut i64) -> i64 =
+        let f: thinjit::system_v!(extern "C" fn(*mut i64, *mut i64) -> i64) =
             unsafe { std::mem::transmute(m.get_function(enter).unwrap()) };
         for (raises, want) in [(0, 55), (3, 1055)] {
             let (mut ctx, mut at) = ([0, raises], [0; 32]);
@@ -2160,7 +2179,7 @@ mod unwinding {
         m.define_function(plain, &func).unwrap();
         m.finalize().unwrap();
         MODULE.with(|c| c.set(&m));
-        let f: extern "C" fn(i64) -> i64 =
+        let f: thinjit::system_v!(extern "C" fn(i64) -> i64) =
             unsafe { std::mem::transmute(m.get_function(catcher).unwrap()) };
         for x in [5i64, 0, -3, -100] {
             let v = 3 * x + 1;
@@ -2775,8 +2794,10 @@ mod listing {
     use super::*;
     use thinjit::{Compiler, SourceLoc};
 
-    extern "C" fn helper(x: i64) -> i64 {
-        x * 3
+    thinjit::system_v! {
+        extern "C" fn helper(x: i64) -> i64 {
+            x * 3
+        }
     }
 
     #[test]
@@ -3123,7 +3144,7 @@ mod listing {
         // `relocated` gives the same bytes without reading the installed code.
         assert_eq!(m.relocated(&code, at as usize), installed);
         // SAFETY: `at` is `f`, finalized with this signature; `m` outlives the calls.
-        let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(at) };
+        let f: thinjit::system_v!(extern "C" fn(i64) -> i64) = unsafe { std::mem::transmute(at) };
         assert_eq!(f(0), 1 + 10); // helper(0) is 0
         assert_eq!(f(1), 3 + 1 + 20);
         assert_eq!(f(7), 21 + 1 + 20);
@@ -3635,10 +3656,12 @@ fn loads_of_what_was_just_stored() {
     }
 }
 
-/// Writes 7 to the second word at `at`.
-extern "C" fn set_second(at: *mut i64) {
-    // SAFETY: the test above passes the address of four words.
-    unsafe { at.add(1).write(7) }
+thinjit::system_v! {
+    /// Writes 7 to the second word at `at`.
+    extern "C" fn set_second(at: *mut i64) {
+        // SAFETY: the test above passes the address of four words.
+        unsafe { at.add(1).write(7) }
+    }
 }
 
 /// A value made before a loop and read only at its start is live in a block of
@@ -3837,7 +3860,7 @@ fn byte_poll_and_edge_argument() {
         m.finalize().unwrap();
         // SAFETY: the module owns the code throughout, the signature matches,
         // and the pointer passed below addresses a live array with byte 1.
-        let poll: extern "C" fn(i64) -> i64 =
+        let poll: thinjit::system_v!(extern "C" fn(i64) -> i64) =
             unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
         for x in 0..=u8::MAX {
             let mut data = [0xffu8; 16];
@@ -4142,8 +4165,10 @@ fn a_value_used_in_a_block_laid_out_before_its_definition() {
 /// dominates `uses`.
 #[test]
 fn unreachable_block_does_not_break_dom_order() {
-    extern "C" fn clobber(x: i64) -> i64 {
-        x.wrapping_mul(17) ^ 0x5555
+    thinjit::system_v! {
+        extern "C" fn clobber(x: i64) -> i64 {
+            x.wrapping_mul(17) ^ 0x5555
+        }
     }
     let mut m = Module::new();
     let ext = m.declare_extern(
@@ -4336,6 +4361,223 @@ fn oversized_stack_frame_returns_unsupported() {
     assert!(matches!(err, thinjit::Error::Unsupported(_)), "{err}");
 }
 
+/// A frame larger than a page whose far end is used first, in a thread whose
+/// stack nothing has used so far down. Windows maps a stack a page at a time, as
+/// the page below the lowest one touched is reached.
+#[test]
+fn large_frames_reach_their_far_end() {
+    for conv in [CallConv::SystemV, CallConv::Internal] {
+        for bytes in [4080, 4096, 8192, 20_000, 36_864, 40_000, 400_000u32] {
+            let mut m = Module::new();
+            let sig = Signature::new(&[I64], &[I64]).with_call_conv(conv);
+            let big = m.declare_function("big", sig.clone());
+            let mut func = Function::new("big", sig.clone());
+            let mut b = FunctionBuilder::new(&mut func);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            let x = b.block_params(entry)[0];
+            let slot = b.create_stack_slot(bytes);
+            let at = b.ins().stack_addr(slot, 0);
+            b.ins().store(x, at, 0);
+            let end = b.ins().stack_addr(slot, bytes as i32 - 8);
+            b.ins().store(at, end, 0);
+            let (r, e) = (b.ins().load(I64, at, 0), b.ins().load(I64, end, 0));
+            let same = b.ins().icmp(IntCC::Eq, e, at);
+            let none = b.ins().iconst(I64, 0);
+            let r = b.ins().select(same, r, none);
+            b.ins().return_(&[r]);
+            b.finalize();
+            m.define_function(big, &func).unwrap();
+            let f = jit!(&mut m, fn(i64) -> i64, &[I64], &[I64], |b, p| {
+                let big = b.import_function(big, sig.clone());
+                let c = b.ins().call(big, &[p[0]]);
+                let r = b.inst_results(c)[0];
+                b.ins().return_(&[r]);
+            });
+            let got = std::thread::Builder::new()
+                .stack_size(1 << 20)
+                .spawn(move || f(42))
+                .unwrap()
+                .join()
+                .unwrap();
+            assert_eq!((conv, bytes, got), (conv, bytes, 42));
+        }
+    }
+}
+
+/// Calls of functions with Windows' convention: arguments of both kinds by
+/// their place among all, and some on the stack, from wherever they are.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn win64_calls() {
+    type Args = (i64, f64, i64, f64, f64, i64, f64, i64);
+    /// Each argument counts differently, and the callee uses the room above its
+    /// return address as it likes.
+    fn mixed((a, b, c, d, e, f, g, h): Args) -> i64 {
+        let ints = [a, c, f, h].into_iter().zip([3, 5, 7, 11]);
+        let floats = [b, d, e, g].into_iter().zip([13, 17, 19, 23]);
+        ints.map(|(x, k)| x.wrapping_mul(k)).sum::<i64>()
+            + floats.map(|(x, k)| x as i64 * k).sum::<i64>()
+    }
+    #[allow(clippy::too_many_arguments)]
+    extern "win64" fn eight(a: i64, b: f64, c: i64, d: f64, e: f64, f: i64, g: f64, h: i64) -> i64 {
+        mixed((a, b, c, d, e, f, g, h))
+    }
+    extern "win64" fn two(a: f64, b: i64) -> f64 {
+        a * 2.0 + b as f64
+    }
+    const TYPES: [Type; 8] = [I64, F64, I64, F64, F64, I64, F64, I64];
+    let mut seed = 0x1234_5678_9abc_def1u64;
+    let mut below = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 20) % n
+    };
+    let (ints, floats) = ([1000i64, -2, 30], [4.0f64, -50.0, 6.0]);
+    for case in 0..600 {
+        let conv = [CallConv::SystemV, CallConv::Internal][below(2) as usize];
+        let mut m = Module::new();
+        let sig = Signature::new(&TYPES, &[I64]).with_call_conv(CallConv::Win64);
+        let sig2 = Signature::new(&[F64, I64], &[F64]).with_call_conv(CallConv::Win64);
+        let eight_id = m.declare_extern("eight", sig.clone(), eight as *const u8);
+        let two_id = m.declare_extern("two", sig2.clone(), two as *const u8);
+        let params = [I64, I64, I64, F64, F64, F64];
+        let own = Signature::new(&params, &[I64]).with_call_conv(conv);
+        let inner = m.declare_function("inner", own.clone());
+        let mut func = Function::new("inner", own.clone());
+        let mut b = FunctionBuilder::new(&mut func);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let p = b.block_params(entry).to_vec();
+        // What is known to be in each value.
+        let mut known: Vec<(Value, i64)> = Vec::new();
+        for k in 0..3 {
+            known.push((p[k], ints[k]));
+            known.push((p[k + 3], floats[k] as i64));
+        }
+        if below(2) == 0 {
+            // Values from before a call, and its result.
+            let two = b.import_function(two_id, sig2);
+            let c = b.ins().call(two, &[p[4], p[0]]);
+            known.push((b.inst_results(c)[0], 900));
+        }
+        let callee = b.ins().iconst(I64, !(eight as *const () as i64));
+        let callee = b.ins().bnot(callee);
+        let mut args = Vec::new();
+        for t in TYPES {
+            let all = known.iter().copied();
+            let same: Vec<_> = all.filter(|&(v, _)| b.func.value_type(v) == t).collect();
+            let (v, x) = same[below(same.len() as u64) as usize];
+            let new = match (t, below(4)) {
+                (_, 0) => (v, x),
+                (F64, 1) => {
+                    let c = b.ins().f64const(77.0);
+                    (c, 77)
+                }
+                (F64, _) => (b.ins().fadd(v, v), x + x),
+                (_, 1) => (b.ins().iconst(I64, -9), -9),
+                _ => (b.ins().iadd_imm(v, 1), x + 1),
+            };
+            known.push(new);
+            args.push(new);
+        }
+        let values: Vec<Value> = args.iter().map(|a| a.0).collect();
+        let r = match below(3) {
+            0 => {
+                let f = b.import_function(eight_id, sig);
+                let c = b.ins().call(f, &values);
+                b.inst_results(c)[0]
+            }
+            1 => {
+                let s = b.import_signature(sig);
+                let c = b.ins().call_indirect(s, callee, &values);
+                b.inst_results(c)[0]
+            }
+            _ => {
+                let f = b.import_function(eight_id, sig);
+                let (next, pad) = (b.create_block(), b.create_block());
+                let r = b.append_block_param(next, I64);
+                b.ins().try_call(f, &values, next, &[], pad, &[]);
+                b.switch_to_block(pad);
+                b.ins().trap();
+                b.switch_to_block(next);
+                r
+            }
+        };
+        // Everything again after the call, which must have kept it.
+        let mut sum = r;
+        let mut want = 0;
+        for &(v, x) in &known {
+            let v = match b.func.value_type(v) {
+                F64 => b.ins().fcvt_to_sint(I64, v),
+                _ => v,
+            };
+            sum = b.ins().imul_imm(sum, 3);
+            sum = b.ins().iadd(sum, v);
+            want = (want * 3i64).wrapping_add(x);
+        }
+        b.ins().return_(&[sum]);
+        b.finalize();
+        m.define_function(inner, &func)
+            .unwrap_or_else(|e| panic!("{e}\n{func}"));
+        let f = jit!(
+            &mut m,
+            fn(i64, i64, i64, f64, f64, f64) -> i64,
+            &params,
+            &[I64],
+            |b, p| {
+                let inner = b.import_function(inner, own);
+                let c = b.ins().call(inner, p);
+                let r = b.inst_results(c)[0];
+                b.ins().return_(&[r]);
+            }
+        );
+        let a: Vec<i64> = args.iter().map(|a| a.1).collect();
+        let result = mixed((
+            a[0],
+            a[1] as f64,
+            a[2],
+            a[3] as f64,
+            a[4] as f64,
+            a[5],
+            a[6] as f64,
+            a[7],
+        ));
+        let want = want + result * 3i64.pow(known.len() as u32);
+        let got = f(ints[0], ints[1], ints[2], floats[0], floats[1], floats[2]);
+        assert_eq!((case, got), (case, want), "{func}");
+    }
+}
+
+/// Only calls have Windows' convention, and only on x86-64.
+#[test]
+fn other_uses_of_win64_return_unsupported() {
+    let plain = Signature::new(&[I64], &[I64]);
+    let win64 = plain.clone().with_call_conv(CallConv::Win64);
+    for own in [&win64, &plain] {
+        let mut m = Module::new();
+        let callee = m.declare_extern("callee", win64.clone(), std::ptr::null());
+        let mut func = Function::new("f", own.clone());
+        let mut b = FunctionBuilder::new(&mut func);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let x = b.block_params(entry)[0];
+        let callee = b.import_function(callee, win64.clone());
+        let c = b.ins().call(callee, &[x]);
+        let r = b.inst_results(c)[0];
+        b.ins().return_(&[r]);
+        b.finalize();
+        let got = thinjit::Compiler::new().compile(&func);
+        let unsupported = matches!(got, Err(thinjit::Error::Unsupported(_)));
+        let want = own.call_conv == CallConv::Win64 || cfg!(target_arch = "aarch64");
+        assert_eq!((own, unsupported), (own, want));
+    }
+}
+
 #[test]
 fn a_call_with_too_many_arguments_returns_unsupported() {
     // Nine integer arguments: more than either target passes in registers.
@@ -4355,31 +4597,33 @@ fn a_call_with_too_many_arguments_returns_unsupported() {
 
 #[test]
 fn max_register_arguments_int_and_float() {
-    extern "C" fn combine(
-        i0: i64,
-        i1: i64,
-        i2: i64,
-        i3: i64,
-        i4: i64,
-        i5: i64,
-        f0: f64,
-        f1: f64,
-        f2: f64,
-        f3: f64,
-        f4: f64,
-        f5: f64,
-        f6: f64,
-        f7: f64,
-    ) -> f64 {
-        (i0 + i1 * 2 + i2 * 3 + i3 * 4 + i4 * 5 + i5 * 6) as f64
-            + f0
-            + f1 * 2.0
-            + f2 * 3.0
-            + f3 * 4.0
-            + f4 * 5.0
-            + f5 * 6.0
-            + f6 * 7.0
-            + f7 * 8.0
+    thinjit::system_v! {
+        extern "C" fn combine(
+            i0: i64,
+            i1: i64,
+            i2: i64,
+            i3: i64,
+            i4: i64,
+            i5: i64,
+            f0: f64,
+            f1: f64,
+            f2: f64,
+            f3: f64,
+            f4: f64,
+            f5: f64,
+            f6: f64,
+            f7: f64,
+        ) -> f64 {
+            (i0 + i1 * 2 + i2 * 3 + i3 * 4 + i4 * 5 + i5 * 6) as f64
+                + f0
+                + f1 * 2.0
+                + f2 * 3.0
+                + f3 * 4.0
+                + f4 * 5.0
+                + f5 * 6.0
+                + f6 * 7.0
+                + f7 * 8.0
+        }
     }
     let sig = Signature::new(
         &[
@@ -4409,22 +4653,9 @@ fn max_register_arguments_int_and_float() {
     m.define_function(id, &func).unwrap();
     m.finalize().unwrap();
     // SAFETY: `call_combine` was finalized with this signature and `m` outlives the call.
-    let f: extern "C" fn(
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        f64,
-        f64,
-        f64,
-        f64,
-        f64,
-        f64,
-        f64,
-        f64,
-    ) -> f64 = unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
+    let f: thinjit::system_v!(
+        extern "C" fn(i64, i64, i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64) -> f64
+    ) = unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
     let got = f(1, 2, 3, 4, 5, 6, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5);
     let want = combine(2, 3, 4, 5, 6, 1, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 1.5);
     assert_eq!(got, want);
@@ -4525,7 +4756,7 @@ fn internal_calling_convention() {
     m.finalize().unwrap();
 
     // SAFETY: `wrap` is SystemV `(i64, i64) -> i64` and `m` outlives the call.
-    let wrap: extern "C" fn(i64, i64) -> i64 =
+    let wrap: thinjit::system_v!(extern "C" fn(i64, i64) -> i64) =
         unsafe { std::mem::transmute(m.get_function(wrap_id).unwrap()) };
     fn fib(n: i64) -> i64 {
         if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
@@ -4584,7 +4815,7 @@ fn empty_blocks_make_no_code() {
         m.define_function(id, &f).unwrap();
         m.finalize().unwrap();
         // SAFETY: `f` is `(i64) -> i64`, and `m` outlives the calls.
-        let run: extern "C" fn(i64) -> i64 =
+        let run: thinjit::system_v!(extern "C" fn(i64) -> i64) =
             unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
         let compiled = thinjit::Compiler::new().compile(&f).unwrap();
         let cold = compiled.cold_start().unwrap();
@@ -4629,7 +4860,8 @@ fn a_cycle_of_empty_blocks() {
     m.define_function(id, &f).unwrap();
     m.finalize().unwrap();
     // SAFETY: `f` is `(i64) -> i64`, and `m` outlives the call.
-    let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
+    let f: thinjit::system_v!(extern "C" fn(i64) -> i64) =
+        unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
     assert_eq!(f(3), 3);
 }
 
@@ -4687,7 +4919,7 @@ fn the_frame_pointer_after_an_internal_call() {
         }
         m.finalize().unwrap();
         // SAFETY: `top` is SystemV `(i64) -> i64` and `m` outlives the call.
-        let top: extern "C" fn(i64) -> i64 =
+        let top: thinjit::system_v!(extern "C" fn(i64) -> i64) =
             unsafe { std::mem::transmute(m.get_function(ids[2].0).unwrap()) };
         assert_eq!(m.frame_at(0), None);
         assert_eq!(m.frame_at(usize::MAX), None);
@@ -4797,7 +5029,7 @@ fn a_variable_loaded_before_an_internal_call_and_used_after() {
     m.define_function(f_id, &f).unwrap();
     m.finalize().unwrap();
     // SAFETY: `f` is SystemV `(i64) -> i64` and `m` outlives the calls.
-    let f: extern "C" fn(i64) -> i64 =
+    let f: thinjit::system_v!(extern "C" fn(i64) -> i64) =
         unsafe { std::mem::transmute(m.get_function(f_id).unwrap()) };
     for x in [0, 5, -40] {
         assert_eq!((x, f(x)), (x, 2 * (x + 9 * 999)));
@@ -4852,7 +5084,7 @@ fn a_value_stored_to_a_variable_after_an_internal_call() {
     m.define_function(f_id, &f).unwrap();
     m.finalize().unwrap();
     // SAFETY: `f` is SystemV `(i64) -> i64` and `m` outlives the calls.
-    let f: extern "C" fn(i64) -> i64 =
+    let f: thinjit::system_v!(extern "C" fn(i64) -> i64) =
         unsafe { std::mem::transmute(m.get_function(f_id).unwrap()) };
     for x in [0, 5, -40] {
         assert_eq!((x, f(x)), (x, 10 * x + 9 * 999));
@@ -5156,8 +5388,10 @@ fn unused_values() {
 /// and one of an address computed just before.
 #[test]
 fn calls_of_addresses_and_float_bits() {
-    extern "C" fn bits(x: i64) -> i64 {
-        (x as f64).to_bits() as i64
+    thinjit::system_v! {
+        extern "C" fn bits(x: i64) -> i64 {
+            (x as f64).to_bits() as i64
+        }
     }
     let mut m = Module::new();
     let at = bits as *const () as i64;
@@ -5202,8 +5436,10 @@ fn calls_of_addresses_and_float_bits() {
     assert_eq!(g([3.0, 5.0].as_ptr()), 18.0);
 }
 
-extern "C" fn triple(x: i64) -> i64 {
-    x * 3
+thinjit::system_v! {
+    extern "C" fn triple(x: i64) -> i64 {
+        x * 3
+    }
 }
 
 /// How far from its anchor a module made with `with_code_near` puts code.
@@ -5256,7 +5492,7 @@ fn near_calls() {
     let installed = unsafe { std::slice::from_raw_parts(at, code.size()) };
     assert_eq!(m.relocated(&code, at as usize), installed);
     // SAFETY: `at` is `f`, finalized with this signature; `m` outlives the call.
-    let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(at) };
+    let f: thinjit::system_v!(extern "C" fn(i64) -> i64) = unsafe { std::mem::transmute(at) };
     assert_eq!(f(5), 16);
     // The far function and the module's own: through an address.
     for callee in [far, local] {
@@ -5295,7 +5531,7 @@ fn near_calls_need_a_module_near_their_targets() {
     near.install(id, &code).unwrap();
     near.finalize().unwrap();
     // SAFETY: `f`, finalized with this signature; `near` outlives the call.
-    let g: extern "C" fn(i64) -> i64 =
+    let g: thinjit::system_v!(extern "C" fn(i64) -> i64) =
         unsafe { std::mem::transmute(near.get_function(id).unwrap()) };
     assert_eq!(g(4), 12);
 }
@@ -5330,7 +5566,7 @@ fn near_code_past_the_first_reservation() {
     }
     assert!((last as usize).abs_diff(anchor as usize) < 1 << 30);
     // SAFETY: `f`, finalized with this signature; `m` outlives the call.
-    let g: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(last) };
+    let g: thinjit::system_v!(extern "C" fn(i64) -> i64) = unsafe { std::mem::transmute(last) };
     assert_eq!(g(7), 21);
 }
 
@@ -5371,7 +5607,7 @@ fn near_code_past_all_that_is_near() {
     // SAFETY: both take and give an `i64`; `m` outlives the call.
     let call = |m: &Module, id: FuncId, x: i64| unsafe {
         let code = m.get_function(id).unwrap();
-        std::mem::transmute::<*const u8, extern "C" fn(i64) -> i64>(code)(x)
+        std::mem::transmute::<*const u8, thinjit::system_v!(extern "C" fn(i64) -> i64)>(code)(x)
     };
     let mut beyond = 0;
     let mut n = 0;
@@ -5670,8 +5906,10 @@ fn parallel_edge_copies_cycles_and_mixed_types() {
 
 #[test]
 fn cold_exit_call_and_rejoin_float_liveness() {
-    extern "C" fn clobber_xmms(n: i64) -> f64 {
-        (n as f64) * 3.5 + 1.25
+    thinjit::system_v! {
+        extern "C" fn clobber_xmms(n: i64) -> f64 {
+            (n as f64) * 3.5 + 1.25
+        }
     }
     let mut m = Module::new();
     let ext = m.declare_extern(
@@ -5871,7 +6109,7 @@ fn a_prologue_does_only_what_the_hot_code_needs() {
     let got: Vec<_> = (ids.iter())
         .map(|&id| {
             // SAFETY: both are `(i64, i64) -> i64`, and `m` outlives the calls.
-            let f: extern "C" fn(*const i64, i64) -> i64 =
+            let f: thinjit::system_v!(extern "C" fn(*const i64, i64) -> i64) =
                 unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
             (f(zero.as_ptr(), 5), f(one.as_ptr(), 5))
         })
@@ -5936,10 +6174,12 @@ fn internal_calls_are_listed() {
 /// reads it: a callee given the frame pointer reads it there.
 #[test]
 fn a_frame_slot_lies_under_the_frame_pointer() {
-    extern "C" fn peek(fp: *const i64) -> i64 {
-        // SAFETY: `fp` is the frame pointer of `f` below, which wrote the two
-        // words under it.
-        unsafe { *fp.sub(1) * 1000 + *fp.sub(2) }
+    thinjit::system_v! {
+        extern "C" fn peek(fp: *const i64) -> i64 {
+            // SAFETY: `fp` is the frame pointer of `f` below, which wrote the two
+            // words under it.
+            unsafe { *fp.sub(1) * 1000 + *fp.sub(2) }
+        }
     }
     let mut m = Module::new();
     let word = Signature::new(&[I64], &[I64]);
@@ -5979,7 +6219,7 @@ fn a_frame_slot_lies_under_the_frame_pointer() {
     m.finalize().unwrap();
     let code = m.get_function(id).unwrap();
     // SAFETY: `f` was built with this signature.
-    let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(code) };
+    let f: thinjit::system_v!(extern "C" fn(i64) -> i64) = unsafe { std::mem::transmute(code) };
     assert_eq!(f(1), 7035 + 20 + 190 + 1);
 }
 
@@ -5990,8 +6230,10 @@ fn a_frame_slot_lies_under_the_frame_pointer() {
 #[test]
 fn atomics_on_what_a_call_returned() {
     use thinjit::ir::AtomicRmwOp;
-    extern "C" fn triple(x: i64) -> i64 {
-        x * 3
+    thinjit::system_v! {
+        extern "C" fn triple(x: i64) -> i64 {
+            x * 3
+        }
     }
     let mut m = Module::new();
     let word = Signature::new(&[I64], &[I64]);
@@ -6095,14 +6337,16 @@ fn links_stand_for_what_they_were_last_set_to() {
         static NEXT: Cell<(*mut Module, Option<FuncId>, Option<FuncId>)> =
             const { Cell::new((std::ptr::null_mut(), None, None)) };
     }
-    /// Sets the link of `NEXT`.
-    extern "C" fn relink(x: i64) -> i64 {
-        let (m, link, to) = NEXT.with(Cell::get);
-        if let Some(link) = link {
-            // SAFETY: the test's module, which nothing borrows as code runs.
-            unsafe { (*m).set_link(link, to).unwrap() };
+    thinjit::system_v! {
+        /// Sets the link of `NEXT`.
+        extern "C" fn relink(x: i64) -> i64 {
+            let (m, link, to) = NEXT.with(Cell::get);
+            if let Some(link) = link {
+                // SAFETY: the test's module, which nothing borrows as code runs.
+                unsafe { (*m).set_link(link, to).unwrap() };
+            }
+            x
         }
-        x
     }
     let sig = Signature::new(&[I64], &[I64]);
     let anchor = thinjit::Module::new as fn() -> Module as usize as *const u8;
@@ -6167,7 +6411,7 @@ fn links_stand_for_what_they_were_last_set_to() {
         // SAFETY: both take and give an `i64`.
         let call = |m: &Module, id: FuncId, x: i64| unsafe {
             let code = m.get_function(id).unwrap();
-            std::mem::transmute::<*const u8, extern "C" fn(i64) -> i64>(code)(x)
+            std::mem::transmute::<*const u8, thinjit::system_v!(extern "C" fn(i64) -> i64)>(code)(x)
         };
         let mut got = Vec::new();
         for to in [None, Some(plus[0]), Some(plus[1]), Some(plus[1]), None] {
@@ -6220,8 +6464,10 @@ fn links_stand_for_what_they_were_last_set_to() {
 /// calls: the block's parameter needs no register a call keeps, nor a slot.
 #[test]
 fn a_parameter_written_past_calls() {
-    extern "C" fn twice(x: i64) -> i64 {
-        2 * x
+    thinjit::system_v! {
+        extern "C" fn twice(x: i64) -> i64 {
+            2 * x
+        }
     }
     let mut m = Module::new();
     let sig = Signature::new(&[I64], &[I64]);
@@ -6317,7 +6563,7 @@ fn innermost_loops_are_aligned() {
         m.finalize().unwrap();
         let ptr = m.get_function(id).unwrap();
         assert_eq!((before, ptr as usize % 64), (before, 0));
-        let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(ptr) };
+        let f: thinjit::system_v!(extern "C" fn(i64) -> i64) = unsafe { std::mem::transmute(ptr) };
         let n = (0..before).fold(100, |n: i64, k| n ^ (1 << (k % 7))).max(1);
         assert_eq!((before, f(100)), (before, 3 * n * (n - 1) / 2));
         assert_eq!(one(), 1);
@@ -6411,7 +6657,8 @@ fn overflow_checked_in_the_register_of_an_operand() {
                 b.ins().return_(&[last]);
             });
             // SAFETY: it was built with this signature.
-            let f: extern "C" fn(T, T, *mut i64) -> T = unsafe { std::mem::transmute(p) };
+            let f: thinjit::system_v!(extern "C" fn(T, T, *mut i64) -> T) =
+                unsafe { std::mem::transmute(p) };
             for (&x, &y) in values
                 .iter()
                 .flat_map(|x| values.iter().map(move |y| (x, y)))
@@ -6577,10 +6824,19 @@ fn branches_on_bits() {
 /// A division by zero, and that of the minimum by -1, end the process; their
 /// neighbours do not. Each runs in a process of its own: this test again, told
 /// by an environment variable what to divide.
-#[cfg(unix)]
 #[test]
 fn divisions_that_trap() {
-    use std::os::unix::process::ExitStatusExt;
+    /// `STATUS_INTEGER_DIVIDE_BY_ZERO`, `STATUS_INTEGER_OVERFLOW` and
+    /// `STATUS_ILLEGAL_INSTRUCTION`.
+    #[cfg(windows)]
+    const TRAPS: [u32; 3] = [0xc000_0094, 0xc000_0095, 0xc000_001d];
+    /// Whether the processor ended the process, rather than a failed test.
+    fn trapped(status: std::process::ExitStatus) -> bool {
+        #[cfg(unix)]
+        return std::os::unix::process::ExitStatusExt::signal(&status).is_some();
+        #[cfg(windows)]
+        return status.code().is_some_and(|c| TRAPS.contains(&(c as u32)));
+    }
     const VAR: &str = "THINJIT_TEST_DIVIDE";
     let cases = [
         ("sdiv", 5i64, 0i64, true),
@@ -6605,6 +6861,17 @@ fn divisions_that_trap() {
             // No core dump, which takes a second.
             // SAFETY: it only clears a flag of this process.
             unsafe { prctl(PR_SET_DUMPABLE, 0) };
+        }
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn SetErrorMode(mode: u32) -> u32;
+            }
+            const SEM_NOGPFAULTERRORBOX: u32 = 2;
+            // No report, which may wait for someone to answer it.
+            // SAFETY: it only sets a flag of this process.
+            unsafe { SetErrorMode(SEM_NOGPFAULTERRORBOX) };
         }
         let mut m = Module::new();
         let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
@@ -6633,7 +6900,7 @@ fn divisions_that_trap() {
             .env(VAR, k.to_string())
             .output()
             .unwrap();
-        let got = (out.status.signal().is_some(), out.status.success());
+        let got = (trapped(out.status), out.status.success());
         assert_eq!((op, x, y, got), (op, x, y, (traps, !traps)));
     }
 }
@@ -6642,8 +6909,10 @@ fn divisions_that_trap() {
 /// of this round's on when it ends.
 #[test]
 fn a_loop_passes_on_a_float_it_also_rotates() {
-    extern "C" fn nothing(x: i64) -> i64 {
-        x
+    thinjit::system_v! {
+        extern "C" fn nothing(x: i64) -> i64 {
+            x
+        }
     }
     let mut m = Module::new();
     let sig = Signature::new(&[I64], &[I64]);
@@ -6748,8 +7017,10 @@ fn branches_on_doubles() {
 /// meet.
 #[test]
 fn doubles_read_back_from_slots() {
-    extern "C" fn nothing(x: i64) -> i64 {
-        x
+    thinjit::system_v! {
+        extern "C" fn nothing(x: i64) -> i64 {
+            x
+        }
     }
     let mut m = Module::new();
     let sig = Signature::new(&[I64], &[I64]);
@@ -7993,7 +8264,7 @@ fn joined_bools() {
         m.finalize().unwrap();
         let p = m.get_function(id).unwrap();
         // SAFETY: the signature is the one it was built with.
-        let f: extern "C" fn(i64, i64, f64, f64, i64, *mut i64) -> i64 =
+        let f: thinjit::system_v!(extern "C" fn(i64, i64, f64, f64, i64, *mut i64) -> i64) =
             unsafe { std::mem::transmute(p) };
         for (&(x, y, p, q), &(want, mark)) in inputs.iter().zip(&want) {
             let mut words = [x, y, 0];
@@ -8012,10 +8283,12 @@ fn joined_bools() {
 /// it, though the function stored there just before.
 #[test]
 fn a_try_call_may_write_memory() {
-    extern "C" fn write9(p: i64) -> i64 {
-        // SAFETY: `p` is the address of the test's own `i64`.
-        unsafe { *(p as *mut i64) = 9 };
-        0
+    thinjit::system_v! {
+        extern "C" fn write9(p: i64) -> i64 {
+            // SAFETY: `p` is the address of the test's own `i64`.
+            unsafe { *(p as *mut i64) = 9 };
+            0
+        }
     }
     let mut m = Module::new();
     let sig = Signature::new(&[I64], &[I64]);
@@ -8037,7 +8310,8 @@ fn a_try_call_may_write_memory() {
     m.define_function(id, &func).unwrap();
     m.finalize().unwrap();
     // SAFETY: `f` is `(i64) -> i64` and `m` outlives the call.
-    let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
+    let f: thinjit::system_v!(extern "C" fn(i64) -> i64) =
+        unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
     let mut x = 0i64;
     assert_eq!(f(&raw mut x as i64), 9);
 }
@@ -8047,13 +8321,15 @@ fn a_try_call_may_write_memory() {
 /// in others.
 #[test]
 fn parameters_stay_where_they_arrive() {
-    extern "C" fn mix(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
-        a.wrapping_mul(3)
-            ^ b.wrapping_mul(5)
-            ^ c.wrapping_mul(7)
-            ^ d.wrapping_mul(11)
-            ^ e.wrapping_mul(13)
-            ^ f.wrapping_mul(17)
+    thinjit::system_v! {
+        extern "C" fn mix(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+            a.wrapping_mul(3)
+                ^ b.wrapping_mul(5)
+                ^ c.wrapping_mul(7)
+                ^ d.wrapping_mul(11)
+                ^ e.wrapping_mul(13)
+                ^ f.wrapping_mul(17)
+        }
     }
     let sig = Signature::new(&[I64; 6], &[I64]);
     for case in 0..4 {
@@ -8095,7 +8371,7 @@ fn parameters_stay_where_they_arrive() {
         });
         m.define_function(id, &func).unwrap();
         m.finalize().unwrap();
-        type F = extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64;
+        type F = thinjit::system_v!(extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64);
         // SAFETY: `f` has six integer parameters and one result.
         let f: F = unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
         for (a, b, c, d, e, g) in [(1, 2, 3, 4, 5, 6), (-7, 100, i64::MIN, 9, -1, 1 << 40)] {
@@ -8282,8 +8558,10 @@ fn returned_load_with_spilled_band_checks() {
 /// `drop_joins` must see those reads through the `no_code` shift.
 #[test]
 fn shifted_bit_across_call_and_loop_join() {
-    extern "C" fn clobber() -> i64 {
-        0x1234_5678
+    thinjit::system_v! {
+        extern "C" fn clobber() -> i64 {
+            0x1234_5678
+        }
     }
     // 1. Intervening call between `ushr(a, n)` and `band(shifted, 1)`.
     let mut m = Module::new();
@@ -8307,7 +8585,7 @@ fn shifted_bit_across_call_and_loop_join() {
     m.define_function(id, &func).unwrap();
     m.finalize().unwrap();
     // SAFETY: `across_call` has signature `(i64, i64) -> i64`.
-    let across_call: extern "C" fn(i64, i64) -> i64 =
+    let across_call: thinjit::system_v!(extern "C" fn(i64, i64) -> i64) =
         unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
     for (a, n) in [(1i64 << 5, 5), (0, 5), (1i64 << 63, 63), (0x5555, 4)] {
         let want = ((a as u64) >> (n as u32 & 63)) & 1;
@@ -8383,7 +8661,7 @@ fn known_place_in_non_dominance_order() {
     });
     m.define_function(id, &func).unwrap();
     m.finalize().unwrap();
-    type F = extern "C" fn(*mut i64, *mut i64) -> i64;
+    type F = thinjit::system_v!(extern "C" fn(*mut i64, *mut i64) -> i64);
     // SAFETY: `f` has signature `(i64, i64) -> i64`.
     let f: F = unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
     let (mut a, mut b_val) = (99i64, 0i64);
@@ -8554,8 +8832,10 @@ fn sdiv_by_const_neg_one_and_narrow_bit_test() {
 /// conditional `brif` loop back-edge (M23).
 #[test]
 fn variable_and_xmm_slot_liveness_edge_cases() {
-    extern "C" fn clobber_xmms(x: f64) -> f64 {
-        x + 1.0
+    thinjit::system_v! {
+        extern "C" fn clobber_xmms(x: f64) -> f64 {
+            x + 1.0
+        }
     }
     // 1. Private f64 stack slot read before and after a direct call.
     let mut m = Module::new();
@@ -8575,7 +8855,7 @@ fn variable_and_xmm_slot_liveness_edge_cases() {
     m.define_function(id, &func).unwrap();
     m.finalize().unwrap();
     // SAFETY: `xmm_call` has signature `(f64) -> f64`.
-    let xmm_call: extern "C" fn(f64) -> f64 =
+    let xmm_call: thinjit::system_v!(extern "C" fn(f64) -> f64) =
         unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
     assert_eq!(xmm_call(3.5), 8.0);
 
@@ -8596,8 +8876,10 @@ fn variable_and_xmm_slot_liveness_edge_cases() {
     assert_eq!((10, 7, f(10, 7)), (10, 7, 7));
 
     // 3. Promoted variable live across a conditional `brif` loop back-edge with a call.
-    extern "C" fn ping(x: i64) -> i64 {
-        x.wrapping_add(1)
+    thinjit::system_v! {
+        extern "C" fn ping(x: i64) -> i64 {
+            x.wrapping_add(1)
+        }
     }
     let mut m = Module::new();
     let p_sig = Signature::new(&[I64], &[I64]);
@@ -8630,7 +8912,7 @@ fn variable_and_xmm_slot_liveness_edge_cases() {
     m.define_function(id, &func).unwrap();
     m.finalize().unwrap();
     // SAFETY: `var_brif_back` has signature `(i64) -> i64`.
-    let var_brif_back: extern "C" fn(i64) -> i64 =
+    let var_brif_back: thinjit::system_v!(extern "C" fn(i64) -> i64) =
         unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
     assert_eq!((10, var_brif_back(10)), (10, 18));
 }

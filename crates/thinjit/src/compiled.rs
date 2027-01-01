@@ -136,6 +136,8 @@ pub struct CompiledFunction {
     pub(crate) landing_pads: Vec<(u32, u32)>,
     pub(crate) internal_calls: Vec<(u32, SourceLoc)>,
     pub(crate) frame: Frame,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) prologue: crate::unwind::Prologue,
     pub(crate) entries: Vec<u32>,
     pub(crate) entry_sigs: Vec<Signature>,
     pub(crate) cold_start: Option<u32>,

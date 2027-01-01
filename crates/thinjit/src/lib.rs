@@ -22,21 +22,46 @@
 //! b.ins().return_(&[sum]);
 //! module.define_function(id, &func).unwrap();
 //! module.finalize().unwrap();
-//! let add: extern "C" fn(i64, i64) -> i64 =
+//! let add: thinjit::system_v!(extern "C" fn(i64, i64) -> i64) =
 //!     unsafe { std::mem::transmute(module.get_function(id).unwrap()) };
 //! assert_eq!(add(2, 40), 42);
 //! ```
 //!
 //! See `docs/design.md` for the design and what is not done yet.
 
-// The x86-64 backend emits the System V calling convention, not Windows'.
-#[cfg(not(any(
-    all(any(target_arch = "x86_64", target_arch = "aarch64"), unix),
-    all(target_arch = "aarch64", windows)
+#[cfg(not(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(unix, windows)
 )))]
-compile_error!(
-    "thinjit generates code only for x86-64 and AArch64 on Unix, and AArch64 on Windows, so far"
-);
+compile_error!("thinjit generates code only for x86-64 and AArch64, on Unix and Windows, so far");
+
+/// A function, or a function's type, with the convention `CallConv::SystemV`
+/// stands for: the platform's C convention, but System V on x86-64 Windows
+/// too, where that is not the platform's. Written as `extern "C"`:
+/// `system_v!(extern "C" fn(i64) -> i64)` is a type, and
+/// `system_v! { extern "C" fn twice(x: i64) -> i64 { 2 * x } }` a function.
+#[cfg(all(target_arch = "x86_64", windows))]
+#[macro_export]
+macro_rules! system_v {
+    (unsafe extern "C" { $($t:tt)* }) => { unsafe extern "sysv64" { $($t)* } };
+    (unsafe extern "C" fn $($t:tt)*) => { unsafe extern "sysv64" fn $($t)* };
+    (extern "C" fn $($t:tt)*) => { extern "sysv64" fn $($t)* };
+    ($(#[$m:meta])* $v:vis extern "C" fn $($t:tt)*) => { $(#[$m])* $v extern "sysv64" fn $($t)* };
+}
+
+/// A function, or a function's type, with the convention `CallConv::SystemV`
+/// stands for: the platform's C convention, but System V on x86-64 Windows
+/// too, where that is not the platform's. Written as `extern "C"`:
+/// `system_v!(extern "C" fn(i64) -> i64)` is a type, and
+/// `system_v! { extern "C" fn twice(x: i64) -> i64 { 2 * x } }` a function.
+#[cfg(not(all(target_arch = "x86_64", windows)))]
+#[macro_export]
+macro_rules! system_v {
+    (unsafe extern "C" { $($t:tt)* }) => { unsafe extern "C" { $($t)* } };
+    (unsafe extern "C" fn $($t:tt)*) => { unsafe extern "C" fn $($t)* };
+    (extern "C" fn $($t:tt)*) => { extern "C" fn $($t)* };
+    ($(#[$m:meta])* $v:vis extern "C" fn $($t:tt)*) => { $(#[$m])* $v extern "C" fn $($t)* };
+}
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
@@ -47,6 +72,8 @@ mod fold;
 pub mod ir;
 pub mod module;
 mod split;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod unwind;
 pub mod verify;
 #[cfg(target_arch = "x86_64")]
 mod x64;
