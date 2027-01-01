@@ -1,6 +1,6 @@
 # Guidelines for agents working on thinjit
 
-thinjit is a JIT compiler built for compilation speed, from its own low-level SSA IR to x86-64 and AArch64, with Cranelift as the baseline. [docs/design.md](docs/design.md) describes the design: how it works and why, the optimizations each backend makes, those tried and not kept, and what is missing. It holds no measurements and no history of changes: those go in [docs/benchmarks.md](docs/benchmarks.md) and in commit messages. Keep both current: update design.md when the design or the list of optimizations changes, and benchmarks.md after a change that affects speed.
+thinjit is a JIT compiler built for compilation speed, from its own low-level SSA IR to x86-64 and AArch64, with Cranelift as the baseline. [docs/design.md](docs/design.md) describes the design: how it works and why, the optimizations each backend makes, those tried and not kept, and what is missing. It holds no measurements and no history of changes: those go in commit messages. Keep design.md current when the design or the list of optimizations changes.
 
 Read AGENTS_internal.md for additional guidelines.
 

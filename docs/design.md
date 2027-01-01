@@ -1,6 +1,6 @@
 # thinjit design
 
-How thinjit works and why. The measurements are in [benchmarks.md](benchmarks.md). The history of each change, with what it gained or cost, is in the git log and in this file's history (up to 2026-12-20).
+How thinjit works and why. The history of each change, with what it gained or cost, is in the git log and in this file's history (up to 2026-12-20).
 
 ## Goal
 

@@ -8,7 +8,7 @@ A small compiler backend in Rust for JIT compilers, such as those of dynamic-lan
 
 These are the ranges over five processors, three x86-64 and two ARM, measured on 2026-12-20 against the latest Cranelift release (0.138.2).
 
-[docs/benchmarks.md](docs/benchmarks.md) has the figures per machine, and how they were measured; [docs/design.md](docs/design.md) has the design.
+[docs/design.md](docs/design.md) has the design, optimizations, and what is missing.
 
 ## Example
 
@@ -76,10 +76,9 @@ There is no optimizing pass over the IR. A few linear walks over the function re
 | Path | Contents |
 |---|---|
 | `crates/thinjit` | The compiler: IR, builder, verifier, x86-64 and AArch64 code generation, module and executable memory. Depends only on `libc` on Unix (no dependencies on Windows). |
-| `crates/thinjit-bench` | [Standalone benchmarks](docs/host-benchmarks.md) for the code a bytecode VM generates. Depends only on thinjit. |
+| `crates/thinjit-bench` | Standalone benchmarks for the code a bytecode VM generates. Depends only on thinjit. |
 | `crates/thinjit-ref` | Development only: thinjit IR translated to Cranelift, a random program generator, the differential, pair and memory tests, and the `compare` and `workloads` benchmarks against Cranelift. |
 | `docs/design.md` | The design: the IR, conventions and frames, code generation and its optimizations, the module, and what is missing. |
-| `docs/benchmarks.md` | Compile time and run time against Cranelift, per machine. |
 
 ## Development
 
