@@ -2007,7 +2007,11 @@ impl Codegen {
                 read(Value::new(fwd as usize));
             }
             match f.inst(inst) {
-                InstData::Load { .. } | InstData::Store { .. } => {
+                InstData::Load { .. }
+                | InstData::Store { .. }
+                | InstData::Binary {
+                    op: BinaryOp::Band, ..
+                } => {
                     for_each_operand(f, inst, |x| self.each_read(f, x, 2, &mut read));
                 }
                 _ => for_each_operand(f, inst, read),
@@ -2025,7 +2029,7 @@ impl Codegen {
 
     /// Calls `read` for `x`, and for what is read in its place where its
     /// instruction makes no code, being folded into the address of a load or
-    /// store (`fold_addrs`): an `iadd`, whose operand may be a shift.
+    /// store (`fold_addrs`) or into a bit test (`fold_bit_tests`).
     fn each_read(&self, f: &Function, x: Value, depth: u32, read: &mut impl FnMut(Value)) {
         read(x);
         if depth > 0
@@ -2692,12 +2696,17 @@ impl Codegen {
     }
 
     /// Whether `inst` reads `v`, as an operand, through a folded address
-    /// (`fold_addrs`), or in place of memory (`fwd_load`).
+    /// (`fold_addrs`), through a folded bit test (`fold_bit_tests`), or in
+    /// place of memory (`fwd_load`).
     #[inline(never)]
     fn reads(&self, f: &Function, inst: Inst, v: Value) -> bool {
         let mut reads = self.forwarded(inst) == Some(v);
         match f.inst(inst) {
-            InstData::Load { .. } | InstData::Store { .. } => {
+            InstData::Load { .. }
+            | InstData::Store { .. }
+            | InstData::Binary {
+                op: BinaryOp::Band, ..
+            } => {
                 for_each_operand(f, inst, |x| {
                     self.each_read(f, x, 2, &mut |y| reads |= y == v);
                 });
@@ -2897,7 +2906,11 @@ impl Codegen {
     /// in `rax`, though it has a register: the function returns it next, or
     /// returns next what the next instruction makes of it, read from `rax`.
     fn to_return(&self, f: &Function, r: Value) -> bool {
-        if self.span[r.index()].uses != 1 {
+        if self.span[r.index()].uses != 1
+            || self
+                .returned
+                .is_some_and(|ret| self.reg[ret.index()] == RAX.0)
+        {
             return false;
         }
         let Some((next, _)) = self.next_code(f) else {
@@ -3297,24 +3310,31 @@ impl Codegen {
             .layout()
             .partition_point(|b| self.block_start[b.index()] < at)
             - 1;
-        let mut insts = f.block_insts(f.layout()[k]);
+        let b = f.layout()[k];
+        let mut insts = f.block_insts(b);
         let Some(k) = insts.iter().position(|&i| i == def) else {
             return false;
         };
         insts = &insts[k + 1..];
+        let mut base_ord = self.block_start[b.index()] + 1 + (k + 1) as u32;
         let mut seen = 0;
         // The mask or the bool that the next instruction reads from the flags.
-        let mut in_flags = None;
+        let mut in_flags: Option<Value> = None;
         for _ in 0..24 {
             let mut code = insts.iter().enumerate();
             let Some((k, &next)) = code.find(|(_, i)| !self.no_code[i.index()]) else {
                 return false;
             };
+            let next_ord = base_ord + k as u32;
             insts = &insts[k + 1..];
+            base_ord = next_ord + 1;
             seen += uses(next);
             // (Read by any other than the next, it would have been in `rax`.)
             let flags = in_flags.take();
             if flags.is_some_and(|t| {
+                if self.span[t.index()].last != next_ord {
+                    return true;
+                }
                 let mut read = false;
                 for_each_operand(f, next, |v| read |= v == t);
                 !read
@@ -3322,13 +3342,14 @@ impl Codegen {
                 return false;
             }
             if next == user {
-                return match *f.inst(user) {
-                    InstData::Binary { args: [a, b], .. }
-                    | InstData::Overflow { args: [a, b], .. } => {
-                        a == x && b != x && read(b) && seen == self.span[x.index()].uses
-                    }
-                    _ => false,
-                };
+                return flags.is_none()
+                    && match *f.inst(user) {
+                        InstData::Binary { args: [a, b], .. }
+                        | InstData::Overflow { args: [a, b], .. } => {
+                            a == x && b != x && read(b) && seen == self.span[x.index()].uses
+                        }
+                        _ => false,
+                    };
             }
             let to = match *f.inst(next) {
                 InstData::Load { ty, addr, .. } => {
@@ -3352,8 +3373,17 @@ impl Codegen {
                         return false;
                     }
                     // (It may have a register, not written if it is in the flags.)
-                    in_flags =
-                        (op == BinaryOp::Band && self.span[r.index()].uses == 1).then_some(r);
+                    let (u, v) = self.mask_last(f, a, b);
+                    let will_test = op == BinaryOp::Band
+                        && a != b
+                        && self.span[r.index()].uses == 1
+                        && self.span[r.index()].home < SHARED
+                        && self.konst[u.index()].is_none()
+                        && self.span[u.index()].uses > 0
+                        && (self.konst[v.index()].is_some()
+                            || self.span[v.index()].uses > 0
+                            || high_bit(f, v).is_some());
+                    in_flags = will_test.then_some(r);
                     if in_flags.is_none() && !gpr(r) {
                         return false;
                     }
@@ -3391,6 +3421,7 @@ impl Codegen {
                 return false;
             }
             insts = f.block_insts(to);
+            base_ord = self.block_start[to.index()] + 1;
         }
         false
     }

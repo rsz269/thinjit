@@ -2264,6 +2264,12 @@ impl Gen<'_> {
                     if self.rng.below(4) == 0 {
                         self.push(s);
                     }
+                    if self.rng.below(4) == 0
+                        && let Some(h) = self.helper
+                    {
+                        let (a, c) = self.call_args(b);
+                        let _ = b.ins().call(h, &[a, c]);
+                    }
                     let t = b.ins().band_imm(s, 1);
                     b.ins().icmp_imm(cc, t, 0)
                 } else if self.rng.below(5) == 0 && matches!(cc, IntCC::Eq | IntCC::Ne) {

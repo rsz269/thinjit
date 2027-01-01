@@ -8125,3 +8125,207 @@ fn upper_halves_by_constants() {
         }
     }
 }
+
+/// `place_returned` / `rax_is_free` keeps a loaded value `x` in `rax` up to the
+/// instruction whose result is returned. An intervening `bor` or `band` right
+/// before that instruction must not be redirected into `rax` by `to_return`,
+/// and a spilled `band` feeding the returned instruction must not be treated as
+/// staying in the flags.
+#[test]
+fn returned_load_with_bor_or_band_before_return() {
+    for (use_band, spill) in [(false, false), (true, false), (true, true)] {
+        let mut m = Module::new();
+        let f = jit!(
+            &mut m,
+            fn(*const i64, i64) -> i64,
+            &[I64, I64],
+            &[I64],
+            |b, p| {
+                let mut live = Vec::new();
+                if spill {
+                    for k in 1..=14 {
+                        live.push(b.ins().iadd_imm(p[1], k));
+                    }
+                }
+                let x = b.ins().load(I64, p[0], 0);
+                let r = if use_band {
+                    b.ins().band(x, p[1])
+                } else {
+                    b.ins().bor(x, p[1])
+                };
+                if spill {
+                    let c = b.ins().icmp_imm(IntCC::Eq, p[1], -999);
+                    let cold = b.create_block();
+                    let hot = b.create_block();
+                    b.set_cold_block(cold);
+                    b.ins().brif(c, cold, &[], hot, &[]);
+                    b.switch_to_block(hot);
+                    let y = b.ins().iadd(x, r);
+                    b.ins().return_(&[y]);
+                    b.switch_to_block(cold);
+                    let mut acc = b.ins().iconst(I64, 0);
+                    for &v in &live {
+                        acc = b.ins().iadd(acc, v);
+                        acc = b.ins().bxor(acc, v);
+                    }
+                    b.ins().return_(&[acc]);
+                } else {
+                    let y = b.ins().iadd(x, r);
+                    b.ins().return_(&[y]);
+                }
+            }
+        );
+        for (a, b_val) in [(10i64, 5i64), (0x1234_5678, 0x0f0f_0f0f), (-7, 3)] {
+            let r = if use_band { a & b_val } else { a | b_val };
+            let want = a.wrapping_add(r);
+            assert_eq!(
+                (use_band, spill, a, b_val, f(&a, b_val)),
+                (use_band, spill, a, b_val, want)
+            );
+        }
+    }
+}
+
+/// `rax_is_free` may treat a GPR-less `band` as staying in the flags only when
+/// `binary()` is guaranteed to emit `test_bits`: not for `band(a, a)` (which
+/// skips `test_bits` and computes in `rax`), and not when a dead use left
+/// `span[r].last` past the test.
+#[test]
+fn returned_load_with_spilled_band_checks() {
+    for dead_use in [false, true] {
+        let mut m = Module::new();
+        let f = jit!(
+            &mut m,
+            fn(*const i64, i64, i64) -> i64,
+            &[I64, I64, I64],
+            &[I64],
+            |b, p| {
+                let mut live = Vec::new();
+                for k in 1..=14 {
+                    live.push(b.ins().iadd_imm(p[1], k * 3));
+                }
+                let x = b.ins().load(I64, p[0], 0);
+                let tag = b.ins().band_imm(x, 1);
+                let is_tagged = b.ins().icmp_imm(IntCC::Ne, tag, 0);
+                let cold1 = b.create_block();
+                let mid = b.create_block();
+                let cold2 = b.create_block();
+                let hot = b.create_block();
+                b.set_cold_block(cold1);
+                b.set_cold_block(cold2);
+                b.ins().brif(is_tagged, cold1, &[], mid, &[]);
+                b.switch_to_block(mid);
+                let r = if dead_use {
+                    b.ins().band(p[1], p[2])
+                } else {
+                    b.ins().band(p[1], p[1])
+                };
+                let zero = b.ins().icmp_imm(IntCC::Eq, r, 0);
+                if dead_use {
+                    let _dead = b.ins().iadd(r, p[1]);
+                }
+                b.ins().brif(zero, cold2, &[], hot, &[]);
+                b.switch_to_block(hot);
+                let y = b.ins().iadd_imm(x, 7);
+                b.ins().return_(&[y]);
+                b.switch_to_block(cold1);
+                let z = b.ins().iconst(I64, -1);
+                b.ins().return_(&[z]);
+                b.switch_to_block(cold2);
+                let mut acc = p[1];
+                for &v in &live {
+                    acc = b.ins().iadd(acc, v);
+                    acc = b.ins().iadd(acc, v);
+                }
+                b.ins().return_(&[acc]);
+            }
+        );
+        for (x, p1, p2) in [
+            (0x1111_2222i64, 0x5555_6666i64, 0x7777_6666i64),
+            (100, 7, 3),
+        ] {
+            let want = x.wrapping_add(7);
+            assert_eq!(
+                (dead_use, x, p1, p2, f(&x, p1, p2)),
+                (dead_use, x, p1, p2, want)
+            );
+        }
+    }
+}
+
+/// `(a >> n) & 1` folded into `bt a, n` (`shifted_bit`) reads `a` and `n` at
+/// the `band`, not at the elided shift: both `live_after_call` (`reads`) and
+/// `drop_joins` must see those reads through the `no_code` shift.
+#[test]
+fn shifted_bit_across_call_and_loop_join() {
+    extern "C" fn clobber() -> i64 {
+        0x1234_5678
+    }
+    // 1. Intervening call between `ushr(a, n)` and `band(shifted, 1)`.
+    let mut m = Module::new();
+    let h_sig = Signature::new(&[], &[I64]);
+    let h = m.declare_extern("clobber", h_sig.clone(), clobber as *const u8);
+    let (id, func) = build(&mut m, "across_call", &[I64, I64], &[I64], |b, p| {
+        let h = b.import_function(h, h_sig.clone());
+        let shifted = b.ins().ushr(p[0], p[1]);
+        let _ = b.ins().call(h, &[]);
+        let bit = b.ins().band_imm(shifted, 1);
+        let one = b.create_block();
+        let zero = b.create_block();
+        b.ins().brif(bit, one, &[], zero, &[]);
+        b.switch_to_block(one);
+        let v1 = b.ins().iconst(I64, 1);
+        b.ins().return_(&[v1]);
+        b.switch_to_block(zero);
+        let v0 = b.ins().iconst(I64, 0);
+        b.ins().return_(&[v0]);
+    });
+    m.define_function(id, &func).unwrap();
+    m.finalize().unwrap();
+    // SAFETY: `across_call` has signature `(i64, i64) -> i64`.
+    let across_call: extern "C" fn(i64, i64) -> i64 =
+        unsafe { std::mem::transmute(m.get_function(id).unwrap()) };
+    for (a, n) in [(1i64 << 5, 5), (0, 5), (1i64 << 63, 63), (0x5555, 4)] {
+        let want = ((a as u64) >> (n as u32 & 63)) & 1;
+        assert_eq!((a, n, across_call(a, n)), (a, n, want as i64));
+    }
+
+    // 2. Joined loop parameter updated between `ushr(p, n)` and `band(shifted, 1)`.
+    let mut m = Module::new();
+    let f = jit!(&mut m, fn(i64, i64) -> i64, &[I64, I64], &[I64], |b, p| {
+        let header = b.create_block();
+        let body = b.create_block();
+        let exit = b.create_block();
+        let lp = b.append_block_param(header, I64);
+        let acc = b.append_block_param(header, I64);
+        let cnt = b.append_block_param(header, I64);
+        let z = b.ins().iconst(I64, 0);
+        let four = b.ins().iconst(I64, 4);
+        b.ins().jump(header, &[p[0], z, four]);
+
+        b.switch_to_block(header);
+        let done = b.ins().icmp_imm(IntCC::Eq, cnt, 0);
+        b.ins().brif(done, exit, &[], body, &[]);
+
+        b.switch_to_block(body);
+        let shifted = b.ins().ushr(lp, p[1]);
+        let p_next = b.ins().iadd_imm(lp, 1);
+        let mask = b.ins().band_imm(shifted, 1);
+        let one = b.ins().iconst(I64, 1);
+        let zero = b.ins().iconst(I64, 0);
+        let bit = b.ins().select(mask, one, zero);
+        let acc_next = b.ins().iadd(acc, bit);
+        let cnt_next = b.ins().iadd_imm(cnt, -1);
+        b.ins().jump(header, &[p_next, acc_next, cnt_next]);
+
+        b.switch_to_block(exit);
+        b.ins().return_(&[acc]);
+    });
+    for (start, n) in [(0i64, 2i64), (1, 0), (4, 2), (7, 1)] {
+        let mut want = 0i64;
+        for k in 0..4 {
+            want += (((start.wrapping_add(k) as u64) >> (n as u32 & 63)) & 1) as i64;
+        }
+        assert_eq!((start, n, f(start, n)), (start, n, want));
+    }
+}
